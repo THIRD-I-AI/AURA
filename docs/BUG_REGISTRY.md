@@ -5694,3 +5694,27 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `_LOGGING_ABUSE_PATTERN` (`aurabackend/shared/sql_expression_guard.py`, the BUG-598 stopgap from #821) matched seven names on the raw text, including the settings `logging_storage`, `logging_level` and `logging_mode` and the read-only table `duckdb_logs`. Only the three functions `enable_logging`, `disable_logging` and `truncate_duckdb_logs` can brick a locked connection; every SET, RESET and PRAGMA of a logging setting is refused by DuckDB's own configuration lock and leaves the connection healthy.
 - **Failure scenario:** a tenant uploads an application-log table and runs `SELECT logging_level, count(*) FROM app_logs GROUP BY logging_level`. `/execute`, the chat agents, saved queries and the connector refuse it with "SQL may not configure DuckDB logging".
 - **Fix:** the raw-text pattern is narrowed to the three function names; the parser layer still refuses every call and every run-time-built name. `tests/test_bug614_logging_guard_overrefusal.py` pins both halves: log-analysis SQL passes (it fails on the old guard), the three functions stay refused, and each logging-setting statement runs in a subprocess on a locked connection and is refused by the lock without aborting the process, so a DuckDB upgrade that weakened the lock would fail the file. Remaining price: a column literally named `enable_logging`, `disable_logging` or `truncate_duckdb_logs` is still refused.
+
+## BUG-615: `which_secret` is not on the expression guard's blocklist, so a pipeline expression can ask which stored secret covers a path
+- **Status:** fixed
+- **Found by:** the independent adversarial review of #820 (a sweep of DuckDB's whole function catalog against the blocklist), 2026-11-28.
+- **Severity:** low (metadata only: the name and kind of the secret that applies to a path; in `AURA_STORAGE_BACKEND=s3` mode `shared/storage/s3.py` registers a named secret on every connection; no key material is returned)
+- **Root cause:** `_BLOCKED_FUNCTION` in `aurabackend/shared/sql_expression_guard.py` lists the introspection functions that leak server paths and configuration, but not `which_secret`.
+- **Failure scenario:** `SELECT * FROM which_secret('s3://bucket/key', 's3')` in a CUSTOM_SQL step passes validation and returns the secret's name.
+- **Fix:** `which_secret` is blocked, quoted or not, in any case. Tests in `tests/test_bug615_617_guard_accuracy.py`.
+
+## BUG-616: the expression guard refuses ordinary tables whose names merely look like a blocked function (`read_events`, `duckdb_databases_backup`, `mysql_orders`)
+- **Status:** fixed
+- **Found by:** the same review, 2026-11-28.
+- **Severity:** low (a false refusal)
+- **Root cause:** the table-name check reused the function-name pattern (`read_*`, `duckdb_*`, `pragma_*`, `mysql_*`, `postgres_*`, `delta_*` ...) against the names in a FROM clause. It exists to catch a zero-argument table function used without parentheses (`FROM duckdb_databases`), which is a fixed list, not a pattern.
+- **Failure scenario:** a pipeline step `SELECT * FROM read_events` or `FROM mysql_orders` is refused as "an introspection catalog used as a table".
+- **Fix:** the exact names come from DuckDB's own catalog (`duckdb_functions()`: the table and table-macro functions, and `pragma_<name>` for every pragma), filtered by the blocklist and cached. If the catalog cannot be listed the broad pattern still decides, so it fails closed. The real catalogs (`duckdb_databases`, `duckdb_settings`, `pragma_database_list` ...) and file paths used as tables stay refused.
+
+## BUG-617: a PIVOT statement without an IN list is refused as "not a single read-only query"
+- **Status:** fixed
+- **Found by:** the same review, 2026-11-28.
+- **Severity:** medium (a regression against the keyword guard that preceded BUG-599; the engine's own PIVOT step is unaffected, it does not pass through the guard)
+- **Root cause:** DuckDB expands `PIVOT t ON col USING agg` into several statements (SET, CREATE TYPE, SELECT, SET). `json_serialize_sql` reads one SELECT only, so the parser-based guard had nothing to check and refused the text.
+- **Failure scenario:** a CUSTOM_SQL step `PIVOT {{prev}} ON region USING SUM(amount)`, which worked before BUG-599 and runs on a locked connection, fails with "expression must be a single read-only query".
+- **Fix:** a PIVOT statement is read through a parse-only copy that carries a dummy `IN ('__aura_probe')` list on every ON column that has none, so the same function-name, table-name and path checks apply to its whole text. The copy is never run, and it only grows by those lists; anything the rewrite cannot place fails to parse and is refused.
