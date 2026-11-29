@@ -105,13 +105,13 @@ def test_ordinary_analytic_sql_passes_both_layers(sql):
 
 @pytest.mark.parametrize("sql", [
     "SELECT enable_logging FROM cfg",
-    "SELECT logging_level, count(*) FROM app_logs GROUP BY 1",
     "SELECT 'enable_logging' AS s",
-], ids=["column", "column logging_level", "string"])
+], ids=["column", "string"])
 def test_the_precise_layer_leaves_a_column_or_string_that_only_shares_a_name_alone(sql):
-    """Only a CALL is refused by ``reject_logging_calls``. The raw-text layer (#821) refuses any
-    mention, an accepted price for the SQL it fronts; the stored-object scan below must not
-    refuse a tenant's log-style table, so it uses the precise layer alone."""
+    """Only a CALL is refused by ``reject_logging_calls``. The raw-text layer refuses any mention
+    of the three function names, an accepted price for the SQL it fronts (the logging settings
+    are not refused, BUG-614); the stored-object scan below must not refuse a tenant's log-style
+    table, so it uses the precise layer alone."""
     reject_logging_calls(sql)
     with pytest.raises(ValueError):
         reject_logging_sql(sql)
