@@ -610,10 +610,17 @@ class RecoveryLoop:
         heavy-tailed column x2.5 behind a proven rename passed the detector's histogram
         re-check. Returns (failed columns, reason or None, rows to hold on their own).
 
-        ``changed``: a repair was applied or a row held. Only then does the full value
-        hold (``_unrepaired_value_drift``) run: it exists to protect repaired output. A
-        batch flagged only by detection-only findings (duplicates, a null spike, volume)
-        comes back exactly as sent, so it gets what a clean batch gets -- the rank test,
+        ``changed``: a repair that moves or alters values was applied (a rename, retype
+        or rescale) or a row held. Only then does the full value hold
+        (``_unrepaired_value_drift``) run: it exists to protect repaired output. A kept
+        new column is no such repair -- it changes no value (ADR-002: the schema
+        evolves) -- and PR #806's third review found a clean batch whose only change
+        was a new column held whole for a value with a decimal place more than the
+        baseline's sample showed: 38 of 40 batches of ten weight columns recorded to
+        0.1 with 0.3% of readings at 0.05, against 0 of 40 on main. A batch flagged only
+        by detection-only findings (duplicates, a null spike, volume) or whose only
+        change is a new column comes back exactly as sent, so it gets what a clean batch
+        gets -- the rank test,
         which ``unexplained_shift`` gives every clean batch -- and is never held for
         values a clean batch would return (ADR-002: detection-only faults alert and mark
         the run DEGRADED; they hold no rows). The real lane held 79 of 650 keyed-duplicate
@@ -1142,7 +1149,8 @@ class RecoveryLoop:
                 cols, reason, row_holds = self._whole_batch_check(
                     batch, rows, held,
                     {r.column for r in repairs if r.type in ("retype", "rescale")} | voided,
-                    columns, snapshot, baseline, changed=bool(repairs or held))
+                    columns, snapshot, baseline,
+                    changed=bool(held or any(r.type != "new_column" for r in repairs)))
                 failed_columns.update(cols)
                 if reason:
                     unproven.append(reason)

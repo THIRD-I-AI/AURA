@@ -423,6 +423,31 @@ def test_the_unit_fault_reach_has_a_per_batch_level():
     assert RecoveryLoop._unit_fault_reach([0.0, 1.0], 0, m=240, n0=1000, columns=12) == 10.0
 
 
+async def test_a_clean_batch_whose_only_change_is_a_new_column_is_returned_whole(_uasr):
+    """PR #806 third review (BUG-591's most common trigger): a kept new column changes no
+    value, so it is no repair for the value hold to protect. The batch counted as
+    changed, and a value with a decimal place more than the baseline's sample showed held
+    all 300 rows (38 of 40 clean batches of the reviewer's weight columns; 0 of 40 on main)."""
+    source = _uasr
+    rows = [{**r, "coupon_code": "A"} for r in _with_extra_decimal(_rows(300, 64, start=64_000))]
+    out = await _heal(source, rows)
+    assert out["healed"] is True and not out["quarantined_rows"], out["reason"]
+    assert [r["type"] for r in out["repairs"]] == ["new_column"]
+    assert out["rows"] == rows
+
+
+async def test_a_new_column_beside_a_genuine_repair_still_gets_the_value_hold(_uasr):
+    """The new column is no repair, but the rename beside it is: the batch is changed and
+    the same extra decimal place holds every row."""
+    source = _uasr
+    rows = _with_extra_decimal(_rows(300, 65, start=65_000))
+    renamed = [{**{("order_status" if k == "status" else k): v for k, v in r.items()}, "coupon_code": "A"}
+               for r in rows]
+    out = await _heal(source, renamed)
+    assert not out["rows"] and len(out["quarantined_rows"]) == len(renamed)
+    assert "decimal places" in out["reason"], out["reason"]
+
+
 async def test_a_repaired_batch_still_holds_a_value_no_rule_explains(_uasr):
     """The same clean-looking value behind a proven rename: the batch's output is
     repaired, and a value the column never records unexplained beside a repair is the
