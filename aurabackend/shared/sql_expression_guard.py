@@ -28,17 +28,22 @@ from __future__ import annotations
 import re
 import threading
 
-# BUG-598 stopgap: DuckDB's logging functions are not covered by enable_external_access=false.
+# BUG-598: DuckDB's logging functions are not covered by enable_external_access=false.
 # ``enable_logging(storage='file', ...)`` succeeds on a locked connection, and the next log
 # flush -- at close() -- makes DuckDB abort the whole process, so one request took the single
 # gateway worker down. Matched on the RAW text, before quoted spans are blanked, so a quoted
 # name ("enable_logging"(...)) or a dollar-quoted string cannot hide it; the price is that a
-# string literal mentioning one of these names is refused too. This raw-text layer stays; the
-# parser-based layer (BUG-599, below) sits on top of it and catches what raw text cannot: a name
+# string literal or column that is literally called one of these three names is refused too.
+# This raw-text layer is the second line of defence. The parser-based layer
+# (reject_logging_calls, below) is the precise one, and catches what raw text cannot: a name
 # built at run time through dynamic SQL, e.g. query('enable_' || 'logging(...)').
+# The logging SETTINGS (logging_level, logging_storage, logging_mode) and the duckdb_logs
+# table are deliberately not matched (BUG-614): on a locked connection every SET, RESET and
+# PRAGMA of a setting is refused by DuckDB's own configuration lock without harming the
+# connection, and duckdb_logs is only a read, so refusing them only blocked a tenant that
+# analyses its own logs from selecting a column called logging_level.
 _LOGGING_ABUSE_PATTERN = re.compile(
-    r"enable_logging|disable_logging|truncate_duckdb_logs|duckdb_logs|"
-    r"logging_storage|logging_level|logging_mode",
+    r"enable_logging|disable_logging|truncate_duckdb_logs",
     re.IGNORECASE,
 )
 
