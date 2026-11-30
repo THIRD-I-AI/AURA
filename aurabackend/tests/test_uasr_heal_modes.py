@@ -26,7 +26,7 @@ from uasr_client import UASRClient  # noqa: E402
 def svc():
     service = demo.InProcessService()
     yield service
-    service.close()
+    service.shutdown()
 
 
 def new_client(svc, mode):

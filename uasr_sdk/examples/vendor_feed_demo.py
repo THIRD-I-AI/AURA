@@ -84,6 +84,7 @@ class InProcessService(httpx.BaseTransport):
     _ENV = ("LOG_LEVEL", "AURA_RECEIPT_KEY_DIR", "AURA_LEDGER_DATABASE_URL")
 
     def __init__(self) -> None:
+        self._closed = False
         self._saved_env = {k: os.environ.get(k) for k in self._ENV}
         os.environ.setdefault("LOG_LEVEL", "error")  # the service logs every request; the demo prints its own story
         self._tmp = tempfile.TemporaryDirectory(prefix="uasr_demo_")
@@ -129,6 +130,14 @@ class InProcessService(httpx.BaseTransport):
         return self._run(go())
 
     def close(self) -> None:
+        """Called by every httpx client that uses this transport when it closes. The service is shared
+        by all of them, so this does nothing; ``shutdown`` ends it."""
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+
         async def dispose() -> None:
             if self._metadata_db._engine is not None:
                 await self._metadata_db._engine.dispose()
@@ -220,7 +229,7 @@ def main() -> int:
         outcome = run_demo(args.url or "http://uasr.local", args.api_key, transport=service)
     finally:
         if service is not None:
-            service.close()
+            service.shutdown()
     ok = all(m["receipt_trusted"] for d in DROPS for m in outcome[d[0]].values()) and not outcome["tamper"]["trusted"]
     print("\nAll receipts verified; tampering was caught." if ok else "\nA receipt did not verify.")
     sys.stdout.flush()

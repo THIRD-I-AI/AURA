@@ -50,7 +50,8 @@ class FakeUASR:
     def _receipt(self, body_in, response):
         rows = body_in["rows"]
         body = server_receipts.build_body(
-            tenant_id="acme", source_id=body_in["source_id"], batch_id=body_in["batch_id"], mode=body_in["mode"],
+            tenant_id="acme", source_id=body_in["source_id"], batch_id=body_in.get("batch_id") or "server-assigned",
+            mode=body_in["mode"],
             sent_count=len(rows), sent_sha256=server_receipts.rows_sha256(rows),
             rows_digest=server_receipts.rows_sha256(response["rows"]),
             quarantined_digest=server_receipts.rows_sha256(response["quarantined_rows"]), response=response)

@@ -15,7 +15,6 @@ provided; they share request/response handling via a small mixin.
 from __future__ import annotations
 
 import json
-import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -223,7 +222,7 @@ class UASRClient:
         if source_id not in self._seeded:
             baselined = self.baseline(source_id, rows, metadata=metadata).get("status") == "registered"
         raw = self._request("POST", "/uasr/heal", json={
-            "source_id": source_id, "batch_id": batch_id or uuid.uuid4().hex, "rows": rows, "mode": mode,
+            "source_id": source_id, **({"batch_id": batch_id} if batch_id else {}), "rows": rows, "mode": mode,
             "metadata": metadata or {}})
         if mode == "quarantine_only" and raw.get("mode") != mode:
             # An older service ignores the field and would apply repairs: never let that pass silently.
