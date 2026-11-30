@@ -51,7 +51,7 @@ Every applied fix goes through these four steps.
    level (1e-3, split over the columns tested). The raise applies to every column, so on a
    compact column (a count, a small integer, a weight) it also lifts the reach far past the
    plain rule's, and a ×100 fault on a few rows of such a column can pass a changed batch
-   (BUG-619: a gate on the baseline's bulk fixes that at baselines of 200 rows or more, not at
+   (BUG-621: a gate on the baseline's bulk fixes that at baselines of 200 rows or more, not at
    100, so it is not shipped). On clean batches of 5–300 rows (1,000 seeds per baseline size,
    one batch each) it held lognormal(0, 2) and (0, 2.5) columns never, and pareto(1.2) columns,
    an infinite-variance tail, in 0.1% of batches at 200 baseline rows, 0.3% at 100 and 0.5% at
