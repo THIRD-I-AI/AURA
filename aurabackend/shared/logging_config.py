@@ -141,14 +141,20 @@ def setup_logging(
     root.addHandler(console)
 
     if log_file:
-        log_path = Path(log_file)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.handlers.RotatingFileHandler(
-            log_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
-        )
-        file_handler.setFormatter(formatter)
-        file_handler.addFilter(req_filter)
-        root.addHandler(file_handler)
+        try:
+            log_path = Path(log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+            )
+        except OSError as exc:
+            # The log file is the incident record (BUG-594), but a volume that cannot be written
+            # must not take the service down with it: keep logging to stdout and say so.
+            root.warning("log file %s cannot be opened (%s); logging to stdout only", log_file, exc)
+        else:
+            file_handler.setFormatter(formatter)
+            file_handler.addFilter(req_filter)
+            root.addHandler(file_handler)
 
     for noisy in ("httpcore", "httpx", "urllib3", "asyncio", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
