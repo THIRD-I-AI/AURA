@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import json
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -950,7 +952,7 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     req.source_id = scoped_source(caller_tenant(request), req.source_id)
     batch = BatchPayload(
         source_id=req.source_id,
-        batch_id=req.batch_id or f"heal_{req.source_id}_{uuid.uuid4().hex[:8]}",
+        batch_id=req.batch_id or _page_id(req),
         columns=req.columns or (list(req.rows[0].keys()) if req.rows else []),
         rows=req.rows,
         schema_snapshot=req.schema_snapshot,
@@ -962,6 +964,9 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     # finding 1). Other sources are not serialised.
     async with _canary.lock(batch.source_id):
         out, drift_result = await _heal_locked(batch, db, req.mode)
+        # ADR-002 keyed duplicates (PR #806 review 4): the rows this page delivers join
+        # its run's key memory, under the same lock as the next page's check.
+        await asyncio.to_thread(_detector.record_delivered_keys, batch, out.get("rows") or [])
     out["mode"] = req.mode
     await _attach_receipt(out, tenant=caller_tenant(request), source_id=own_source_id,
                           batch_id=batch.batch_id, mode=req.mode, sent_count=sent_count, sent_sha256=sent_sha256)
@@ -1016,6 +1021,19 @@ def _hold_proven_repairs(plan: ProvenHealPlan, rows: List[Dict[str, Any]]) -> Tu
                   key=lambda q: q.index)
     kept = [r for r in plan.repairs if r.type not in _VALUE_REPAIRS]
     return plan.model_copy(update={"rows": [], "quarantined_rows": held, "repairs": kept}), [r.model_dump() for r in changing]
+
+
+def _page_id(req: IngestRequest) -> str:
+    """A batch id for a caller that sent none. A page of a run (``metadata.run_id``) gets
+    one derived from the run id and its content, so a retried page is the same page and
+    never its own duplicate in the run's key memory (PR #806 review 4: a retry without a
+    batch id flagged all 300 keys). Anything else gets a fresh id, as before."""
+    run_id = (req.metadata or {}).get("run_id")
+    if run_id is None:
+        return f"heal_{req.source_id}_{uuid.uuid4().hex[:8]}"
+    content = json.dumps([str(run_id), req.columns, req.rows], sort_keys=True, default=str,
+                         separators=(",", ":"))
+    return f"heal_{req.source_id}_{hashlib.sha256(content.encode('utf-8')).hexdigest()[:16]}"
 
 
 async def _heal_locked(

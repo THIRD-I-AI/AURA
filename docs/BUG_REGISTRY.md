@@ -5510,12 +5510,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** `location_shift` and a whole-batch re-check after the proven repairs push a value off by a non-power-of-ten factor, or a second fault behind a first repair, to quarantine; `restore_scaled` restores the column's own value kind and recorded precision (`ColumnDistribution.decimals`) or refuses. Tests `aurabackend/tests/test_heal_accuracy_bug575.py` (18). Benchmark on the combined branch, 7000 fault trials: 0 WRONG, precision 1.0.
 
 ## BUG-576: An integer measure whose name ends in num/number/no/nr is treated as an identifier, so faults in it go unchecked
-- **Status:** open
+- **Status:** fixed
 - **Found by:** review of the ADR-002 accuracy round (wf_2157b47f-3f5) and a side-agent review of the benchmark's scope, 2026-11-08. `aurabackend/uasr/drift_detector.py:76`.
 - **Severity:** medium
 - **Root cause:** _ID_NAME_WORDS includes 'num', 'number', 'no' and 'nr', so a wide-range, unique, null-free integer measure named like visit_num or total_number is classified as a keyed id and skips statistical drift. A reviewer's probe on seat_num and sequence_number caught x2, x1.5 and an in-range shift in 0 of 20 trials each.
 - **Failure scenario:** A column visit_num doubles because of an upstream bug; the batch is returned as healed with the doubled values.
-- **Fix:** pending.
+- **Fix:** PR #806. `num`, `number`, `no` and `nr` are no longer id-name words, so a wide unique integer named `visit_num`, `seat_num`, `total_number` or `sequence_number` is a measure unless its key or id type is declared; x2, x1.5 and in-range shifts in it are caught in every trial. Identifier evidence is otherwise unchanged from before #806: collision evidence for dense sequences, and for a sparse unique int a declared key, a declared id type or a key-naming name, with a 4x value bound. Order-free sequence evidence was tried and removed after the second adversarial review (it quarantined clean CDC/rolling-window batches and let unit faults on sparse unique measures through). Related: BUG-610, BUG-611.
 
 ## BUG-577: The accuracy benchmark measures only synthetic data and only the first batch after a baseline, so its 0-WRONG result is not yet evidence for real data or steady state
 - **Status:** open
@@ -5629,6 +5629,22 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** A pipeline loading 1,000 clean 50-column batches a day is held DEGRADED for nothing about once every ten days.
 - **Fix:** pending. Control the family-wise rate per batch (e.g. Bonferroni: each test at 1e-6 / number of tests in the batch, or Holm), and state the per-batch target in ADR-002.
 
+## BUG-591: The sandbox's decimals hold fires on clean columns that occasionally carry finer precision
+- **Status:** open
+- **Found by:** adversarial review of PR #806, 2026-11-23 (p9_decimals.py).
+- **Severity:** low now; worse than low before the PR #806 third-review fix, for batches whose only change was a new column (see Root cause). Never returns wrong data.
+- **Root cause:** `_unrepaired_value_drift` (uasr/recovery_loop.py, decimals branch) holds a numeric column whose batch has values with more decimals than the column records; a clean kg column recorded to 0.1 with 0.3% of readings at 0.05 steps is held in 19% of flagged 300-row batches. Its most common trigger, found by PR #806's third review, was a kept new column: it counted as a repair, so a CLEAN batch whose only change was a new column got the whole hold. Ten weight columns recorded to 0.1 with 0.3% of readings at 0.05, clean 300-row batches beside a new column: held whole in 38 of 40 batches (25 of 40 with three columns), against 0 of 40 on main -- a clean false alarm and a regression. Fixed in the PR (`_prove_repairs` passes `changed` only for a rename, retype, rescale or held row; a kept new column changes no value).
+- **Failure scenario:** Flagged batches of sources whose instruments occasionally report finer precision are held aside more often than needed. What remains after the new-column fix: a batch that also holds a rename, retype or rescale, or a held row, is still held whole for one finer-precision value.
+- **Fix:** pending. Judge precision against the baseline's distribution of decimals, not its modal precision.
+
+## BUG-592: Rescale is voided for the whole column when one value has two possible preimages, so full-precision floats are almost never restored
+- **Status:** open
+- **Found by:** adversarial review of PR #806, 2026-11-23 (p8_preimage.py).
+- **Severity:** low (recall; the batch is quarantined, never returned wrong)
+- **Root cause:** `actuator_agent.py:911` with `recovery_loop.py:974`: 24-29% of full-digit floats under x10, x100 or /100 have two preimages; one ambiguous value voids the column, so a 50-row batch restores with probability 1e-6 to 4e-8.
+- **Failure scenario:** A unit fault on a full-precision float column is never healed automatically; every batch is quarantined.
+- **Fix:** pending. Hold only the ambiguous rows (ADR-002 "never guess") and restore the rest.
+
 ## BUG-593: A fresh box can neither start AURA nor restore a backup: the data volume is created root-owned and the app runs as uid 1000
 - **Status:** fixed
 - **Found by:** restore drill on a throwaway EC2 instance, 2026-11-26. `./backup.sh --restore 20261126T031502Z` stopped at `mkdir: cannot create directory '/data/state': Permission denied` / `FAILED: restore failed`.
@@ -5687,6 +5703,38 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Caused by:** none -- pre-existing.
 - **Fix:** `validate_sql_expression` parses the expression with DuckDB's own parser (`json_serialize_sql`) after the structural checks, which keep their BUG-311/BUG-220 messages. It accepts only a single read-only query (DuckDB serialises only SELECT/TABLE/VALUES/DESCRIBE; COPY, ATTACH, CALL, PRAGMA, UPDATE and the rest error out), then walks the parse tree and refuses any blocked function name -- file and URL readers (`read_*`, `*_scan`, `parquet_*`, `sniff_csv`, `glob`, `st_read*`, `iceberg_*`, `delta_*`), the sqlite/postgres/mysql scanners, dynamic SQL (`query`, `query_table`, `json_execute_serialized_sql`), the logging functions (BUG-598) and the path-leaking introspection (`duckdb_*`, `pragma_*`, `current_setting`, `getenv`) -- or any table reference that is a file path or an introspection catalog. The raw-text logging pattern still runs first; the keyword scan is the fallback for when DuckDB cannot be imported; the locked connection remains the control for files and the network. Refusals no longer echo the offending path (BUG-189/BUG-284). Every caller was checked for false refusals -- pipeline query source and CUSTOM_SQL/ADD_COLUMN, ETL custom_sql/filter/add_column, the causal `where` -- and CTEs, window functions, joins, aggregates, UNION, string literals that contain keywords, and `{{prev}}`/`{{input}}` placeholders still pass. Tests: `tests/test_bug599_sql_guard_ast.py` (each bypass, all of which pass the old keyword guard, is refused; the legitimate SQL still passes); `tests/test_sql_guard_statement_stacking.py` and `tests/test_pipeline_execution.py` had their message assertions updated to the new reasons.
 
+## BUG-610: A growing sparse integer id that is neither declared nor key-named reads its growth as statistical drift on every clean batch
+- **Status:** open
+- **Found by:** adversarial review of PR #806 (third round, A' repro), 2026-11-28.
+- **Severity:** medium
+- **Root cause:** `DriftDetector._infer_role` (uasr/drift_detector.py) treats a sparse unique integer as an identifier only with a declared key, a declared id type or a key-naming name (customer_id, account_key). A column called `ref` that grows over time is a measure, and every later clean batch lies past the baseline's range. BUG-576's fix removed `num`, `number`, `no` and `nr` from the id-name words, so `order_no`, `invoice_nr`, `ticket_number`, `po_num`, `seq_no`, `reference_no` and `OrderNo` are measures too (main treated them as ids); the baseline no longer treats their rows as unique by construction, which was the exact duplicate check (`unique_columns`).
+- **Failure scenario:** Every run of a source with such a column is quarantined or marked DEGRADED until its baseline is replaced. A sparse, unique, undeclared, growing int named `order_no`, `invoice_nr`, `ticket_number`, `po_num`, `seq_no`, `reference_no` or `OrderNo` is flagged 20 of 20 on a clean next 200-row batch; through /uasr/heal the whole batch is quarantined 5 of 5, where main heals 5 of 5. Only low-density sequences are affected (a dense sequence is an id by its collisions). The same sources also lose the duplicate alert: 1 to 15 exact copies in a 300-row batch of a keyless `order_no` or `invoice_nr` source raise no alert, 0 of 20 at every count, where main alerts 20 of 20 (`order_id` keeps it, being key-named).
+- **Fix:** pending. Let a pipeline declare key columns (BUG-587), and infer the role from order-free value evidence that does not hide unit faults.
+
+## BUG-611: A keyed id that grows past 4x its baseline maximum raises a format-change alert on every later batch until re-baselined
+- **Status:** open
+- **Found by:** adversarial review of PR #806 (q4 repro), 2026-11-28.
+- **Severity:** medium
+- **Root cause:** an id column keeps `value_bound = 4 x max(abs(baseline values))` (uasr/drift_detector.py `_infer_role`); a long-lived source whose ids keep growing passes the bound and every following batch is reported as a format change.
+- **Failure scenario:** A pipeline loading an order-id column for months starts alarming once ids exceed four times the first load's largest, for example a 3,000-row gapped id batch with key evidence flags 20 of 20.
+- **Fix:** pending. Re-baseline a keyed id's bound from clean accepted batches (see the baseline-growth follow-up), or bound the growth rate instead of the absolute value.
+
+## BUG-612: A x2.5 fault whose values all come out whole is indistinguishable from a lossless int-as-float retype in small batches
+- **Status:** open
+- **Found by:** adversarial review of PR #806 (retype table), 2026-11-23.
+- **Severity:** medium (wrong data returned; 17 trials of the reviewer's table at 40 rows or fewer, none in the benchmark lanes)
+- **Root cause:** `prove_cast_values` (uasr/recovery_loop.py) can only test the values it can cast; when every x2.5 value happens to be whole there is no fractional value to void the column and the distribution proof lacks the power to separate x2.5 on 5-40 rows.
+- **Failure scenario:** A count column scaled by 2.5 upstream and sent as floats in a small batch is retyped and returned healed with 2.5x values.
+- **Fix:** pending. Hold small retyped batches without a distribution proof (costs recall), or grow the baseline so the proof has power.
+
+## BUG-613: A page re-sent with identical content in the same run is treated as a retry, so a deliberate duplicate page is not flagged
+- **Status:** open
+- **Found by:** adversarial review of PR #806, 2026-11-27.
+- **Severity:** low
+- **Root cause:** with no `batch_id` the page id is a content hash of (run_id, columns, rows) (uasr/service.py), which makes retries idempotent and therefore also makes an identical re-delivery a no-op.
+- **Failure scenario:** An upstream that delivers the same page twice in one run is not reported as a duplicate delivery; pipelines that pass their own `{run}:{source}:{k}` batch ids are unaffected.
+- **Fix:** pending. Require callers to pass a batch id for duplicate semantics, or distinguish retry from re-delivery by an explicit attempt counter.
+
 ## BUG-614: The raw-text logging guard refuses any SQL that mentions a logging setting or `duckdb_logs`, so a tenant analysing its own logs cannot select a column called `logging_level`
 - **Status:** fixed
 - **Found by:** the author's own note on #820 (over-refusal, reaching more routes with that PR), confirmed with a per-statement subprocess probe, 2026-11-28.
@@ -5695,6 +5743,38 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a tenant uploads an application-log table and runs `SELECT logging_level, count(*) FROM app_logs GROUP BY logging_level`. `/execute`, the chat agents, saved queries and the connector refuse it with "SQL may not configure DuckDB logging".
 - **Fix:** the raw-text pattern is narrowed to the three function names; the parser layer still refuses every call and every run-time-built name. `tests/test_bug614_logging_guard_overrefusal.py` pins both halves: log-analysis SQL passes (it fails on the old guard), the three functions stay refused, and each logging-setting statement runs in a subprocess on a locked connection and is refused by the lock without aborting the process, so a DuckDB upgrade that weakened the lock would fail the file. Remaining price: a column literally named `enable_logging`, `disable_logging` or `truncate_duckdb_logs` is still refused.
 
+## BUG-615: `which_secret` is not on the expression guard's blocklist, so a pipeline expression can ask which stored secret covers a path
+- **Status:** fixed
+- **Found by:** the independent adversarial review of #820 (a sweep of DuckDB's whole function catalog against the blocklist), 2026-11-28.
+- **Severity:** low (metadata only: the name and kind of the secret that applies to a path; in `AURA_STORAGE_BACKEND=s3` mode `shared/storage/s3.py` registers a named secret on every connection; no key material is returned)
+- **Root cause:** `_BLOCKED_FUNCTION` in `aurabackend/shared/sql_expression_guard.py` lists the introspection functions that leak server paths and configuration, but not `which_secret`.
+- **Failure scenario:** `SELECT * FROM which_secret('s3://bucket/key', 's3')` in a CUSTOM_SQL step passes validation and returns the secret's name.
+- **Fix:** `which_secret` is blocked, quoted or not, in any case. Tests in `tests/test_bug615_617_guard_accuracy.py`.
+
+## BUG-616: the expression guard refuses ordinary tables whose names merely look like a blocked function (`read_events`, `duckdb_databases_backup`, `mysql_orders`)
+- **Status:** fixed
+- **Found by:** the same review, 2026-11-28.
+- **Severity:** low (a false refusal)
+- **Root cause:** the table-name check reused the function-name pattern (`read_*`, `duckdb_*`, `pragma_*`, `mysql_*`, `postgres_*`, `delta_*` ...) against the names in a FROM clause. It exists to catch a zero-argument table function used without parentheses (`FROM duckdb_databases`), which is a fixed list, not a pattern.
+- **Failure scenario:** a pipeline step `SELECT * FROM read_events` or `FROM mysql_orders` is refused as "an introspection catalog used as a table".
+- **Fix:** the exact names come from DuckDB's own catalog (`duckdb_functions()`: the table and table-macro functions, and `pragma_<name>` for every pragma), filtered by the blocklist and cached. If the catalog cannot be listed the broad pattern still decides, so it fails closed. The real catalogs (`duckdb_databases`, `duckdb_settings`, `pragma_database_list` ...) and file paths used as tables stay refused.
+
+## BUG-617: a PIVOT statement without an IN list is refused as "not a single read-only query"
+- **Status:** fixed
+- **Found by:** the same review, 2026-11-28.
+- **Severity:** medium (a regression against the keyword guard that preceded BUG-599; the engine's own PIVOT step is unaffected, it does not pass through the guard)
+- **Root cause:** DuckDB expands `PIVOT t ON col USING agg` into several statements (SET, CREATE TYPE, SELECT, SET). `json_serialize_sql` reads one SELECT only, so the parser-based guard had nothing to check and refused the text.
+- **Failure scenario:** a CUSTOM_SQL step `PIVOT {{prev}} ON region USING SUM(amount)`, which worked before BUG-599 and runs on a locked connection, fails with "expression must be a single read-only query".
+- **Fix:** a PIVOT statement is read through a parse-only copy that carries a dummy `IN ('__aura_probe')` list on every ON column that has none, so the same function-name, table-name and path checks apply to its whole text. The copy is never run, and it only grows by those lists; anything the rewrite cannot place fails to parse and is refused.
+
+## BUG-618: A detection-only batch holds clean rows that lie past the unit-fault reach: heavy-tailed columns and rare sentinel values lose rows to a heuristic
+- **Status:** open
+- **Found by:** adversarial review of PR #806 (third round, q3b_reach_rows.py and a sentinel probe), 2026-11-28.
+- **Severity:** low (holds only the rows past the reach, never the batch; never returns wrong data)
+- **Root cause:** `RecoveryLoop._rows_past_unit_reach` (uasr/recovery_loop.py) holds each row of a batch flagged only by detection-only findings whose value lies past `_unit_fault_reach`, a heuristic built from the baseline's histogram: the largest magnitude times the larger of 10 and the baseline's dynamic range, raised by a per-batch exponent. A clean heavy tail draws values that far out now and then, and a rare sentinel the baseline never held is past it by construction.
+- **Failure scenario:** Ten-column 300-row batches hold a row in 3 to 5% of batches for Cauchy columns and 1.7 to 2.3% for zipf(2.0). A column with a rare sentinel (age 18 to 90 plus 0.5% 999) has the sentinel rows held in 26 to 61% of batches at baselines of 200 to 500 rows. Only those rows are held, never the batch.
+- **Fix:** pending. Take the reach from more than one baseline histogram: a declared range or sentinel list, or the values past the range that earlier accepted batches carried (the baseline-growth follow-up).
+
 ## BUG-619: The logging guard's lexer fallback reads DuckDB's byte offsets as character positions, so one non-ASCII character before a call hides it and the process aborts
 - **Status:** fixed
 - **Found by:** the independent adversarial review of the merged guard (main d7f48f7), reproduced 2026-11-30 with subprocess aborts.
@@ -5702,6 +5782,22 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** for SQL that is not a single SELECT (CALL, PREPARE, a stacked statement, a stored CREATE VIEW) `_tokens_call_refused_function` in `aurabackend/shared/sql_expression_guard.py` reads `duckdb.tokenize(sql)`, which reports offsets into the UTF-8 bytes of the text, and indexed the Python string with them. A multi-byte character anywhere earlier shifts every later offset, so the call name was read at the wrong place and never matched.
 - **Failure scenario:** `/* a comment with an accented letter */ CALL query('SELECT * FROM enable_' || 'logging(storage=''file'', storage_path=''X'')')`, the same after `SELECT 'an accented letter';`, or with a CJK character or an emoji instead, passed `reject_logging_sql`; on a locked connection it aborts the process (exit 0xC0000409 on Windows). Reached through saved queries (creation, dashboard tiles, the scheduler), the chat agents, the connector and a tenant's stored views. `validate_sql_expression` (pipeline, ETL, causal) never used this fallback and was not affected.
 - **Fix:** `_lex` converts the lexer's byte offsets to string positions, and fails closed if the text cannot be encoded or an offset is not a character boundary. Tests: `tests/test_bug619_tokenizer_offsets.py` (27, of which 17 fail on the old guard) with real accented, CJK, emoji, combining and no-break-space text, a stored view and the connector.
+
+## BUG-620: `enable_profiling` and `disable_profiling` are refused by no layer of the SQL guard, and a call with a save location bricks a locked connection
+- **Status:** fixed
+- **Found by:** the independent adversarial review of the merged guard, confirmed by hand 2026-11-30.
+- **Severity:** low (the damage stays on the one connection: no process abort for any number of failed statements, 0 to 6, on duckdb 1.5.2, where the `enable_logging` control aborts at an odd count)
+- **Root cause:** `CALL enable_profiling(format='json', save_location='<path>')` succeeds on a connection locked with `lock_configuration=true`, because it is a function parameter and not a setting. Afterwards every statement on that connection fails with `INTERNAL Error: Attempted to dereference unique_ptr that is NULL`. Nothing in `reject_logging_sql` or `validate_sql_expression` named it.
+- **Failure scenario:** a dashboard render runs every tile on one locked connection; a saved query that calls `enable_profiling` makes all the other tiles of that render fail. Per request, one tenant only; no cross-tenant effect and no process abort.
+- **Fix:** `enable_profiling` and `disable_profiling` join the refused calls of the parser and lexer layers and the expression guard's function blocklist. The raw-text layer is left alone, so a column called `enable_profiling` still works. Tests in `tests/test_bug615_617_guard_accuracy.py`.
+
+## BUG-621: The unit-fault reach's per-batch exponent lets unit faults on compact columns through, returned healed=true
+- **Status:** open
+- **Found by:** adversarial review of PR #806 (third round, S4b and r1_reach repros), 2026-11-28.
+- **Severity:** medium (wrong data returned)
+- **Root cause:** `RecoveryLoop._unit_fault_reach` (uasr/recovery_loop.py) raises the baseline's dynamic range D to a power c = max(1, ln(m*K/(n0*1e-3))/ln n0) for EVERY column, a calibration that assumes a power-law tail so that a clean heavy-tailed batch is held at most 1e-3/K of the time. A compact column (a count, a small integer, a weight, a percentage) has no such tail, and its reach grows from top*max(10, D) to top*D^c: a 0..9 count at n0=100, K=10 columns, reaches 1,231 against 90; money 3.1..412 reaches 23.5M against 54,902; uniform 5..500 reaches 15M against 50,000. Both holds use it: the changed-batch hold (`_unrepaired_value_drift`) and the detection-only row hold (`_rows_past_unit_reach`).
+- **Failure scenario:** A 300-row batch with a proven rename and one x100 row in a poisson(4) column of ten comes back healed=true with the wrong value in 20 of 20 trials at a 100-row baseline, 18 of 20 at 200 rows and 6 of 20 at 500 (1 to 2 of 20 without the exponent); a 0..9 column in 20, 12 and 1 of 20 (0 without it).
+- **Fix:** pending, not shipped (PR #806's third round left the code as it is for lack of a gate that satisfies both criteria, evidence below). Apply the exponent only to a baseline that shows a heavy tail. A gate on the histogram's bulk (the narrowest run of bins holding 90% of the mass spans at most 17 of 50) restores the plain reach on every compact column (the S4b cases equal the no-exponent result) and reproduces the current false-hold rates of pareto, zipf, lognormal and Cauchy columns at baselines of 200 rows or more. At a 100-row baseline it holds clean heavy-tailed rows in 6 to 10% of batches against 0.5 to 1.2% (ten columns, 300-row batches: pareto(1.0) 6.2% against 0.5%, pareto(1.2) 10.5% against 1.0%, zipf(2.0) 5.5% against 1.2%, Cauchy 7.2% against 1.0%; at most 0.46 rows per 1000), because a 100-row baseline often does not show its own tail: the bulk widths of heavy and compact draws overlap at that size (heavy 1 to 25 bins, poisson 18 to 44). The alternatives are the plain reach (no exponent), which holds 6 to 35% of ten-column 300-row batches at 200 rows, and no change.
 
 ## BUG-622: A unit change in integer cents on an ordinary money column is held, not repaired
 - **Status:** open
