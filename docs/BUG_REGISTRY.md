@@ -5735,6 +5735,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** An upstream that delivers the same page twice in one run is not reported as a duplicate delivery; pipelines that pass their own `{run}:{source}:{k}` batch ids are unaffected.
 - **Fix:** pending. Require callers to pass a batch id for duplicate semantics, or distinguish retry from re-delivery by an explicit attempt counter.
 
+## BUG-614: The raw-text logging guard refuses any SQL that mentions a logging setting or `duckdb_logs`, so a tenant analysing its own logs cannot select a column called `logging_level`
+- **Status:** fixed
+- **Found by:** the author's own note on #820 (over-refusal, reaching more routes with that PR), confirmed with a per-statement subprocess probe, 2026-11-28.
+- **Severity:** low (a false refusal, not a security hole)
+- **Root cause:** `_LOGGING_ABUSE_PATTERN` (`aurabackend/shared/sql_expression_guard.py`, the BUG-598 stopgap from #821) matched seven names on the raw text, including the settings `logging_storage`, `logging_level` and `logging_mode` and the read-only table `duckdb_logs`. Only the three functions `enable_logging`, `disable_logging` and `truncate_duckdb_logs` can brick a locked connection; every SET, RESET and PRAGMA of a logging setting is refused by DuckDB's own configuration lock and leaves the connection healthy.
+- **Failure scenario:** a tenant uploads an application-log table and runs `SELECT logging_level, count(*) FROM app_logs GROUP BY logging_level`. `/execute`, the chat agents, saved queries and the connector refuse it with "SQL may not configure DuckDB logging".
+- **Fix:** the raw-text pattern is narrowed to the three function names; the parser layer still refuses every call and every run-time-built name. `tests/test_bug614_logging_guard_overrefusal.py` pins both halves: log-analysis SQL passes (it fails on the old guard), the three functions stay refused, and each logging-setting statement runs in a subprocess on a locked connection and is refused by the lock without aborting the process, so a DuckDB upgrade that weakened the lock would fail the file. Remaining price: a column literally named `enable_logging`, `disable_logging` or `truncate_duckdb_logs` is still refused.
+
 ## BUG-618: A detection-only batch holds clean rows that lie past the unit-fault reach: heavy-tailed columns and rare sentinel values lose rows to a heuristic
 - **Status:** open
 - **Found by:** adversarial review of PR #806 (third round, q3b_reach_rows.py and a sentinel probe), 2026-11-28.
