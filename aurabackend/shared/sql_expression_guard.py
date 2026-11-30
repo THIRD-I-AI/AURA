@@ -152,7 +152,7 @@ _BLOCKED_FUNCTION = re.compile(
     r"^(read_\w+|\w+_scan|parquet_\w+|sniff_csv|st_read\w*|iceberg_\w+|delta_\w+|"
     r"duckdb_\w+|pragma_\w+|sqlite_\w+|postgres_\w+|mysql_\w+|glob|which_secret|"
     r"query|query_table|json_execute_serialized_sql|getenv|current_setting|"
-    r"enable_logging|disable_logging|truncate_duckdb_logs)$",
+    r"enable_logging|disable_logging|truncate_duckdb_logs|enable_profiling|disable_profiling)$",
     re.IGNORECASE,
 )
 
@@ -175,6 +175,7 @@ _PLACEHOLDER = re.compile(r"\{\{\s*\w+\s*\}\}")
 # must never be run: refuse it by name here, before the SQL reaches a connection.
 _REFUSED_CALLS = frozenset({
     "enable_logging", "disable_logging", "truncate_duckdb_logs",
+    "enable_profiling", "disable_profiling",
     "query", "query_table", "json_execute_serialized_sql",
 })
 
@@ -361,7 +362,7 @@ def _pivot_with_probe_values(sql: str):
     try:
         import duckdb
 
-        tokens = duckdb.tokenize(sql)
+        tokens = _lex(sql)
     except Exception:
         return None
     named = (duckdb.token_type.identifier, duckdb.token_type.keyword)
@@ -384,7 +385,10 @@ def _pivot_with_probe_values(sql: str):
             continue
         if depth or char == '"':
             continue
-        word = _IDENTIFIER.match(sql, offset).group(0).lower()
+        match = _IDENTIFIER.match(sql, offset)
+        if match is None:
+            return None
+        word = match.group(0).lower()
         if not in_on_list:
             in_on_list = word == "on"
         elif word == "in":
@@ -406,9 +410,7 @@ def _pivot_with_probe_values(sql: str):
 def _leading_word(sql: str) -> str:
     """The first word of ``sql`` as DuckDB's lexer reads it, lower-cased ('' if there is none)."""
     try:
-        import duckdb
-
-        tokens = duckdb.tokenize(sql)
+        tokens = _lex(sql)
     except Exception:
         return ""
     match = _IDENTIFIER.match(sql, tokens[0][0]) if tokens else None
@@ -433,7 +435,7 @@ def reject_logging_calls(sql: str) -> None:
     else:
         refused = _tokens_call_refused_function(sql)
     if refused:
-        raise ValueError("SQL may not configure DuckDB logging or run a string as SQL")
+        raise ValueError("SQL may not configure DuckDB logging or profiling or run a string as SQL")
 
 
 def reject_logging_sql(sql: str) -> None:

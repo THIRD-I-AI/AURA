@@ -161,3 +161,88 @@ def test_a_custom_sql_step_with_a_pivot_statement_builds_and_runs_on_a_locked_co
         assert con.execute(sql).fetchall() == [(3, 3)]
     finally:
         con.close()
+
+
+# ── PIVOT with non-ASCII text (review finding: the probe crashed instead of refusing) ─────────
+
+NON_ASCII_PIVOT_ALLOWED = [
+    'PIVOT {{prev}} ON "région" USING SUM(amount)',
+    "PIVOT (SELECT '中文' AS ville, 1 AS n FROM {{prev}}) ON ville USING count(*)",
+    "PIVOT (SELECT '\U0001F600' AS e, region, amount FROM {{prev}}) ON region USING SUM(amount)",
+    'PIVOT {{prev}} ON "région", year USING SUM(amount) GROUP BY pays',
+]
+
+
+@pytest.mark.parametrize("expr", NON_ASCII_PIVOT_ALLOWED)
+def test_a_pivot_statement_with_non_ascii_text_is_allowed(expr):
+    validate_sql_expression(expr)
+
+
+NON_ASCII_PIVOT_REFUSED = [
+    "PIVOT (SELECT 'é' AS s FROM read_csv('/x.csv')) ON s USING count(*)",
+    "PIVOT (SELECT '中' AS s FROM \"read_text\"('/etc/passwd')) ON s USING count(*)",
+    "PIVOT (SELECT '\U0001F600' AS s FROM query('SELECT 1')) ON s USING count(*)",
+    "PIVOT (SELECT 1 AS \"ü\" FROM duckdb_databases) ON \"ü\" USING count(*)",
+    "PIVOT '/etc/é.csv' ON a USING sum(b)",
+]
+
+
+@pytest.mark.parametrize("expr", NON_ASCII_PIVOT_REFUSED)
+def test_non_ascii_text_cannot_hide_a_blocked_call_in_a_pivot_statement(expr):
+    with pytest.raises(ValueError):
+        validate_sql_expression(expr)
+
+
+@pytest.mark.parametrize("expr", NON_ASCII_PIVOT_ALLOWED + NON_ASCII_PIVOT_REFUSED + [
+    "PIVOT \ud800 ON a USING sum(b)",
+    "PIVOT t ON a USING sum(b) é",
+])
+def test_validate_sql_expression_only_ever_raises_value_error(expr):
+    """Its contract: a ValueError or nothing. Callers such as the causal service catch only that."""
+    try:
+        validate_sql_expression(expr)
+    except ValueError:
+        pass
+
+
+def test_the_probe_with_non_ascii_text_only_grows_by_the_value_lists():
+    sql = "PIVOT (SELECT 'é中' AS s, \"ü\" FROM t) ON s, \"ü\" USING count(*)"
+    probe = guard._pivot_with_probe_values(sql)
+    assert probe is not None and probe.count("IN ('__aura_probe')") == 2
+    assert probe.replace(" IN ('__aura_probe') ", "") == sql
+
+
+# ── profiling (BUG-620): the instrumentation functions are refused with the logging ones ─────────
+
+PROFILING = [
+    "CALL enable_profiling(format='json', save_location='/tmp/p.json')",
+    "SELECT * FROM enable_profiling(format='json', save_location='/tmp/p.json')",
+    "CALL disable_profiling()",
+    "SELECT * FROM \"ENABLE_PROFILING\"()",
+    "/* café */ CALL enable_profiling(format='json')",
+    "SELECT '中'; CALL disable_profiling()",
+]
+
+
+@pytest.mark.parametrize("sql", PROFILING)
+def test_the_profiling_functions_are_refused(sql):
+    from shared.sql_expression_guard import reject_logging_sql
+
+    with pytest.raises(ValueError):
+        reject_logging_sql(sql)
+
+
+@pytest.mark.parametrize("expr", [
+    "SELECT * FROM enable_profiling(format='json', save_location='/tmp/p.json')",
+    "SELECT (SELECT count(*) FROM disable_profiling()) AS n",
+])
+def test_the_expression_guard_refuses_the_profiling_functions_too(expr):
+    with pytest.raises(ValueError):
+        validate_sql_expression(expr)
+
+
+def test_sql_that_only_mentions_profiling_still_passes():
+    from shared.sql_expression_guard import reject_logging_sql
+
+    reject_logging_sql("SELECT enable_profiling, profiling_mode FROM settings")
+    reject_logging_sql("SELECT 'enable_profiling' AS note")
