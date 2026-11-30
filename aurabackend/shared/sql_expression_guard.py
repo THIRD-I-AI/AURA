@@ -147,12 +147,12 @@ def _reject_structure(bare: str) -> None:
 # Refused by DuckDB's own (already-normalised) function name: file/URL readers, every
 # ``*_scan``, the sqlite/postgres/mysql scanners, dynamic SQL
 # (query/query_table/json_execute_serialized_sql), DuckDB's logging functions (BUG-598) and
-# the introspection functions that leak server paths.
+# the introspection functions that leak server paths and the secret lookup (BUG-615).
 _BLOCKED_FUNCTION = re.compile(
     r"^(read_\w+|\w+_scan|parquet_\w+|sniff_csv|st_read\w*|iceberg_\w+|delta_\w+|"
-    r"duckdb_\w+|pragma_\w+|sqlite_\w+|postgres_\w+|mysql_\w+|glob|"
+    r"duckdb_\w+|pragma_\w+|sqlite_\w+|postgres_\w+|mysql_\w+|glob|which_secret|"
     r"query|query_table|json_execute_serialized_sql|getenv|current_setting|"
-    r"enable_logging|disable_logging|truncate_duckdb_logs)$",
+    r"enable_logging|disable_logging|truncate_duckdb_logs|enable_profiling|disable_profiling)$",
     re.IGNORECASE,
 )
 
@@ -175,6 +175,7 @@ _PLACEHOLDER = re.compile(r"\{\{\s*\w+\s*\}\}")
 # must never be run: refuse it by name here, before the SQL reaches a connection.
 _REFUSED_CALLS = frozenset({
     "enable_logging", "disable_logging", "truncate_duckdb_logs",
+    "enable_profiling", "disable_profiling",
     "query", "query_table", "json_execute_serialized_sql",
 })
 
@@ -223,6 +224,34 @@ def _serialized(sql: str):
         return None
 
 
+_introspection_tables = None
+
+
+def _introspection_table_names():
+    """The names a bare ``FROM name`` can reach as a table function with no parentheses
+    (``FROM duckdb_databases``, ``FROM pragma_database_list``): the catalog's own table and
+    table-macro functions, and the ``pragma_`` table form of every pragma, that the function
+    blocklist names. Matched exactly, so an ordinary table called ``read_events`` or
+    ``duckdb_databases_backup`` is not mistaken for one (BUG-616). None when the catalog cannot
+    be listed; the caller then falls back to the broad pattern."""
+    global _introspection_tables
+    if _introspection_tables is None:
+        try:
+            with _parse_lock:
+                rows = _parser_connection().execute(
+                    "SELECT DISTINCT lower(function_name) FROM duckdb_functions() "
+                    "WHERE function_type IN ('table', 'table_macro') "
+                    "UNION SELECT DISTINCT 'pragma_' || lower(function_name) FROM duckdb_functions() "
+                    "WHERE function_type = 'pragma'"
+                ).fetchall()
+        except ImportError as exc:
+            raise _ParserUnavailable from exc
+        except Exception:
+            return None
+        _introspection_tables = frozenset(r[0] for r in rows if _BLOCKED_FUNCTION.match(r[0]))
+    return _introspection_tables
+
+
 def _collect(tree, key):
     out = []
 
@@ -263,6 +292,29 @@ def _single_query_tree(expr: str):
 _IDENTIFIER = re.compile(r'"(?:[^"]|"")*"|[^\W\d][\w$]*')
 
 
+def _lex(sql: str):
+    """DuckDB's lexer as ``(index, kind)`` pairs, ``index`` being a position in the Python string.
+
+    ``duckdb.tokenize`` reports offsets into the UTF-8 BYTES of the text. One accented letter,
+    CJK character or emoji anywhere before a token shifts every later offset, so a scan that
+    indexes the string with them reads the wrong place: ``/* x */ CALL query(...)`` with an
+    accented letter in the comment was never seen as a call, and the call aborted the process
+    (BUG-619). Raises if the text cannot be encoded or an offset is not a character boundary;
+    callers fail closed."""
+    import duckdb
+
+    tokens = duckdb.tokenize(sql)
+    if sql.isascii():
+        return tokens
+    index_of = {}
+    byte = 0
+    for index, char in enumerate(sql):
+        index_of[byte] = index
+        byte += len(char.encode("utf-8"))
+    index_of[byte] = len(sql)
+    return [(index_of[offset], kind) for offset, kind in tokens]
+
+
 def _tokens_call_refused_function(sql: str) -> bool:
     """True if DuckDB's own lexer reads a refused function CALL in ``sql``.
 
@@ -275,7 +327,7 @@ def _tokens_call_refused_function(sql: str) -> bool:
     except ImportError as exc:
         raise _ParserUnavailable from exc
     try:
-        tokens = duckdb.tokenize(sql)
+        tokens = _lex(sql)
     except Exception:
         return True  # not even DuckDB's lexer can read it: fail closed
     named = (duckdb.token_type.identifier, duckdb.token_type.keyword)
@@ -292,6 +344,77 @@ def _tokens_call_refused_function(sql: str) -> bool:
         if name.lower() in _REFUSED_CALLS and sql[next_offset:next_offset + 1] == "(":
             return True
     return False
+
+
+# The keywords that end a PIVOT statement's ON list, at the statement's own nesting level.
+_PIVOT_ON_END = frozenset({"using", "group", "order", "limit"})
+
+
+def _pivot_with_probe_values(sql: str):
+    """A PIVOT statement with a dummy ``IN ('x')`` added to every ON column that has none, or
+    None when ``sql`` cannot be read that way (BUG-617).
+
+    DuckDB expands a PIVOT with no IN list into several statements (SET, CREATE TYPE, SELECT,
+    SET), which ``json_serialize_sql`` refuses to read; with a list it is one SELECT it can read,
+    so the same function and table checks apply. The result is only parsed, never run: the text
+    only grows by those lists, so every function, table and string the statement names is still
+    in it, and anything this cannot place correctly fails to parse and is refused."""
+    try:
+        import duckdb
+
+        tokens = _lex(sql)
+    except Exception:
+        return None
+    named = (duckdb.token_type.identifier, duckdb.token_type.keyword)
+    depth = 0
+    in_on_list = False
+    has_in = False
+    inserts = []
+    ended = False
+    for offset, kind in tokens:
+        char = sql[offset]
+        if kind not in named:
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            elif char == "," and depth == 0 and in_on_list:
+                if not has_in:
+                    inserts.append(offset)
+                has_in = False
+            continue
+        if depth or char == '"':
+            continue
+        match = _IDENTIFIER.match(sql, offset)
+        if match is None:
+            return None
+        word = match.group(0).lower()
+        if not in_on_list:
+            in_on_list = word == "on"
+        elif word == "in":
+            has_in = True
+        elif word in _PIVOT_ON_END:
+            if not has_in:
+                inserts.append(offset)
+            ended = True
+            break
+    if in_on_list and not ended and not has_in:
+        inserts.append(len(sql))
+    if not inserts:
+        return None
+    for offset in reversed(inserts):
+        sql = sql[:offset] + " IN ('__aura_probe') " + sql[offset:]
+    return sql
+
+
+def _leading_word(sql: str) -> str:
+    """The first word of ``sql`` as DuckDB's lexer reads it, lower-cased ('' if there is none)."""
+    try:
+        tokens = _lex(sql)
+    except Exception:
+        return ""
+    match = _IDENTIFIER.match(sql, tokens[0][0]) if tokens else None
+    return match.group(0).lower() if match else ""
 
 
 def reject_logging_calls(sql: str) -> None:
@@ -312,7 +435,7 @@ def reject_logging_calls(sql: str) -> None:
     else:
         refused = _tokens_call_refused_function(sql)
     if refused:
-        raise ValueError("SQL may not configure DuckDB logging or run a string as SQL")
+        raise ValueError("SQL may not configure DuckDB logging or profiling or run a string as SQL")
 
 
 def reject_logging_sql(sql: str) -> None:
@@ -341,6 +464,9 @@ def _validate_with_parser(expr: str) -> None:
     bare = _strip_quoted(expr)
     _reject_structure(bare)
     tree = _single_query_tree(expr)
+    if tree is None and _leading_word(expr) == "pivot":
+        probe = _pivot_with_probe_values(expr)
+        tree = _single_query_tree(probe) if probe else None
     if tree is None:
         raise ValueError(
             "expression must be a single read-only query (no second statement, "
@@ -354,8 +480,11 @@ def _validate_with_parser(expr: str) -> None:
                 "expression may not call file/network, scanner, dynamic-SQL, "
                 "logging or introspection functions"
             )
+    introspection = _introspection_table_names()
     for table in _collect(tree, "table_name"):
-        if _PATH_LIKE_TABLE.search(table) or _BLOCKED_FUNCTION.match(table.strip()):
+        name = table.strip()
+        blocked = name.lower() in introspection if introspection is not None else bool(_BLOCKED_FUNCTION.match(name))
+        if _PATH_LIKE_TABLE.search(table) or blocked:
             raise ValueError(
                 "expression may not reference a file path or an introspection "
                 "catalog as a table (a replacement scan, e.g. FROM '/path')"

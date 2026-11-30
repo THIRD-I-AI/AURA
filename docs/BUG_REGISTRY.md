@@ -5743,6 +5743,30 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a tenant uploads an application-log table and runs `SELECT logging_level, count(*) FROM app_logs GROUP BY logging_level`. `/execute`, the chat agents, saved queries and the connector refuse it with "SQL may not configure DuckDB logging".
 - **Fix:** the raw-text pattern is narrowed to the three function names; the parser layer still refuses every call and every run-time-built name. `tests/test_bug614_logging_guard_overrefusal.py` pins both halves: log-analysis SQL passes (it fails on the old guard), the three functions stay refused, and each logging-setting statement runs in a subprocess on a locked connection and is refused by the lock without aborting the process, so a DuckDB upgrade that weakened the lock would fail the file. Remaining price: a column literally named `enable_logging`, `disable_logging` or `truncate_duckdb_logs` is still refused.
 
+## BUG-615: `which_secret` is not on the expression guard's blocklist, so a pipeline expression can ask which stored secret covers a path
+- **Status:** fixed
+- **Found by:** the independent adversarial review of #820 (a sweep of DuckDB's whole function catalog against the blocklist), 2026-11-28.
+- **Severity:** low (metadata only: the name and kind of the secret that applies to a path; in `AURA_STORAGE_BACKEND=s3` mode `shared/storage/s3.py` registers a named secret on every connection; no key material is returned)
+- **Root cause:** `_BLOCKED_FUNCTION` in `aurabackend/shared/sql_expression_guard.py` lists the introspection functions that leak server paths and configuration, but not `which_secret`.
+- **Failure scenario:** `SELECT * FROM which_secret('s3://bucket/key', 's3')` in a CUSTOM_SQL step passes validation and returns the secret's name.
+- **Fix:** `which_secret` is blocked, quoted or not, in any case. Tests in `tests/test_bug615_617_guard_accuracy.py`.
+
+## BUG-616: the expression guard refuses ordinary tables whose names merely look like a blocked function (`read_events`, `duckdb_databases_backup`, `mysql_orders`)
+- **Status:** fixed
+- **Found by:** the same review, 2026-11-28.
+- **Severity:** low (a false refusal)
+- **Root cause:** the table-name check reused the function-name pattern (`read_*`, `duckdb_*`, `pragma_*`, `mysql_*`, `postgres_*`, `delta_*` ...) against the names in a FROM clause. It exists to catch a zero-argument table function used without parentheses (`FROM duckdb_databases`), which is a fixed list, not a pattern.
+- **Failure scenario:** a pipeline step `SELECT * FROM read_events` or `FROM mysql_orders` is refused as "an introspection catalog used as a table".
+- **Fix:** the exact names come from DuckDB's own catalog (`duckdb_functions()`: the table and table-macro functions, and `pragma_<name>` for every pragma), filtered by the blocklist and cached. If the catalog cannot be listed the broad pattern still decides, so it fails closed. The real catalogs (`duckdb_databases`, `duckdb_settings`, `pragma_database_list` ...) and file paths used as tables stay refused.
+
+## BUG-617: a PIVOT statement without an IN list is refused as "not a single read-only query"
+- **Status:** fixed
+- **Found by:** the same review, 2026-11-28.
+- **Severity:** medium (a regression against the keyword guard that preceded BUG-599; the engine's own PIVOT step is unaffected, it does not pass through the guard)
+- **Root cause:** DuckDB expands `PIVOT t ON col USING agg` into several statements (SET, CREATE TYPE, SELECT, SET). `json_serialize_sql` reads one SELECT only, so the parser-based guard had nothing to check and refused the text.
+- **Failure scenario:** a CUSTOM_SQL step `PIVOT {{prev}} ON region USING SUM(amount)`, which worked before BUG-599 and runs on a locked connection, fails with "expression must be a single read-only query".
+- **Fix:** a PIVOT statement is read through a parse-only copy that carries a dummy `IN ('__aura_probe')` list on every ON column that has none, so the same function-name, table-name and path checks apply to its whole text. The copy is never run, and it only grows by those lists; anything the rewrite cannot place fails to parse and is refused.
+
 ## BUG-618: A detection-only batch holds clean rows that lie past the unit-fault reach: heavy-tailed columns and rare sentinel values lose rows to a heuristic
 - **Status:** open
 - **Found by:** adversarial review of PR #806 (third round, q3b_reach_rows.py and a sentinel probe), 2026-11-28.
@@ -5751,7 +5775,23 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** Ten-column 300-row batches hold a row in 3 to 5% of batches for Cauchy columns and 1.7 to 2.3% for zipf(2.0). A column with a rare sentinel (age 18 to 90 plus 0.5% 999) has the sentinel rows held in 26 to 61% of batches at baselines of 200 to 500 rows. Only those rows are held, never the batch.
 - **Fix:** pending. Take the reach from more than one baseline histogram: a declared range or sentinel list, or the values past the range that earlier accepted batches carried (the baseline-growth follow-up).
 
-## BUG-619: The unit-fault reach's per-batch exponent lets unit faults on compact columns through, returned healed=true
+## BUG-619: The logging guard's lexer fallback reads DuckDB's byte offsets as character positions, so one non-ASCII character before a call hides it and the process aborts
+- **Status:** fixed
+- **Found by:** the independent adversarial review of the merged guard (main d7f48f7), reproduced 2026-11-30 with subprocess aborts.
+- **Severity:** critical (BUG-598's whole-process abort, reachable by any authenticated tenant with a single accented character)
+- **Root cause:** for SQL that is not a single SELECT (CALL, PREPARE, a stacked statement, a stored CREATE VIEW) `_tokens_call_refused_function` in `aurabackend/shared/sql_expression_guard.py` reads `duckdb.tokenize(sql)`, which reports offsets into the UTF-8 bytes of the text, and indexed the Python string with them. A multi-byte character anywhere earlier shifts every later offset, so the call name was read at the wrong place and never matched.
+- **Failure scenario:** `/* a comment with an accented letter */ CALL query('SELECT * FROM enable_' || 'logging(storage=''file'', storage_path=''X'')')`, the same after `SELECT 'an accented letter';`, or with a CJK character or an emoji instead, passed `reject_logging_sql`; on a locked connection it aborts the process (exit 0xC0000409 on Windows). Reached through saved queries (creation, dashboard tiles, the scheduler), the chat agents, the connector and a tenant's stored views. `validate_sql_expression` (pipeline, ETL, causal) never used this fallback and was not affected.
+- **Fix:** `_lex` converts the lexer's byte offsets to string positions, and fails closed if the text cannot be encoded or an offset is not a character boundary. Tests: `tests/test_bug619_tokenizer_offsets.py` (27, of which 17 fail on the old guard) with real accented, CJK, emoji, combining and no-break-space text, a stored view and the connector.
+
+## BUG-620: `enable_profiling` and `disable_profiling` are refused by no layer of the SQL guard, and a call with a save location bricks a locked connection
+- **Status:** fixed
+- **Found by:** the independent adversarial review of the merged guard, confirmed by hand 2026-11-30.
+- **Severity:** low (the damage stays on the one connection: no process abort for any number of failed statements, 0 to 6, on duckdb 1.5.2, where the `enable_logging` control aborts at an odd count)
+- **Root cause:** `CALL enable_profiling(format='json', save_location='<path>')` succeeds on a connection locked with `lock_configuration=true`, because it is a function parameter and not a setting. Afterwards every statement on that connection fails with `INTERNAL Error: Attempted to dereference unique_ptr that is NULL`. Nothing in `reject_logging_sql` or `validate_sql_expression` named it.
+- **Failure scenario:** a dashboard render runs every tile on one locked connection; a saved query that calls `enable_profiling` makes all the other tiles of that render fail. Per request, one tenant only; no cross-tenant effect and no process abort.
+- **Fix:** `enable_profiling` and `disable_profiling` join the refused calls of the parser and lexer layers and the expression guard's function blocklist. The raw-text layer is left alone, so a column called `enable_profiling` still works. Tests in `tests/test_bug615_617_guard_accuracy.py`.
+
+## BUG-621: The unit-fault reach's per-batch exponent lets unit faults on compact columns through, returned healed=true
 - **Status:** open
 - **Found by:** adversarial review of PR #806 (third round, S4b and r1_reach repros), 2026-11-28.
 - **Severity:** medium (wrong data returned)
