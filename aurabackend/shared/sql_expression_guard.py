@@ -291,6 +291,29 @@ def _single_query_tree(expr: str):
 _IDENTIFIER = re.compile(r'"(?:[^"]|"")*"|[^\W\d][\w$]*')
 
 
+def _lex(sql: str):
+    """DuckDB's lexer as ``(index, kind)`` pairs, ``index`` being a position in the Python string.
+
+    ``duckdb.tokenize`` reports offsets into the UTF-8 BYTES of the text. One accented letter,
+    CJK character or emoji anywhere before a token shifts every later offset, so a scan that
+    indexes the string with them reads the wrong place: ``/* x */ CALL query(...)`` with an
+    accented letter in the comment was never seen as a call, and the call aborted the process
+    (BUG-619). Raises if the text cannot be encoded or an offset is not a character boundary;
+    callers fail closed."""
+    import duckdb
+
+    tokens = duckdb.tokenize(sql)
+    if sql.isascii():
+        return tokens
+    index_of = {}
+    byte = 0
+    for index, char in enumerate(sql):
+        index_of[byte] = index
+        byte += len(char.encode("utf-8"))
+    index_of[byte] = len(sql)
+    return [(index_of[offset], kind) for offset, kind in tokens]
+
+
 def _tokens_call_refused_function(sql: str) -> bool:
     """True if DuckDB's own lexer reads a refused function CALL in ``sql``.
 
@@ -303,7 +326,7 @@ def _tokens_call_refused_function(sql: str) -> bool:
     except ImportError as exc:
         raise _ParserUnavailable from exc
     try:
-        tokens = duckdb.tokenize(sql)
+        tokens = _lex(sql)
     except Exception:
         return True  # not even DuckDB's lexer can read it: fail closed
     named = (duckdb.token_type.identifier, duckdb.token_type.keyword)
