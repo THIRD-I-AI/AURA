@@ -565,6 +565,12 @@ async def uasr_heal(req: Dict[str, Any], request: Request):
     return await _uasr("POST", "/uasr/heal", 60, request, json=req)
 
 
+@router.get("/uasr/receipts/keys")
+async def uasr_receipt_keys(request: Request):
+    """The public keys UASR receipts are signed with (kid, dates, status), for offline verification."""
+    return await _uasr("GET", "/uasr/receipts/keys", 15, request)
+
+
 @router.get("/uasr/metrics")
 async def uasr_metrics(request: Request):
     return await _uasr("GET", "/uasr/metrics", 15, request)

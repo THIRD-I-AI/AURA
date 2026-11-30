@@ -41,6 +41,22 @@ async with AsyncUASRClient("http://localhost:8000") as uasr:
     result = await uasr.ingest("orders", rows=new_batch)
 ```
 
+## Drop-in healing for vendor feeds
+
+```python
+from uasr_client import UASRClient
+
+uasr = UASRClient("https://HOST/api/v1", api_key=TOKEN)          # quarantine_only unless you say otherwise
+clean, quarantined, repairs, alerts, receipt = uasr.heal("vendor_orders", df)   # a DataFrame or a list of dicts
+```
+
+`heal` returns the rows UASR let through, the rows it held back (each exactly as sent, with its position and the
+reason), the repairs it applied or only proposed, any alerts (duplicate ids, null spikes), and a signed receipt it has
+already verified. `mode="quarantine_only"` changes nothing you sent; `mode="auto_heal_proven"` applies only repairs the
+batch itself proves, behind a canary that rolls them back. The guarantees, the limits and how receipts and signing keys
+work are in [`docs/UASR_QUICKSTART.md`](../docs/UASR_QUICKSTART.md); `examples/vendor_feed_demo.py` runs a messy
+week of partner data through both modes in two minutes, in-process or against a live deployment.
+
 ## CLI
 
 ```bash

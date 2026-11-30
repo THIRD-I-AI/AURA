@@ -14,10 +14,14 @@ provided; they share request/response handling via a small mixin.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+import json
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import httpx
 
+from .heal import MODES, HealResult, to_rows
 from .models import (
     BaselineResult,
     DeploymentInfo,
@@ -26,6 +30,7 @@ from .models import (
     MetricsSnapshot,
     SourceInfo,
 )
+from .receipt import ReceiptCheck, verify_receipt
 
 DEFAULT_TIMEOUT = 30.0
 _USER_AGENT = "uasr-client/0.1.0"
@@ -40,6 +45,10 @@ class UASRError(Exception):
 
 class UASRConnectionError(UASRError):
     """The service could not be reached."""
+
+
+class ReceiptError(UASRError):
+    """A heal's receipt is missing, does not match the data, or is not trusted."""
 
 
 class UASRAPIError(UASRError):
@@ -93,7 +102,12 @@ class UASRClient:
         timeout: float = DEFAULT_TIMEOUT,
         api_key: Optional[str] = None,
         transport: Optional[httpx.BaseTransport] = None,
+        mode: str = "quarantine_only",
+        verify_receipts: bool = True,
+        pinned_keys: Union[None, List[Dict[str, Any]], str, Path] = None,
     ):
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
         headers = {"User-Agent": _USER_AGENT}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -103,6 +117,11 @@ class UASRClient:
             headers=headers,
             transport=transport,
         )
+        self.mode = mode
+        self.verify_receipts = verify_receipts
+        self._pinned = pinned_keys is not None
+        self._keys: Optional[List[Dict[str, Any]]] = self._load_keys(pinned_keys) if self._pinned else None
+        self._seeded: set = set()
 
     # -- lifecycle ----------------------------------------------------
     def close(self) -> None:
@@ -153,6 +172,98 @@ class UASRClient:
         if metadata:
             body["metadata"] = metadata
         return IngestResult.model_validate(self._request("POST", "/uasr/ingest", json=body))
+
+    # -- drop-in healing ------------------------------------------------
+    def baseline(
+        self,
+        source_id: str,
+        batch: Any,
+        *,
+        replace: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Register ``batch`` (a list of dicts or a DataFrame) as the reference for ``source_id``. An
+        existing baseline is kept unless ``replace=True``: replacing it makes today's drift the new normal."""
+        out = self._request("POST", "/uasr/baseline", json={
+            "source_id": source_id, "rows": to_rows(batch), "only_if_absent": not replace,
+            "metadata": metadata or {}})
+        self._seeded.add(source_id)
+        return out
+
+    def heal(
+        self,
+        source_id: str,
+        batch: Any,
+        *,
+        mode: Optional[str] = None,
+        batch_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> HealResult:
+        """Send one batch through UASR and get back ``(clean, quarantined, repairs, alerts, receipt)``.
+
+        The first batch you send for a source becomes its baseline (the reference every later batch is
+        compared against): send a known-good batch first, or call ``baseline`` yourself.
+
+        ``mode="quarantine_only"`` (the default) changes nothing you sent: rows come back as sent, rows a
+        *proven* repair would have touched are held back with that reason, and the repair is returned as
+        a proposal (``applied`` False). ``mode="auto_heal_proven"`` applies the repairs the batch itself
+        proves (a rename, a lossless retype, a unit change) behind a canary that rolls them back if later
+        batches contradict them; rows nothing proves are still held back, never guessed.
+
+        Every heal comes back with a signed receipt. By default it is verified before this returns, and
+        ``ReceiptError`` is raised if it is missing, does not match the data, or is not trusted."""
+        mode = mode or self.mode
+        if mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
+        rows = to_rows(batch)
+        if not rows:
+            return HealResult({"status": "empty", "mode": mode, "healed": True, "rows": [],
+                               "quarantined_rows": [], "repairs": [], "alerts": []}, rows, self)
+        baselined = False
+        if source_id not in self._seeded:
+            baselined = self.baseline(source_id, rows, metadata=metadata).get("status") == "registered"
+        raw = self._request("POST", "/uasr/heal", json={
+            "source_id": source_id, "batch_id": batch_id or uuid.uuid4().hex, "rows": rows, "mode": mode,
+            "metadata": metadata or {}})
+        if mode == "quarantine_only" and raw.get("mode") != mode:
+            # An older service ignores the field and would apply repairs: never let that pass silently.
+            raise UASRError("the service did not confirm mode=quarantine_only (it may be too old to support "
+                            "it), so nothing it returned can be trusted to be unchanged")
+        result = HealResult(raw, rows, self, baselined=baselined)
+        if self.verify_receipts:
+            if result.receipt is None:
+                raise ReceiptError("the service returned no receipt"
+                                   + (f": {raw['receipt_error']}" if raw.get("receipt_error") else ""))
+            check = result.verify()
+            if not check.trusted:
+                raise ReceiptError("the receipt is not trusted: " + "; ".join(check.problems))
+        return result
+
+    # -- receipts ---------------------------------------------------------
+    @staticmethod
+    def _load_keys(keys: Union[List[Dict[str, Any]], str, Path]) -> List[Dict[str, Any]]:
+        if isinstance(keys, (str, Path)):
+            keys = json.loads(Path(keys).read_text(encoding="utf-8"))
+        return keys["keys"] if isinstance(keys, dict) else list(keys)
+
+    def public_keys(self, refresh: bool = False) -> List[Dict[str, Any]]:
+        """The keys receipts are signed with, each with its dates and status. Fetched from the service
+        unless you passed ``pinned_keys=`` (a list, or the path of a file ``save_public_keys`` wrote)."""
+        if self._keys is None or (refresh and not self._pinned):
+            self._keys = self._request("GET", "/uasr/receipts/keys").get("keys", [])
+        return self._keys
+
+    def save_public_keys(self, path: Union[str, Path]) -> None:
+        """Keep today's key list, so later receipts can be checked without trusting the service's list."""
+        Path(path).write_text(json.dumps({"keys": self.public_keys(refresh=True)}, indent=2), encoding="utf-8")
+
+    def _verify_receipt(self, receipt: Dict[str, Any], sent: List[Dict[str, Any]], rows: List[Dict[str, Any]],
+                        held: List[Dict[str, Any]]) -> ReceiptCheck:
+        check = verify_receipt(receipt, self.public_keys(), sent_rows=sent, rows=rows, quarantined_rows=held)
+        if not check.valid and any("no key" in p for p in check.problems) and not self._pinned:
+            check = verify_receipt(receipt, self.public_keys(refresh=True), sent_rows=sent, rows=rows,
+                                   quarantined_rows=held)  # the key may have been rotated in since we looked
+        return check
 
     def gate_check(
         self,
