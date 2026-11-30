@@ -1,0 +1,173 @@
+"""UASR receipts: what a signed, ledger-chained receipt of a heal says and what it refuses to say.
+
+Real Ed25519 keys in a temp keyring, a real SQLite audit ledger, no mocks."""
+from __future__ import annotations
+
+import copy
+import os
+import sys
+import uuid
+
+import pytest
+import pytest_asyncio
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from shared import audit_ledger as L  # noqa: E402
+from shared.receipt_keys import Keyring  # noqa: E402
+from uasr import receipts as R  # noqa: E402
+
+SENT = [{"order_id": 1, "amount": 1250}, {"order_id": 2, "amount": 990}, {"order_id": 2, "amount": 990},
+        {"order_id": 4, "amount": "x"}]
+HEALED = [{"order_id": 1, "amount": 12.5}, {"order_id": 2, "amount": 9.9}]
+HELD = [{"index": 2, "row": SENT[2], "reason": "duplicate order_id 2"},
+        {"index": 3, "row": SENT[3], "reason": "amount is not a number"}]
+RESPONSE = {
+    "status": "healed", "healed": False, "degraded": True, "drift_detected": True, "drift_type": "unit_change",
+    "rows": HEALED, "quarantined_rows": HELD,
+    "repairs": [{"type": "rescale", "column": "amount", "proof": {"factor": 100, "rank_test_p": 0.7}}],
+    "alerts": [{"type": "duplicates", "details": "1 duplicate key"}],
+    "canary": {"opened": [{"type": "rescale", "column": "amount", "param": "100", "status": "watching",
+                           "reason": None, "watch_id": "w1", "batches_seen": 0}], "kept": [], "rolled_back": []},
+}
+
+
+@pytest_asyncio.fixture
+async def env(tmp_path, monkeypatch):
+    db = tmp_path / ("l_" + uuid.uuid4().hex + ".db")
+    monkeypatch.setenv("AURA_LEDGER_DATABASE_URL", f"sqlite+aiosqlite:///{db}")
+    L._engine = None
+    L._session_factory = None
+    L._schema_initialized = False
+    L._tenant_locks.clear()
+    await L.init_database()
+    yield Keyring(tmp_path / "keys")
+    await L.close_database()
+
+
+async def _issue(ring, response=RESPONSE, mode="auto_heal_proven", tenant="acme"):
+    return await R.issue_receipt(tenant_id=tenant, source_id="vendor_orders", batch_id="b1", mode=mode,
+                                 sent_count=len(SENT), sent_sha256=R.rows_sha256(SENT), response=response,
+                                 keyring=ring)
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_describes_the_batch_without_containing_it(env):
+    receipt = await _issue(env)
+    body = receipt["body"]
+    assert body["counts"] == {"sent": 4, "clean": 0, "repaired": 2, "quarantined": 2}
+    assert body["mode"] == "auto_heal_proven" and body["source_id"] == "vendor_orders"
+    assert body["repairs"][0]["type"] == "rescale" and body["repairs"][0]["proof_sha256"].startswith("sha256:")
+    assert body["quarantine_reasons"] == [{"count": 1, "reason": "amount is not a number"},
+                                          {"count": 1, "reason": "duplicate order_id 2"}]
+    opened = body["canary"]["opened"][0]
+    assert opened["status"] == "watching" and "batches_seen" not in opened
+    assert "1250" not in str(receipt)  # no row data in the receipt
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_verifies_against_the_key_list_and_the_data(env):
+    receipt = await _issue(env)
+    check = R.verify_receipt(receipt, env.public_keys(), sent_rows=SENT, rows=HEALED, quarantined_rows=HELD)
+    assert check.valid and check.trusted and check.problems == [] and check.key_status == "active"
+
+
+@pytest.mark.asyncio
+async def test_any_edit_to_the_receipt_or_the_data_is_caught(env):
+    receipt = await _issue(env)
+    keys = env.public_keys()
+    edits = {
+        "quarantined count": lambda r: r["body"]["counts"].update(quarantined=0),
+        "a repair": lambda r: r["body"]["repairs"].clear(),
+        "the mode": lambda r: r["body"].update(mode="quarantine_only"),
+        "the ledger link": lambda r: r["ledger"].update(seq=99),
+        "the signature": lambda r: r.update(signature=r["signature"][:-4] + "AAAA"),
+        "the key id": lambda r: r.update(kid="0" * 16),
+    }
+    for name, edit in edits.items():
+        tampered = copy.deepcopy(receipt)
+        edit(tampered)
+        assert not R.verify_receipt(tampered, keys).valid, name
+    assert not R.verify_receipt(receipt, keys, rows=HEALED + [{"order_id": 9}]).valid
+    assert not R.verify_receipt(receipt, keys, sent_rows=SENT[:-1]).valid
+    assert not R.verify_receipt(receipt, keys, quarantined_rows=[]).valid
+    assert not R.verify_receipt({"body": {}}, keys).valid
+
+
+@pytest.mark.asyncio
+async def test_each_receipt_is_chained_into_the_tenants_ledger(env):
+    first, second = await _issue(env), await _issue(env)
+    assert first["ledger"]["seq"] == 1 and second["ledger"]["seq"] == 2
+    assert second["ledger"]["prev_hash"] == first["ledger"]["record_hash"]
+    assert (await L.verify_chain("acme"))["ok"] is True
+    record = await L.record_for_cert("acme", first["ledger"]["cert_hash"])
+    assert record is not None and record.kind == "uasr.heal" and record.subject_id == "vendor_orders"
+    other = await _issue(env, tenant="globex")
+    assert other["ledger"]["seq"] == 1  # chains are per tenant
+
+
+@pytest.mark.asyncio
+async def test_receipts_signed_before_a_rotation_still_verify_and_say_which_key(env):
+    old = await _issue(env)
+    env.rotate("scheduled")
+    new = await _issue(env)
+    keys = env.public_keys()
+    assert old["kid"] != new["kid"]
+    checked_old = R.verify_receipt(old, keys)
+    assert checked_old.valid and checked_old.trusted and checked_old.key_status == "retired"
+    assert R.verify_receipt(new, keys).key_status == "active"
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_key_makes_its_receipts_untrusted_but_not_forgeries(env):
+    receipt = await _issue(env)
+    env.revoke(receipt["kid"], "the server may have been read")
+    check = R.verify_receipt(receipt, env.public_keys())
+    assert check.valid and not check.trusted and "revoked" in " ".join(check.problems)
+
+
+@pytest.mark.asyncio
+async def test_a_clean_batch_gets_a_receipt_too(env):
+    clean = {"status": "clean", "healed": True, "degraded": False, "drift_detected": False, "rows": SENT,
+             "quarantined_rows": [], "repairs": [], "alerts": [],
+             "canary": {"opened": [], "kept": [], "rolled_back": []}}
+    receipt = await _issue(env, response=clean)
+    assert receipt["body"]["counts"] == {"sent": 4, "clean": 4, "repaired": 0, "quarantined": 0}
+    assert R.verify_receipt(receipt, env.public_keys(), sent_rows=SENT, rows=SENT, quarantined_rows=[]).trusted
+
+
+@pytest.mark.asyncio
+async def test_quarantine_only_records_proposals_and_applies_nothing(env):
+    held = [{"index": i, "row": r, "reason": "a proven rescale would change this row"} for i, r in enumerate(SENT)]
+    response = dict(RESPONSE, repairs=[], rows=[], proposed_repairs=RESPONSE["repairs"], quarantined_rows=held)
+    receipt = await _issue(env, response=response, mode="quarantine_only")
+    body = receipt["body"]
+    assert body["repairs"] == [] and body["proposed_repairs"][0]["type"] == "rescale"
+    assert body["counts"] == {"sent": 4, "clean": 0, "repaired": 0, "quarantined": 4}
+
+
+def test_non_finite_numbers_in_a_batch_do_not_break_the_fingerprint():
+    rows = [{"a": float("nan")}, {"a": float("inf")}, {"a": 1.5}]
+    assert R.rows_sha256(rows) == R.rows_sha256([{"a": "NaN"}, {"a": "Infinity"}, {"a": 1.5}])
+    assert R.rows_sha256(rows) != R.rows_sha256([{"a": 1.5}])
+
+
+def test_the_fingerprint_depends_on_every_row_and_their_order():
+    rows = [{"a": 1}, {"a": 2}, {"a": 3}]
+    assert R.rows_sha256(rows) != R.rows_sha256(rows[::-1])
+    assert R.rows_sha256(rows) != R.rows_sha256(rows[:2])
+    assert R.rows_sha256([]) == R.rows_sha256(iter([]))
+    # a row boundary is part of the fingerprint: two rows are not one row with the same text
+    assert R.rows_sha256([{"a": 1}, {"b": 2}]) != R.rows_sha256([{"a": 1, "b": 2}])
+
+
+@pytest.mark.asyncio
+async def test_the_async_fingerprint_equals_the_plain_one_and_yields_to_the_loop():
+    rows = [{"i": i, "s": "café"} for i in range(2503)]
+    assert await R.rows_sha256_async(rows, every=100) == R.rows_sha256(rows)
+    assert await R.rows_sha256_async([]) == R.rows_sha256([])
+
+
+def test_the_canonical_form_ignores_key_order_and_keeps_unicode():
+    assert R.canonical_bytes({"b": 1, "a": {"y": 2, "x": 3}}) == b'{"a":{"x":3,"y":2},"b":1}'
+    assert R.canonical_bytes({"v": "café"}) == '{"v":"café"}'.encode("utf-8")
