@@ -13,6 +13,30 @@
 {$AURA_DOMAIN} {
 	encode gzip
 
+	# BUG-594: an access log that outlives the container. /data here is the caddy-data
+	# volume, so the file survives every redeploy. Caddy already redacts Authorization,
+	# Cookie, Set-Cookie and Proxy-Authorization; the filter below covers the other
+	# places this API carries a credential: the X-API-Key header and the ?token= /
+	# ?api_key= query parameters the collaboration WebSocket accepts. No request body is
+	# ever logged. Rotated: 20 MiB per file, 10 files, nothing older than 30 days.
+	log {
+		output file /data/logs/access.log {
+			roll_size 20MiB
+			roll_keep 10
+			roll_keep_for 720h
+		}
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace token REDACTED
+					replace api_key REDACTED
+				}
+				request>headers>X-Api-Key replace REDACTED
+			}
+		}
+	}
+
 	# API traffic goes to the gateway. Everything the frontend calls lives
 	# under /api/v1/... (see frontend/src/services/api.ts).
 	handle /api/* {
