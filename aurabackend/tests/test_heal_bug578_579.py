@@ -39,7 +39,6 @@ from starlette.requests import Request
 import metadata_store.db as _metadata_db
 from tests.accuracy.datasets import copy_rows, make_dataset
 from uasr import repair_canary, service
-from uasr.actuator_agent import SynthesisActuatorAgent
 from uasr.db import get_session_factory, init_uasr_db
 from uasr.drift_detector import DriftDetector
 from uasr.models import BatchPayload, DriftType
@@ -79,10 +78,6 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture(autouse=True)
 async def _uasr(monkeypatch):
     await init_uasr_db()
@@ -92,7 +87,6 @@ async def _uasr(monkeypatch):
     monkeypatch.setattr(service, "_canary", RepairCanary(N))
     monkeypatch.setattr(service, "_mapek_worker", None)
     monkeypatch.setattr(service, "_SHARED_SHIM_REGISTRY", False)
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
     yield
 
 

@@ -183,6 +183,8 @@ class BaseAgent(ABC):
 
     # Cross-cutting knobs (override in subclasses)
     llm_model_env: Optional[str] = None
+    # False for an agent that must not depend on any model provider (UASR's): it is given no handle at all.
+    uses_llm: bool = True
     retry_on_failure: bool = False
     retry_attempts: int = 3
     retry_initial_delay_seconds: float = 0.5
@@ -194,9 +196,12 @@ class BaseAgent(ABC):
         # Single shared LLM handle per agent instance. get_llm() already
         # caches by (provider, model), so subclasses that share a model
         # share the same wrapper and benefit from the response cache.
-        from shared.llm_provider import get_llm  # late import to avoid cycles
-        model = os.getenv(self.llm_model_env, "") if self.llm_model_env else ""
-        self.llm = get_llm(model=model)
+        if self.uses_llm:
+            from shared.llm_provider import get_llm  # late import to avoid cycles
+            model = os.getenv(self.llm_model_env, "") if self.llm_model_env else ""
+            self.llm = get_llm(model=model)
+        else:
+            self.llm = None
         # Backward-compat alias for older agents that still reference _llm
         self._llm = self.llm
 

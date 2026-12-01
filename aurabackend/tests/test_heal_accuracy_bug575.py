@@ -72,14 +72,9 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture(autouse=True)
 async def _tables(monkeypatch):
     await init_uasr_db()
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
     yield
 
 

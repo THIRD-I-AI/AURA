@@ -55,7 +55,6 @@ from shared.streaming_manager import streaming_manager
 from tests.accuracy.datasets import make_dataset, strict_equal
 from tests.accuracy.faults import build_trial
 from uasr import service
-from uasr.actuator_agent import SynthesisActuatorAgent
 from uasr.db import get_session_factory, init_uasr_db
 
 BATCH = 100
@@ -85,15 +84,10 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture(autouse=True)
 async def _env(tmp_path, monkeypatch):
     await init_uasr_db()
     # No LLM in CI: an unproven fault's proposal path falls back to templates.
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
     monkeypatch.chdir(tmp_path)  # checkpoints
     monkeypatch.setattr(path_confinement, "STREAMING_OUTPUT_ROOT", str(tmp_path / "streaming_output"))
     yield
