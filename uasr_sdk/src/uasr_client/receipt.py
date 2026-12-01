@@ -52,6 +52,73 @@ def rows_sha256(rows: Iterable[Any]) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def _digest(obj: Any) -> str:
+    return sha256_of(obj)
+
+
+def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{"type": r.get("type"), "column": r.get("column"),
+             "proof_sha256": _digest(r.get("proof") or {})} for r in items or []]
+
+
+def _alerts(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{"type": a.get("type"), "sha256": _digest(a)} for a in items or []]
+
+
+def _watches(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    keep = ("type", "column", "param", "status")
+    return [{**{k: w.get(k) for k in keep}, "reason_sha256": _digest(w.get("reason"))} for w in items or []]
+
+
+def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
+    """What a heal response says about itself, in the form the receipt records it (the server's
+    ``uasr/receipts.py::claims_of``). A receipt holds counts, names and digests, never a cell value, so
+    the repairs, alerts and hold reasons in a response are checked against it by recomputing the digests."""
+    rows = response.get("rows") or []
+    held = response.get("quarantined_rows") or []
+    applied = response.get("repairs") or []
+    changing = [r for r in applied if r.get("type") != "new_column"]
+    reasons: Dict[str, int] = {}
+    for q in held:
+        reason = str(q.get("reason", ""))
+        reasons[reason] = reasons.get(reason, 0) + 1
+    canary = response.get("canary") or {}
+    return {
+        "outcome": {
+            "status": response.get("status"), "healed": bool(response.get("healed")),
+            "degraded": bool(response.get("degraded")),
+            "drift_detected": bool(response.get("drift_detected")),
+            "drift_type": response.get("drift_type"),
+        },
+        "counts": {
+            "clean": 0 if changing else len(rows),
+            "repaired": len(rows) if changing else 0,
+            "quarantined": len(held),
+        },
+        "repairs": _repairs(applied),
+        "proposed_repairs": _repairs(response.get("proposed_repairs")),
+        "quarantine_reasons": sorted(({"reason_sha256": sha256_of(r), "count": n} for r, n in reasons.items()),
+                                     key=lambda d: d["reason_sha256"]),
+        "alerts": _alerts(response.get("alerts")),
+        "canary": {name: _watches(canary.get(name)) for name in ("opened", "kept", "rolled_back")},
+    }
+
+
+def claim_problems(body: Dict[str, Any], response: Dict[str, Any], *, source_id: Optional[str] = None,
+                   mode: Optional[str] = None, sent_count: Optional[int] = None) -> List[str]:
+    """The ways a receipt body differs from what the response it came with says about itself."""
+    expected = claims_of(response)
+    if sent_count is not None:
+        expected["counts"] = {"sent": sent_count, **expected["counts"]}
+    elif isinstance(body.get("counts"), dict):
+        body = {**body, "counts": {k: v for k, v in body["counts"].items() if k != "sent"}}
+    for key, value in (("source_id", source_id), ("mode", mode), ("batch_id", response.get("batch_id"))):
+        if value is not None:
+            expected[key] = value
+    return [f"the receipt's {key} is not what the response says" for key, value in expected.items()
+            if body.get(key) != value]
+
+
 @dataclass
 class ReceiptCheck:
     valid: bool                      # signature good, body bound to its ledger link, data matches
@@ -91,8 +158,11 @@ def _check_signature(payload: bytes, kid: str, signature: str, public_keys: List
 def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *,
                    sent_rows: Optional[List[Dict[str, Any]]] = None,
                    rows: Optional[List[Dict[str, Any]]] = None,
-                   quarantined_rows: Optional[List[Dict[str, Any]]] = None) -> ReceiptCheck:
-    """Check a receipt against the key list and, when given, the data it claims to describe."""
+                   quarantined_rows: Optional[List[Dict[str, Any]]] = None,
+                   response: Optional[Dict[str, Any]] = None, source_id: Optional[str] = None,
+                   mode: Optional[str] = None) -> ReceiptCheck:
+    """Check a receipt against the key list and, when given, the data it claims to describe and the
+    response (repairs, alerts, hold reasons, counts) it came with."""
     problems: List[str] = []
     try:
         body, ledger = receipt["body"], receipt["ledger"]
@@ -113,5 +183,10 @@ def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *
         if data is not None and rows_sha256(data) != expected:
             data_matches = False
             problems.append(f"the {label} are not the ones this receipt describes")
+    if response is not None:
+        for problem in claim_problems(body, response, source_id=source_id, mode=mode,
+                                      sent_count=None if sent_rows is None else len(sent_rows)):
+            data_matches = False
+            problems.append(problem)
     valid = sig_valid and bound and data_matches
     return ReceiptCheck(valid=valid, trusted=valid and sig_trusted, kid=kid, key_status=status, problems=problems)

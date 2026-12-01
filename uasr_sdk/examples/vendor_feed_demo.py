@@ -25,7 +25,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NoReturn, Optional
 
 import httpx
 
@@ -219,7 +219,7 @@ def run_demo(url: str, api_key: Optional[str] = None, transport: Optional[httpx.
     return outcome
 
 
-def main() -> int:
+def main() -> NoReturn:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--url", help="a live AURA API base, e.g. https://HOST/api/v1 (default: in-process)")
     parser.add_argument("--api-key", default=os.environ.get("AURA_TOKEN"), help="bearer token for --url")
@@ -237,4 +237,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

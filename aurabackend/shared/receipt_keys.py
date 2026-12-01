@@ -94,9 +94,14 @@ class Keyring:
             keys = data["keys"]
             if not isinstance(keys, list):
                 raise TypeError("keys is not a list")
-            return keys
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise KeyringError(f"receipt keyring {path} is unreadable: {exc}") from exc
+        if not keys and any(self._dir.glob("receipt-*.pem")):
+            # A file that lists no key beside key files that exist is a truncated keyring, not a new
+            # one: starting afresh would orphan every key already issued.
+            raise KeyringError(f"receipt keyring {path} lists no keys, but key files exist beside it; "
+                               "restore the keyring from a backup instead of starting a new one")
+        return keys
 
     def _write(self, keys: List[Dict[str, Any]]) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -104,6 +109,8 @@ class Keyring:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({"version": 1, "keys": keys}, fh, indent=2, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())  # a crash after the replace must not leave an empty keyring behind
             os.replace(tmp, self._dir / _KEYRING_FILE)
         except OSError as exc:
             raise KeyringError(f"cannot write the receipt keyring in {self._dir}: {exc}") from exc

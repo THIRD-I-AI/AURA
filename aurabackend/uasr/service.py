@@ -33,7 +33,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.logging_config import get_logger
-from shared.receipt_keys import default_keyring
+from shared.receipt_keys import KeyringError, default_keyring
 from shared.service_factory import create_service
 
 from .cross_source_heal import attempt_cross_source_heal
@@ -926,7 +926,7 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     a rename, retype or unit fix whose rule the batch itself satisfies, re-proven
     on every batch (``RecoveryLoop.prove_repairs``). A new column is kept. Rows no
     rule covers are never altered: they come back in ``quarantined_rows`` exactly
-    as they were sent (after any standing shims), each with its reason, and a
+    as they were sent (after any standing shims, which ``quarantine_only`` does not apply), each with its reason, and a
     batch-level fault no rule can prove quarantines the whole batch. ``rows`` plus
     ``quarantined_rows`` hold every row the caller sent exactly once; ``index`` is a
     quarantined row's position in it. Standing shims are only those a human approved
@@ -985,6 +985,15 @@ async def _attach_receipt(out: Dict[str, Any], *, tenant: Optional[str], source_
         out["receipt"] = await issue_receipt(
             tenant_id=tenant or "unscoped", source_id=source_id, batch_id=batch_id, mode=mode,
             sent_count=sent_count, sent_sha256=sent_sha256, response=out)
+    except asyncio.TimeoutError:
+        logger.error("the audit ledger did not answer in time: no receipt for batch %s of source %s",
+                     batch_id, source_id)
+        out["receipt"] = None
+        out["receipt_error"] = "the audit ledger did not answer in time, so no receipt was issued"
+    except KeyringError:
+        logger.exception("the receipt keyring is unreadable: no receipt for batch %s of source %s", batch_id, source_id)
+        out["receipt"] = None
+        out["receipt_error"] = "the receipt signing keyring is unreadable, so no receipt was issued"
     except Exception:
         logger.exception("could not issue the receipt for batch %s of source %s", batch_id, source_id)
         out["receipt"] = None
@@ -1043,7 +1052,9 @@ async def _heal_locked(
     # 1. Apply shims already deployed for this source, so drift that was
     #    resolved earlier does not re-fire on every batch.
     await _sync_shims(batch.source_id)
-    standing = len(_loop.get_deployed_shims(batch.source_id))
+    # quarantine_only changes no value, so a shim an operator approved earlier is not applied to this
+    # batch either: its rows come back as sent, and the drift that shim answers is quarantined again.
+    standing = 0 if mode == "quarantine_only" else len(_loop.get_deployed_shims(batch.source_id))
     standing_applied = 0
     if standing:
         # A shim may change its input in place; keep the rows as sent.
@@ -1663,7 +1674,11 @@ async def list_references(source_id: str, request: Request):
 async def receipt_keys() -> Dict[str, Any]:
     """The public keys that receipts are signed with, each with the dates it was current and its
     status (``active``, ``retired`` or ``revoked``). A receipt names the key that signed it."""
-    return {"keys": await asyncio.to_thread(default_keyring().public_keys)}
+    try:
+        return {"keys": await asyncio.to_thread(default_keyring().public_keys)}
+    except KeyringError:
+        logger.exception("the receipt keyring is unreadable")
+        raise HTTPException(status_code=503, detail="the receipt signing keys cannot be read; see the service log")
 
 
 @app.get("/uasr/sources")
