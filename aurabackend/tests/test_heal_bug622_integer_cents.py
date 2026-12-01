@@ -1,0 +1,170 @@
+"""BUG-622: a unit change in integer cents on a two-decimal money column.
+
+A vendor that switches an `amount` column from dollars (19.99) to whole cents (1999) is the most common real
+unit fault. Two things used to hold every such batch:
+
+* the restore check re-applied the fault in binary floats, and 35.7 * 100 is 3570.0000000000005, so a tenth to a
+  third of the cent values of an ordinary column "did not restore exactly" and one failure voided the column;
+* the scale must be pinned down by the batch (no neighbouring factor x0.8 or x1.25 may fit as well as x100), which
+  a few hundred rows of a wide column cannot do. That is a property of the data, not a bug: it is stated, tested
+  here, and the batch is held with the reason.
+
+Real DriftDetector, RecoveryLoop, RepairCanary, /uasr/heal handler and SQLite DB; no lifespan, no network (the LLM
+proposal path is stubbed)."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import os
+import random
+import tempfile
+import uuid
+
+import pytest
+from starlette.requests import Request
+
+import metadata_store.db as _metadata_db
+from uasr import service
+from uasr.actuator_agent import SynthesisActuatorAgent, _restore_scaled, restore_scaled
+from uasr.db import get_session_factory, init_uasr_db
+from uasr.drift_detector import DriftDetector
+from uasr.models import BatchPayload
+from uasr.recovery_loop import RecoveryLoop, RecoveryLoopConfig
+from uasr.repair_canary import RepairCanary
+
+SCHEMA = {"order_id": "int", "amount": "float"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_metadata_db():
+    original = (_metadata_db.DATABASE_URL, _metadata_db._engine, _metadata_db._session_factory)
+    path = os.path.join(tempfile.gettempdir(), f"aura_bug622_{uuid.uuid4().hex[:8]}.db")
+    _metadata_db.DATABASE_URL = f"sqlite+aiosqlite:///{path}"
+    _metadata_db._engine = None
+    _metadata_db._session_factory = None
+    yield
+    leaked = _metadata_db._engine  # BUG-008: dispose before restoring, or pytest hangs at exit
+    if leaked is not None:
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(leaked.dispose())
+        finally:
+            loop.close()
+    _metadata_db.DATABASE_URL, _metadata_db._engine, _metadata_db._session_factory = original
+    try:
+        os.remove(path)
+    except OSError:
+        pass  # a pooled SQLite handle can still hold the file on Windows; a leftover temp file is harmless
+
+
+async def _no_llm(self, *a, **k):
+    return None
+
+
+@pytest.fixture(autouse=True)
+async def _uasr(monkeypatch):
+    await init_uasr_db()
+    detector = DriftDetector()
+    monkeypatch.setattr(service, "_detector", detector)
+    monkeypatch.setattr(service, "_loop", RecoveryLoop(detector=detector, config=RecoveryLoopConfig()))
+    monkeypatch.setattr(service, "_canary", RepairCanary(3))
+    monkeypatch.setattr(service, "_mapek_worker", None)
+    monkeypatch.setattr(service, "_SHARED_SHIM_REGISTRY", False)
+    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
+    yield
+
+
+def _request() -> Request:
+    return Request({"type": "http", "method": "POST", "headers": [], "query_string": b"", "path": "/x"})
+
+
+def _amounts(n: int, seed: int) -> list:
+    """The demo feed's amount column: lognormal, two decimals."""
+    rnd = random.Random(seed)
+    return [round(rnd.lognormvariate(3.6, 0.6), 2) for _ in range(n)]
+
+
+def _rows(amounts: list, first_id: int) -> list:
+    return [{"order_id": first_id + i, "amount": a} for i, a in enumerate(amounts)]
+
+
+def _cents(amount: float) -> int:
+    return int(round(amount * 100))
+
+
+async def _heal(baseline_n: int, batch_rows: list, mode: str = "auto_heal_proven") -> dict:
+    source = f"src_{uuid.uuid4().hex[:8]}"
+    service._detector.register_baseline(source, BatchPayload(
+        source_id=source, columns=list(SCHEMA), rows=_rows(_amounts(baseline_n, 1), 0)))
+    req = service.IngestRequest(source_id=source, rows=copy.deepcopy(batch_rows), mode=mode)
+    async with get_session_factory()() as db:
+        return await service.heal_batch(req, _request(), db=db)
+
+
+# ── the exact restore ────────────────────────────────────────────────────────────────────────
+
+def test_cents_restore_to_the_dollars_they_were_in_decimal_arithmetic():
+    amounts = _amounts(600, 7)
+    cents = [_cents(a) for a in amounts]
+    float_route_failures = [c for c in cents if _restore_scaled(c, 2) is None]
+    assert len(float_route_failures) > 0.05 * len(cents), "the premise: the float round trip refuses many cents"
+    restored = [restore_scaled(c, 2, "float", 2) for c in cents]
+    assert restored == amounts and all(type(r) is float for r in restored)
+    assert restore_scaled(-1999, 2, "float", 2) == -19.99 and restore_scaled(3570, 2, "float", 2) == 35.7
+
+
+def test_a_value_the_columns_precision_does_not_allow_is_not_restored():
+    assert restore_scaled(1999.5, 2, "float", 2) is None      # 19.995 has three decimals
+    assert restore_scaled(199.95, 2, "float", 2) is None      # 1.9995 has four
+    assert restore_scaled(1999, 2, "int", 0) is None          # an integer column holds whole numbers
+    assert restore_scaled(10 ** 20 + 1, 2, "float", 2) is None  # no float holds it exactly
+
+
+def test_a_column_that_carries_full_float_digits_gets_no_decimal_restoration():
+    # BUG-577: with no recorded precision the original is unknown, and picking the short decimal is a guess.
+    assert restore_scaled(1999, 2, "float", None) is None
+
+
+def test_a_factor_that_is_not_a_power_of_ten_leaves_values_that_do_not_restore():
+    # x7 on two-decimal amounts: dividing by 10 gives three decimals for most values, so the column is voided.
+    sevens = [round(a * 7, 2) for a in _amounts(300, 3)]
+    assert any(restore_scaled(v, 1, "float", 2) is None for v in sevens)
+
+
+# ── through /uasr/heal ───────────────────────────────────────────────────────────────────────
+
+async def test_a_large_cents_batch_is_restored_to_the_dollars_it_was():
+    truth = _amounts(2000, 5)
+    out = await _heal(1000, _rows([_cents(a) for a in truth], 1000))
+    assert out["healed"] is True and out["quarantined_rows"] == []
+    assert [(r["type"], r["column"], r["proof"]["factor"]) for r in out["repairs"]] == [("rescale", "amount", 100.0)]
+    assert [r["amount"] for r in out["rows"]] == truth and all(type(r["amount"]) is float for r in out["rows"])
+    assert [r["order_id"] for r in out["rows"]] == list(range(1000, 3000))
+
+
+async def test_quarantine_only_proposes_the_unit_repair_and_changes_no_value():
+    truth = _amounts(2000, 5)
+    sent = _rows([_cents(a) for a in truth], 1000)
+    out = await _heal(1000, sent, mode="quarantine_only")
+    assert out["rows"] == [] and [q["row"] for q in sorted(out["quarantined_rows"], key=lambda q: q["index"])] == sent
+    assert [(r["type"], r["column"]) for r in out["proposed_repairs"]] == [("rescale", "amount")]
+    assert "not changed (quarantine_only)" in out["quarantined_rows"][0]["reason"]
+
+
+async def test_a_small_cents_batch_is_held_with_the_reason_because_the_scale_is_not_pinned():
+    # 120 rows of a wide lognormal column cannot tell x100 from x80 or x125: the factors fit alike.
+    sent = _rows([_cents(a) for a in _amounts(120, 5)], 1000)
+    out = await _heal(400, sent)
+    assert out["rows"] == [] and out["repairs"] == [] and len(out["quarantined_rows"]) == 120
+    assert "do not pin the scale down" in out["quarantined_rows"][0]["reason"]
+    assert all(q["row"] == sent[q["index"]] for q in out["quarantined_rows"])
+
+
+@pytest.mark.parametrize("seed", [11, 12, 13])
+async def test_an_exchange_rate_in_minor_units_is_never_restored_as_cents(seed):
+    # USD dollars become EUR cents at 0.8: whole numbers, 100 times the dollars times 0.8. No power of ten explains
+    # them, so a restoration by 100 would return values 20% too small. They must be held, however many rows there are.
+    sent = _rows([int(round(a * 0.8 * 100)) for a in _amounts(2000, seed)], 1000)
+    out = await _heal(1000, sent)
+    assert out["rows"] == [] and not any(r["type"] == "rescale" for r in out["repairs"])
+    assert len(out["quarantined_rows"]) == 2000 and all(q["row"] == sent[q["index"]] for q in out["quarantined_rows"])

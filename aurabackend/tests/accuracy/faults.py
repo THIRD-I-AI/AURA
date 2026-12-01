@@ -370,8 +370,6 @@ INJECTORS: Dict[str, Callable[[Trial, random.Random], None]] = {
     "scale_down": lambda t, r: _scale_fault(t, r, [-1, -2, -3, -4, -5, -6]),
     "decoy_x7": _decoy(7),
     "decoy_x2.5": _decoy(2.5),
-    "fixed_point": _fixed_point(1),
-    "decoy_fixed_x0.8": _fixed_point(0.8),
     "int_as_float": _int_as_float,
     "new_column": _new_column,
     "removed_column": _removed_column,
@@ -380,6 +378,15 @@ INJECTORS: Dict[str, Callable[[Trial, random.Random], None]] = {
     "keyed_duplicates": _keyed_duplicates,
     "volume_drop": _volume_drop,
 }
+
+# BUG-622: measured by their own lane (test_heal_accuracy_fixed_point.py), not added to INJECTORS: the floors of
+# the other lanes (accuracy_floor.json) are exact for their seeded trials, and one more fault type in INJECTORS
+# moves every one of them.
+FIXED_POINT_FAULTS: Dict[str, Callable[[Trial, random.Random], None]] = {
+    "fixed_point": _fixed_point(1),
+    "decoy_fixed_x0.8": _fixed_point(0.8),
+}
+_BUILDABLE = {**INJECTORS, **FIXED_POINT_FAULTS}
 
 # Pairs on distinct columns; a row-count fault always goes last so the row-level
 # bookkeeping of the first fault is copied with the rows.
@@ -432,7 +439,7 @@ def build_trial(fault: str, seed: int, source: Optional[str] = None) -> Trial:
         )
         try:
             for step in steps:
-                INJECTORS[step](t, rnd)
+                _BUILDABLE[step](t, rnd)
         except NotApplicable:
             continue
         if strict_equal(t.sent, ds.truth):

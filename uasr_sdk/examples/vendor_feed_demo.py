@@ -5,7 +5,8 @@
 
 The story: a partner sends you an orders feed every day. On Monday it is clean and becomes the baseline.
 Over the week the format drifts -- a renamed column, quantities sent as text with a few unparseable
-cells, repeated order ids, and finally the amount switching to integer cents. Each drop is sent twice,
+cells, repeated order ids, and finally the amount switching to integer cents (a 2,000-order day: a unit
+change is only proven when the batch is big enough to pin the scale down). Each drop is sent twice,
 once to a source in ``quarantine_only`` mode and once to a source in ``auto_heal_proven`` mode, and every
 heal comes back with a signed receipt that is verified offline.
 
@@ -70,8 +71,8 @@ DROPS = [
      dict(n=120, start=1520, seed=3, rename=True, stringify=True, bad=4)),
     ("Wed", "column name back to amount, qty still text, 3 repeated order ids",
      dict(n=120, start=1640, seed=4, stringify=True, dup=3)),
-    ("Thu", "amount now in integer cents",
-     dict(n=120, start=1760, seed=5, cents=True)),
+    ("Thu", "amount now in integer cents, a busy day of 2,000 orders",
+     dict(n=2000, start=1760, seed=5, cents=True)),
 ]
 
 
