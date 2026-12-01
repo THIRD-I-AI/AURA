@@ -431,7 +431,7 @@ async def test_a_dropped_source_gets_the_same_heal_answers(monkeypatch):
 
     def norm(out: dict, sid: str):
         out = copy.deepcopy(out)
-        for key in ("batch_id", "gate", "drift_event_id", "recovery_id", "latency_seconds", "receipt"):  # a receipt is unique per call
+        for key in ("batch_id", "gate", "drift_event_id", "recovery_id", "latency_seconds", "receipt", "receipt_salt"):  # a receipt and its salt are unique per call
             out.pop(key, None)
         for group in (out.get("canary") or {}).values():
             for w in group:
