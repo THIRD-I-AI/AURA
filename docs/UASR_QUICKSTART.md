@@ -130,8 +130,8 @@ verify, and a revoked key's are reported untrusted. Operators list, rotate and r
 `docker compose exec uasr_service python -m uasr.rotate_receipt_key list | rotate | revoke KID` (it names the key
 directory it used; the service re-reads the keyring on every use). These keys are not the older audit-certificate key, which sat on a server whose files
 any signed-in user could read for two months (BUG-189) with no logs to say whether anyone did.
-The first receipt key was created on **DATE-OF-FIRST-LIVE-KEY (to be filled in at the first live run)**; the key list
-shows each key's start date and status.
+On the hosted instance the first receipt key (`83876fde`) was created on **2026-12-01, 21:46 UTC**, so no receipt is older
+than that; the key list shows each key's start date and status.
 
 **Keep the key directory.** The free-tier deployment keeps it on the data volume (`/data/keys/receipts`). The other
 deployment files (`docker-compose.prod.yml`, the Helm chart) do not set `AURA_RECEIPT_KEY_DIR` and give the UASR
