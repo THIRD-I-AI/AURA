@@ -142,8 +142,8 @@ with separate directories sign with separate keys.
 ## What leaves your network
 
 Rows are sent to the UASR service you point at: use the hosted instance only with data you may share, or run it yourself
-(`deploy/aws-free-tier`). Receipts contain digests, not cell values. When a batch has a fault UASR cannot prove and has no
-template for, the service's diagnosis step may call an LLM provider if the operator configured a key for one, and then
-sends a summary of the drift (the names of the affected columns and the statistics of how they moved), not the rows;
-whatever it proposes waits for a person and is never applied automatically. Leave the provider key unset to keep that
-step inside the service.
+(`deploy/aws-free-tier`). Receipts contain digests, not cell values. **UASR calls no external AI.** Detection, diagnosis,
+proofs and shims are deterministic code inside the service: it has no path to a model provider (no provider package, no
+provider API address, no handle to a model), and a test in the build fails if one is added. Nothing about your data, not
+the rows, the column names or the statistics of how they moved, is sent to an AI service, whatever keys the server's
+environment holds.

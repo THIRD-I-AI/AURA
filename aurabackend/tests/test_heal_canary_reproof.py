@@ -76,10 +76,6 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture(autouse=True)
 async def _uasr(monkeypatch):
     await init_uasr_db()
@@ -89,8 +85,6 @@ async def _uasr(monkeypatch):
     monkeypatch.setattr(service, "_canary", RepairCanary(N))
     monkeypatch.setattr(service, "_mapek_worker", None)
     monkeypatch.setattr(service, "_SHARED_SHIM_REGISTRY", False)
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
-    monkeypatch.setattr(DiagnosticReflectorAgent, "_llm_diagnosis", _no_llm)
     yield
 
 

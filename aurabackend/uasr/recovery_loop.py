@@ -1091,7 +1091,7 @@ class RecoveryLoop:
                 if DriftType.SEMANTIC.value in second:
                     failed_columns.update(_finding_columns(second[DriftType.SEMANTIC.value]))
                     unproven.append(
-                        "semantic drift has no proven repair; LLM-written fixes are never "
+                        "semantic drift has no proven repair; fixes that are not proven are never "
                         "applied automatically (ADR-002)")
                 # 3. Unit or scale faults, one column at a time.
                 stat = second.get(DriftType.STATISTICAL.value) or {}

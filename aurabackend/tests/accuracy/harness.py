@@ -68,10 +68,8 @@ from starlette.requests import Request
 
 import metadata_store.db as _metadata_db
 from uasr import service
-from uasr.actuator_agent import SynthesisActuatorAgent
 from uasr.db import get_session_factory, init_uasr_db
 from uasr.models import BatchPayload
-from uasr.reflector_agent import DiagnosticReflectorAgent
 
 from .datasets import copy_rows, strict_equal
 from .faults import Trial
@@ -81,22 +79,13 @@ CORRECT, QUARANTINED, WRONG = "CORRECT", "QUARANTINED", "WRONG"
 T = TypeVar("T")
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 def run_isolated(main: Callable[[], Awaitable[T]]) -> Tuple[T, float]:
-    """Run a lane on an isolated SQLite file and with no LLM -- the proposal path an
-    unproven fault takes would otherwise reach the network. Returns its result and
-    the seconds it took."""
+    """Run a lane on an isolated SQLite file. Returns its result and the seconds it took."""
     original = (_metadata_db.DATABASE_URL, _metadata_db._engine, _metadata_db._session_factory)
     path = os.path.join(tempfile.gettempdir(), f"aura_heal_bench_{uuid.uuid4().hex[:8]}.db")
     _metadata_db.DATABASE_URL = f"sqlite+aiosqlite:///{path}"
     _metadata_db._engine = None
     _metadata_db._session_factory = None
-    mp = pytest.MonkeyPatch()
-    mp.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
-    mp.setattr(DiagnosticReflectorAgent, "_llm_diagnosis", _no_llm)
     # Thousands of heals log every recovery step; the lane's table is the output that matters.
     uasr_log = logging.getLogger("uasr")
     log_level = uasr_log.level
@@ -116,7 +105,6 @@ def run_isolated(main: Callable[[], Awaitable[T]]) -> Tuple[T, float]:
         result = asyncio.run(_go())
     finally:
         uasr_log.setLevel(log_level)
-        mp.undo()
         _metadata_db.DATABASE_URL, _metadata_db._engine, _metadata_db._session_factory = original
         try:
             os.remove(path)

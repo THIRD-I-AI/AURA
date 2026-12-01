@@ -12,8 +12,6 @@ Given a drift vector D⃗ and associated metadata, the Reflector:
 """
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 import os
 import sys
@@ -30,13 +28,13 @@ class DiagnosticReflectorAgent(BaseAgent):
     """
     Analyzes a drift event and produces a structured diagnosis.
 
-    Operates in two modes:
-      - Rule-based (instant, no LLM) — handles common patterns
-      - LLM-assisted — for complex or ambiguous drift vectors
+    Rule-based only: no model provider is involved. UASR depends on no external AI
+    (``uses_llm``), and ``tests/test_uasr_no_external_ai.py`` fails the build if a path to one appears.
     """
 
     name = "DiagnosticReflectorAgent"
     description = "Analyzes drift vectors and error logs to diagnose root causes."
+    uses_llm = False
 
     async def _run(self, ctx: AgentContext, result: AgentResult) -> AgentResult:
         await self._report("Analyzing drift event…", 10)
@@ -56,15 +54,7 @@ class DiagnosticReflectorAgent(BaseAgent):
 
         await self._report(f"Drift type: {drift.drift_type}, severity: {drift.severity}", 30)
 
-        # Try rule-based diagnosis first
         diagnosis = self._rule_based_diagnosis(drift, error_logs)
-
-        if diagnosis.confidence < 0.6:
-            # Attempt LLM-assisted diagnosis for higher confidence
-            await self._report("Using LLM for deeper analysis…", 50)
-            llm_diagnosis = await self._llm_diagnosis(drift, error_logs)
-            if llm_diagnosis and llm_diagnosis.confidence > diagnosis.confidence:
-                diagnosis = llm_diagnosis
 
         await self._report(f"Diagnosis complete: {diagnosis.root_cause}", 90)
 
@@ -231,51 +221,3 @@ class DiagnosticReflectorAgent(BaseAgent):
         )
         diagnosis.confidence = 0.65
         return diagnosis
-
-    # ────────────────────────────────────────────────────────────────
-    # LLM-assisted diagnosis (fallback)
-    # ────────────────────────────────────────────────────────────────
-
-    async def _llm_diagnosis(
-        self,
-        drift: DriftDetectionResult,
-        error_logs: list,
-    ) -> Optional[DiagnosisResult]:
-        """Use LLM to analyze complex drift patterns."""
-        try:
-            from shared.llm_provider import get_llm
-
-            llm = get_llm()
-            if not llm or not llm.is_available():
-                return None
-
-            prompt = [
-                "You are a data pipeline diagnostician. Analyze this drift event and provide a diagnosis.",
-                json.dumps({
-                    "drift_type": drift.drift_type.value if drift.drift_type else "unknown",
-                    "severity": drift.severity.value if drift.severity else "unknown",
-                    "kl_divergence": drift.kl_divergence,
-                    "cosine_distance": drift.cosine_distance,
-                    "affected_columns": drift.affected_columns,
-                    "drift_vector": drift.drift_vector,
-                    "error_logs": error_logs[:5],
-                }),
-                (
-                    "Respond ONLY with JSON: "
-                    '{"root_cause": "...", "hypothesis": "...", "suggested_action": "...", "confidence": 0.XX}'
-                ),
-            ]
-
-            resp = await asyncio.to_thread(llm.generate_json, prompt)
-            if resp and "root_cause" in resp:
-                return DiagnosisResult(
-                    drift_event_id=drift.batch_id,
-                    root_cause=resp["root_cause"],
-                    hypothesis=resp.get("hypothesis", ""),
-                    suggested_action=resp.get("suggested_action", ""),
-                    confidence=min(float(resp.get("confidence", 0.5)), 0.95),
-                )
-        except Exception as exc:
-            logger.warning("LLM diagnosis failed: %s", exc)
-
-        return None
