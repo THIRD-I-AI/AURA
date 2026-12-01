@@ -1,0 +1,149 @@
+# UASR quickstart: messy vendor data in, provable rows out
+
+UASR sits between a third-party feed (vendor CSVs, SFTP drops, partner APIs) and your pipeline. It learns what a
+source normally looks like, and when a batch drifts it does one of three things: lets the rows through untouched,
+repairs them **only when the batch itself proves the repair**, or holds them back with the reason in plain English.
+It does not apply a repair it cannot prove. Every call comes back with a signed receipt.
+
+## Five lines
+
+```python
+import os
+from uasr_client import UASRClient            # pip install ./uasr_sdk   (Python 3.9+, httpx, cryptography)
+
+uasr = UASRClient("https://YOUR-HOST/api/v1", api_key=os.environ["AURA_TOKEN"])     # quarantine_only by default
+clean, quarantined, repairs, alerts, receipt = uasr.heal("vendor_orders", df)       # a DataFrame or a list of dicts
+load(clean)                                                                          # only what UASR let through
+dead_letter(quarantined)                                                             # exact rows, each with its reason
+```
+
+The first batch you send for a source becomes its baseline, so start with a batch you trust (or call
+`uasr.baseline(source, good_df)`). `heal` verifies the receipt before it returns and raises `ReceiptError` if it is
+missing, is not trusted, or does not describe the data and the response it came with; the error carries the result the
+service had already produced (`error.result`), and retrying heals the batch a second time. Two minutes to see it work
+on a messy feed: `python uasr_sdk/examples/vendor_feed_demo.py` (in-process, no server) or
+`--url https://HOST/api/v1 --api-key ...`.
+
+Sending data:
+
+- **Batch size.** Send up to about 10,000 rows per call to the small hosted box (the UASR container is limited to
+  220 MB there). 100,000 rows of six columns took about 8 seconds and half a gigabyte of memory on a development
+  machine, and the response repeats each hold reason once per held row.
+- **DataFrames.** Missing markers (`NaN`, `NaT`, `pd.NA`) are sent as null, timestamps as ISO text, and a `Decimal` as a
+  float: beyond about 15 significant digits it loses precision, and one too large for a float becomes null, so send such
+  a column as text. An integer column with a blank cell becomes `float64` in pandas and then reaches UASR as numbers it
+  reads as a retyped column: use the nullable `Int64` dtype to keep integers. A DataFrame with duplicate column names is
+  refused.
+- **Records that omit a key.** The columns of the whole batch are sent, not those of the first row. So a column that some
+  rows of the baseline have, and no row of a later batch has, is reported as a missing column (BUG-632): send an optional
+  column as null in every row, which a DataFrame does for you.
+- **Batch ids.** The service names the batch in every response and the receipt names it too. Pass your own unique
+  `batch_id` per call and a response or receipt replayed from another call is refused; without one the id is the
+  service's and nothing ties a response to the call that asked for it.
+- **An empty batch** makes no call and returns no receipt.
+
+## Two modes
+
+| | `quarantine_only` (default of the Python client) | `auto_heal_proven` |
+|---|---|---|
+| Rows nothing is wrong with | pass, exactly as sent | pass, exactly as sent |
+| A repair the batch proves (rename, retype, unit change) | **nothing changes**: the rows it would touch are held as sent, with the repair returned as a proposal (`applied: False`) | **applied**, returned as `applied: True` with its proof |
+| A fault nothing proves | the rows involved, or the whole batch, held with the reason | held with the reason |
+| Repeated ids, null spike | alert; rows pass untouched | alert; rows pass untouched |
+| A shim an operator approved earlier | **not applied**: rows come back as sent, so the drift it answers is held again and files a proposal for review on every batch (BUG-633): run such a source in `auto_heal_proven` | applied, as before |
+| After a repair | n/a | a canary watches it on later batches and **rolls it back** if they contradict it. A rolled-back repair is blocked for an hour (6 hours, then 24, if it is rolled back again within a week); after that it is applied again only if a later batch proves it again |
+
+Start in `quarantine_only`: read what UASR would do for a week, then switch a source to `auto_heal_proven`. In
+`quarantine_only` the client checks for itself, whatever the receipt says, that the rows it got back are the rows you
+sent (the clean ones are the sent rows minus the held ones, each held row is the row at its index) and raises
+`UASRError` if they are not; it also refuses a service that does not echo the mode back, because an older one would
+apply repairs.
+
+**The HTTP API defaults to `auto_heal_proven`**, which is what `/uasr/heal` has always done, so existing callers do not
+change. From another language, or with plain `requests`, send `"mode": "quarantine_only"` yourself.
+
+**Alerts.** Repeated ids are reported most reliably when you name the key
+(`metadata={"key_columns": ["order_id"]}` on the baseline): with a declared key every keyed
+duplicate in the benchmark was caught, and without one a few repeated rows on a small table can pass unreported.
+A volume change is reported only for complete runs: put `metadata={"complete_run": True}` on the baseline and on the
+batch, and the run sizes must differ a lot (a hundredfold).
+
+## What is repaired, exactly
+
+UASR repairs only these, and only when the batch satisfies the rule on its own data:
+
+- **Rename**: a column that went missing and a new one that matches it: the same name once case and separators are
+  ignored, or at least 99% of its values fit the old column's distribution with no second candidate that fits at 90%.
+- **Retype**: values that arrive as text but are numbers in the baseline, when every one casts back losslessly. Cells
+  that do not (`N/A`, `three`) are held, one by one, with that reason; the rest are repaired.
+- **Unit change by a power of ten**: only when exactly one factor brings the batch back inside the baseline, no
+  neighbouring factor (x0.8, x1.25) also fits, and **every value restores exactly** at the column's recorded precision.
+- **New column**: kept.
+
+Everything else is held, not repaired, and the response says why. Known limits, measured and not hidden:
+
+- A column whose new name does not match the old one, so that the rename has to be proven by its values, and that is
+  **also rescaled in the same batch**, is held whole ("restoring it would be a guess"): its values no longer match the
+  baseline column. A rename the name shows (only case and separators differ) plus a unit change is repaired, and so is a
+  rename by values plus a unit change on another column.
+- A unit change in **integer cents** on an ordinary money column is usually held, not repaired: on the demo feed the
+  scale is not pinned down tightly enough, and on narrower columns a tenth to a third of cent values fail the exact
+  round trip, which holds the whole batch (BUG-622). This is the most common real unit fault, so expect to see it in
+  quarantine.
+- Duplicates and null spikes are alerts, not repairs.
+
+**What the benchmark says**, by lane (synthetic faults, public real datasets, steady-state streams; ADR-002): no wrong
+repair in 5,332 synthetic, 4,749 real and 776 steady-state repaired batches, and no false alarm on clean batches.
+It repaired automatically 70.7% of synthetic faults, 52.4% of faults on real datasets and 79.0% in steady state, and
+detected 100%, 93.9% and 99.1%. What it does not catch: in the real-data lane 550 of 8,950 faulted batches were
+not reported at all (448 repeated rows on tables with no declared key, 65 rescales by x2.5 or x7 that the detector
+could not see, 25 rescales, 10 null spikes, 2 combinations). One wrong-value case is open (BUG-621): in a batch that
+also contains a proven repair, a single value scaled by 100 in a small-count column can come back marked healed.
+Your feeds will differ, which is why the default mode changes nothing.
+
+## The receipt
+
+Each heal returns a receipt signed with Ed25519 and chained into a per-tenant audit ledger. It records fingerprints of
+the rows sent, returned and held, the repairs applied or proposed with a digest of their proof, a digest of each group
+of hold reasons and of each alert, and the canary's keep and roll-back decisions. **It contains no cell value**: only
+counts, column and rule names, and SHA-256 digests. The text of a reason or an alert is in the response, and its digest
+in the receipt binds the two; those digests are salted with a value (`receipt_salt`) that comes back in the response and
+is not in the receipt, so a receipt handed on without its response does not let a reader guess a cell out of a reason.
+The row fingerprints are not salted, so that whoever holds the data can check them: a digest of a row with little entropy
+can be confirmed by someone who guesses the row, so give a receipt to the parties who may already see the data.
+
+`result.verify()` checks it offline: the signature, the ledger link, the three row fingerprints, and that the repairs,
+alerts, hold reasons, counts, mode, source and batch id in the response are the ones the receipt signed. (Other fields of
+the response, such as `reason` or `severity`, are not part of the receipt.) It checks
+against the key list at `GET /api/v1/uasr/receipts/keys`, which the client keeps for five minutes (so a key revoked on the
+service stops being trusted by a long-lived client within that time); save the list once
+(`uasr.save_public_keys("keys.json")`) and pass `pinned_keys="keys.json"` if you do not want to trust the server for it.
+
+A receipt proves what UASR says it did to those rows and that the record has not been altered since. It does not prove
+the vendor's data is right, and it does not replace your own checks. If the audit ledger or the signing keys are
+unavailable the heal still returns its rows, with `receipt: null` and the cause in `receipt_error`; the Python client
+raises `ReceiptError` (carrying the rows) unless you pass `verify_receipts=False`. A heal waits for the audit ledger
+about five seconds, up to roughly thirteen if a write is already in flight inside it.
+
+**Signing keys.** Receipts use a new key set with key ids, rotation and revocation: a retired key's receipts still
+verify, and a revoked key's are reported untrusted. Operators list, rotate and revoke with
+`docker compose exec uasr_service python -m uasr.rotate_receipt_key list | rotate | revoke KID` (it names the key
+directory it used; the service re-reads the keyring on every use). These keys are not the older audit-certificate key, which sat on a server whose files
+any signed-in user could read for two months (BUG-189) with no logs to say whether anyone did.
+The first receipt key was created on **DATE-OF-FIRST-LIVE-KEY (to be filled in at the first live run)**; the key list
+shows each key's start date and status.
+
+**Keep the key directory.** The free-tier deployment keeps it on the data volume (`/data/keys/receipts`). The other
+deployment files (`docker-compose.prod.yml`, the Helm chart) do not set `AURA_RECEIPT_KEY_DIR` and give the UASR
+container no persistent volume: set it to a mounted directory before you issue receipts, or each redeploy creates a new
+key and your old receipts name a key the service no longer lists. Run one UASR replica, or share the directory; replicas
+with separate directories sign with separate keys.
+
+## What leaves your network
+
+Rows are sent to the UASR service you point at: use the hosted instance only with data you may share, or run it yourself
+(`deploy/aws-free-tier`). Receipts contain digests, not cell values. When a batch has a fault UASR cannot prove and has no
+template for, the service's diagnosis step may call an LLM provider if the operator configured a key for one, and then
+sends a summary of the drift (the names of the affected columns and the statistics of how they moved), not the rows;
+whatever it proposes waits for a person and is never applied automatically. Leave the provider key unset to keep that
+step inside the service.

@@ -5798,3 +5798,91 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `RecoveryLoop._unit_fault_reach` (uasr/recovery_loop.py) raises the baseline's dynamic range D to a power c = max(1, ln(m*K/(n0*1e-3))/ln n0) for EVERY column, a calibration that assumes a power-law tail so that a clean heavy-tailed batch is held at most 1e-3/K of the time. A compact column (a count, a small integer, a weight, a percentage) has no such tail, and its reach grows from top*max(10, D) to top*D^c: a 0..9 count at n0=100, K=10 columns, reaches 1,231 against 90; money 3.1..412 reaches 23.5M against 54,902; uniform 5..500 reaches 15M against 50,000. Both holds use it: the changed-batch hold (`_unrepaired_value_drift`) and the detection-only row hold (`_rows_past_unit_reach`).
 - **Failure scenario:** A 300-row batch with a proven rename and one x100 row in a poisson(4) column of ten comes back healed=true with the wrong value in 20 of 20 trials at a 100-row baseline, 18 of 20 at 200 rows and 6 of 20 at 500 (1 to 2 of 20 without the exponent); a 0..9 column in 20, 12 and 1 of 20 (0 without it).
 - **Fix:** pending, not shipped (PR #806's third round left the code as it is for lack of a gate that satisfies both criteria, evidence below). Apply the exponent only to a baseline that shows a heavy tail. A gate on the histogram's bulk (the narrowest run of bins holding 90% of the mass spans at most 17 of 50) restores the plain reach on every compact column (the S4b cases equal the no-exponent result) and reproduces the current false-hold rates of pareto, zipf, lognormal and Cauchy columns at baselines of 200 rows or more. At a 100-row baseline it holds clean heavy-tailed rows in 6 to 10% of batches against 0.5 to 1.2% (ten columns, 300-row batches: pareto(1.0) 6.2% against 0.5%, pareto(1.2) 10.5% against 1.0%, zipf(2.0) 5.5% against 1.2%, Cauchy 7.2% against 1.0%; at most 0.46 rows per 1000), because a 100-row baseline often does not show its own tail: the bulk widths of heavy and compact draws overlap at that size (heavy 1 to 25 bins, poisson 18 to 44). The alternatives are the plain reach (no exponent), which holds 6 to 35% of ten-column 300-row batches at 200 rows, and no change.
+
+## BUG-622: A unit change in integer cents on an ordinary money column is held, not repaired
+- **Status:** open
+- **Found by:** building the drop-in UASR demo, 2026-11-30: it is the first thing a design partner will try.
+- **Severity:** medium (a product gap, not a data fault: the batch is held with a reason and never altered)
+- **Root cause:** `prove_scale` (`aurabackend/uasr/actuator_agent.py`) needs exactly one power of ten to fit the baseline's range, mean, spread and histogram, and no neighbouring factor (x0.8, x1.25) to fit. A lognormal money column with a few hundred rows fits 80 and 125 as well ("factor 100 fits, but so do [80.0, 125.0]; the values do not pin the scale down"). Where the scale is pinned, `_restore_scaled` then requires each value to restore exactly in binary floats: 3570 cents restores to 35.7, but 35.7 * 100 is 3570.0000000000005, so 8 to 17% of cent values on a two-decimal money column fail (17 to 35 of 200 in the probes), and one failing value holds the whole batch ("N value(s) are not exactly 100 times any float recorded to the column's precision").
+- **Failure scenario:** a partner switches an `amount` column from dollars to integer cents. Every batch is held whole, with "the unit factor is not proven", instead of being repaired. A rename and a unit change in the same batch is also held whole ("restoring it would be a guess"), by design.
+- **Fix:** pending. Restore and check in exact decimal arithmetic (the value divided by 10**power as a `Decimal`, accepted when it has no more decimal places than the column records), which keeps the ADR-002 rule that a restored value reproduces the value sent exactly; and let the column's recorded precision pin the scale (a cents column is all integers where the baseline has two decimals). Needs an ADR-002 review and the benchmark lanes before it ships.
+
+## BUG-623: A UASR receipt carried cell values, and verify() bound only the row fingerprints
+- **Status:** fixed (PR #829)
+- **Found by:** independent review of PR #829, 2026-12-01.
+- **Severity:** high (the documented guarantee "contains no row data" was false)
+- **Root cause:** `receipts.build_body` copied every hold reason and every alert into the signed body. A reason quotes the cell that failed it (`_short(value)`, up to 80 characters: "column 'customer_id': value 'SSN-123-45-6789' does not cast losslessly back to int"), and an alert can quote the key it found, so a receipt a partner was meant to keep or share held cell values. Separately, the SDK's `verify_receipt` compared only the three row fingerprints: the repairs, alerts, counts, outcome, mode, source and batch id of the response could be edited, or a genuine receipt of another source or mode attached, and it still verified as trusted. A kept new column was counted as "repaired: N" although no row changed.
+- **Failure scenario:** a vendor cell holding personal data is quoted in a receipt that goes to an auditor or back to the vendor; a response edited after the call still verifies.
+- **Fix:** PR #829. The body holds counts, column and rule names, and SHA-256 digests only (`claims_of`): each group of hold reasons, each alert and each canary watch's text is a digest. The digests of the texts are salted with a per-heal `receipt_salt` that travels in the response and never in the receipt (the reason sentences are public, so an unsalted digest of one cell inside one could be guessed out of a receipt alone: a PIN in under 10^4 guesses). The SDK recomputes the same digests from the response it holds and `verify()` refuses a receipt that does not describe that response; every response now names its batch, and the SDK binds the batch id it sent, so a replayed response or receipt is refused. Tests: `test_uasr_receipts.py` (a secret quoted in a reason, an alert and a watch never reaches the receipt; every edit of the response is caught), `test_uasr_client.py` (the same through the client; the two copies of `claims_of` agree), `test_uasr_heal_modes.py` (real service, real reasons).
+
+## BUG-624: quarantine_only applied a standing, operator-approved shim, and neither the receipt nor the SDK could tell
+- **Status:** fixed (PR #829)
+- **Found by:** independent review of PR #829, 2026-12-01.
+- **Severity:** high for the guarantee (low to moderate likelihood: it needs an approved transforming shim)
+- **Root cause:** `service._heal_locked` applies the shims a human approved (`deploy_approved_shim`, which `POST /uasr/recovery/{id}/approve` calls) before the mode is read. In `quarantine_only` a row then came back transformed, under a genuine receipt whose `mode` said `quarantine_only`.
+- **Failure scenario:** after an operator approves a shim that multiplies `amount` by 100, a `quarantine_only` heal returns `amount` 13536 for a row sent as 135.36, and `verify()` is trusted.
+- **Fix:** PR #829. `quarantine_only` applies no standing shim. The client also checks the invariant itself, whatever the receipt says: the clean rows are the sent rows minus the held ones, in order, and each held row is the row at its index; a service that breaks it (an older one, or one that applies a transform regardless) raises `UASRError`. Tests: `test_quarantine_only_does_not_apply_a_standing_shim_an_operator_approved`, `test_quarantine_only_refuses_rows_the_service_changed_even_with_a_valid_receipt`.
+
+## BUG-625: A slow or locked audit ledger stalled every heal of the tenant for about three minutes; the keyring failed unnamed or silently
+- **Status:** fixed (PR #829)
+- **Found by:** independent review of PR #829, 2026-12-01.
+- **Severity:** high (a ledger problem stopped every pipeline's heal step, which fails closed after 120 s)
+- **Root cause:** `receipts.issue_receipt` called `append_audit_with_retry` with no deadline: three outer attempts of eight inner retries, each waiting out SQLite's 5 s busy timeout, under the tenant's ledger lock. A lock held for 70 s made one heal take 182 s and then return `receipt: null`. In the keyring, a valid `keyring.json` listing no key beside existing key files started a new keyring (orphaning the keys already issued), the file was replaced without an fsync, and an unreadable keyring made `GET /uasr/receipts/keys` return 500 and a heal return an unnamed "see the service log".
+- **Failure scenario:** the ledger database is locked by a backup or a stuck writer; the pipeline's heal step times out and writes no rows although UASR healed them.
+- **Fix:** PR #829. The ledger wait is bounded (`LEDGER_TIMEOUT_SECONDS`, 5 seconds; cancelling a write that waits inside SQLite takes up to its own 5-second busy timeout more, so a heal returns in roughly 5 to 13 seconds, measured 7.6 s typical and 12.5 s at worst under a queue) and the response says the ledger did not answer in time; an unreadable keyring is a 503 on the key list and a named cause on a heal; a keyring that lists no key, or is missing, beside key files that exist is refused as truncated or deleted; the keyring is fsynced before the atomic replace; `python -m uasr.rotate_receipt_key` (named by the module docstring and missing; it lives in the package because the image holds only `aurabackend/`) lists, rotates and revokes, and names the key directory it used. Tests in `test_uasr_receipts.py`, `test_uasr_heal_modes.py`, `test_receipt_keys.py`, `test_rotate_receipt_key_script.py`.
+
+## BUG-626: Drop-in client: columns from the first record, odd cell types, a key list that never refreshed, a ReceiptError that threw the healed rows away
+- **Status:** fixed (PR #829)
+- **Found by:** independent review of PR #829, 2026-12-01.
+- **Severity:** medium
+- **Root cause:** the service reads a batch's columns from `rows[0]`, so a list of dicts whose first record omitted an optional key held the whole batch and filed a PENDING_APPROVAL recovery. `Decimal` arrived as text, `pd.NA`/`pd.NaT` as the strings "<NA>" and "NaT", `np.float32('nan')` raised at send, and a DataFrame with duplicate column names silently dropped one. The cached key list was never refreshed, so a long-lived client kept trusting a revoked key. `ReceiptError` discarded the rows the service had already healed, and a retry healed the batch again.
+- **Failure scenario:** records from a JSON feed with an optional field are quarantined whole; a revoked key is trusted by a worker that has run for a day.
+- **Fix:** PR #829. The client sends the columns of the whole batch, converts the odd types to plain JSON (`_plain`), refuses duplicate column names, expires the key list after five minutes (`KEY_CACHE_SECONDS`, pinned keys never refresh) and hands the unverified result to the caller in `ReceiptError.result`, also when the key list cannot be fetched. Tests in `test_uasr_client.py`.
+
+## BUG-627: quarantine_only raises RecursionError (HTTP 500) on a cell nested hundreds of levels deep
+- **Status:** open
+- **Found by:** independent review of PR #829, 2026-12-01.
+- **Severity:** low
+- **Root cause:** `service._heal_locked` takes `copy.deepcopy(batch.rows)` in `quarantine_only` mode to keep the rows as sent; a cell nested about 600 levels or more overflows the recursion limit. `auto_heal_proven` heals the same batch.
+- **Failure scenario:** a hostile or malformed vendor record makes every `quarantine_only` heal of its batch a 500.
+- **Fix:** pending. Do not deepcopy: hold the original objects by reference and copy only what a repair rewrites, or reject nesting deeper than a fixed limit with a 422.
+
+## BUG-628: A 100,000-row heal takes about 8 seconds, half a gigabyte and a 34 MB response, and stalls the event loop
+- **Status:** open
+- **Found by:** independent review of PR #829, 2026-12-01 (a real uvicorn process through the SDK, 100,000 rows of six columns).
+- **Severity:** medium (the small hosted box limits the UASR container to 220 MB, so batches over roughly 10,000 rows would likely be killed there)
+- **Root cause:** `quarantine_only` response 34 MB against 9.6 MB for `auto_heal_proven` because each held row repeats its reason text; the server's working set rose from 185 MB to a 498 MB peak (390 MB for auto); the event loop stalls about 1.5 s (deepcopy 0.41 s, hold 0.39 s, `model_dump` 0.14 s, hashing about 0.4 s per 100,000 rows).
+- **Failure scenario:** a partner sends one large file as a single batch to the free-tier box.
+- **Fix:** pending. The quickstart tells callers to send up to about 10,000 rows per call. Structural fix: return each distinct reason once with the row indexes it covers, hash and copy in thread pieces, and have the client page a large batch.
+
+## BUG-629: NaN, Infinity and lone surrogates in a raw /uasr/heal request are an HTTP 500, not a 422
+- **Status:** open
+- **Found by:** independent review of PR #829, 2026-12-01 (NaN/Infinity pre-existing in both modes).
+- **Severity:** low
+- **Root cause:** the request model accepts the values and the JSON response encoder rejects them (`allow_nan=False`, strict UTF-8). The SDK maps NaN and infinities to null, so only a raw caller reaches it.
+- **Failure scenario:** a raw HTTP caller posts a row holding `NaN` and gets a 500 with no hint.
+- **Fix:** pending. Validate cell values at the request boundary (422 naming the row and column).
+
+## BUG-630: The production compose file and the Helm chart do not persist the UASR receipt key directory
+- **Status:** open
+- **Found by:** independent review of PR #829, 2026-12-01 (read from configuration, not run).
+- **Severity:** medium for those deployments (the free-tier compose sets `AURA_RECEIPT_KEY_DIR` on the data volume)
+- **Root cause:** `docker-compose.prod.yml` gives `uasr_service` `volumes: []` and sets no `AURA_RECEIPT_KEY_DIR`, and the Helm chart sets nothing, so the keyring lives in the container's filesystem and, with replicas, in each replica's own.
+- **Failure scenario:** a redeploy creates a new signing key; receipts already issued name a key the service no longer lists, and scaled replicas sign with different keys.
+- **Fix:** pending, for the owners of those deployments: mount a persistent volume (shared between replicas) and set `AURA_RECEIPT_KEY_DIR`. The quickstart says so.
+
+## BUG-632: A column that some rows of the baseline have, and no row of a later batch has, is reported as a missing column
+- **Status:** open
+- **Found by:** independent review of PR #829, 2026-12-01.
+- **Severity:** medium (a false hold of a clean batch)
+- **Root cause:** a batch's columns are those of its rows (`/uasr/heal` reads them from the first row when none are sent, the Python client sends the union over the batch) and the schema check reports a baseline column that is not among them as missing, whatever share of the baseline's rows had it.
+- **Failure scenario:** an optional `note` key is present in about 5% of the baseline's rows; a clean 40-row batch holds none of them (13% of such batches), so the whole batch is held as pending_approval with "column 'note' is missing", where an absent optional key is a null.
+- **Fix:** pending. Count a key absent from every row as nulls and let the null-rate check judge it; report a missing column only when the baseline had it in most rows.
+
+## BUG-633: quarantine_only on a source with an approved shim files a new PENDING_APPROVAL recovery on every batch
+- **Status:** open
+- **Found by:** independent review of PR #829, 2026-12-01 (three batches gave 1, 2 and 3 pending recoveries, against 0 in `auto_heal_proven`).
+- **Severity:** low
+- **Root cause:** `quarantine_only` does not apply the standing shim (BUG-624), so the drift the shim answered is detected again on every batch and the recovery loop proposes for it each time.
+- **Failure scenario:** an operator's approval queue fills with one duplicate proposal per batch.
+- **Fix:** pending. Skip the proposal when an approved shim already covers the drift, or deduplicate proposals per source and drift.

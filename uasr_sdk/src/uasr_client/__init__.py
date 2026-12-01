@@ -1,11 +1,13 @@
 """uasr-client: Python SDK + CLI for the AURA UASR self-healing service."""
 from .client import (
     AsyncUASRClient,
+    ReceiptError,
     UASRAPIError,
     UASRClient,
     UASRConnectionError,
     UASRError,
 )
+from .heal import MODES, HealResult, to_rows
 from .models import (
     BaselineResult,
     DeploymentInfo,
@@ -14,8 +16,9 @@ from .models import (
     MetricsSnapshot,
     SourceInfo,
 )
+from .receipt import ReceiptCheck, verify_receipt
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "UASRClient",
@@ -23,6 +26,12 @@ __all__ = [
     "UASRError",
     "UASRConnectionError",
     "UASRAPIError",
+    "ReceiptError",
+    "HealResult",
+    "ReceiptCheck",
+    "verify_receipt",
+    "to_rows",
+    "MODES",
     "BaselineResult",
     "IngestResult",
     "GateResult",

@@ -3,9 +3,12 @@
 Real Ed25519 keys in a temp keyring, a real SQLite audit ledger, no mocks."""
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
 import os
 import sys
+import time
 import uuid
 
 import pytest
@@ -58,11 +61,112 @@ async def test_a_receipt_describes_the_batch_without_containing_it(env):
     assert body["counts"] == {"sent": 4, "clean": 0, "repaired": 2, "quarantined": 2}
     assert body["mode"] == "auto_heal_proven" and body["source_id"] == "vendor_orders"
     assert body["repairs"][0]["type"] == "rescale" and body["repairs"][0]["proof_sha256"].startswith("sha256:")
-    assert body["quarantine_reasons"] == [{"count": 1, "reason": "amount is not a number"},
-                                          {"count": 1, "reason": "duplicate order_id 2"}]
+    assert body["quarantine_reasons"] == sorted(
+        [{"count": 1, "reason_sha256": R.sha256_of("amount is not a number")},
+         {"count": 1, "reason_sha256": R.sha256_of("duplicate order_id 2")}], key=lambda d: d["reason_sha256"])
+    assert body["alerts"] == [{"type": "duplicates", "sha256": R.sha256_of(RESPONSE["alerts"][0])}]
     opened = body["canary"]["opened"][0]
-    assert opened["status"] == "watching" and "batches_seen" not in opened
+    assert opened["status"] == "watching" and "batches_seen" not in opened and "reason" not in opened
     assert "1250" not in str(receipt)  # no row data in the receipt
+    assert "amount is not a number" not in str(receipt) and "1 duplicate key" not in str(receipt)
+
+
+@pytest.mark.asyncio
+async def test_a_cell_value_quoted_in_a_reason_alert_or_watch_never_reaches_the_receipt(env):
+    # A hold reason quotes the cell that failed it, an alert the key it found, a watch its own text.
+    secret = "SSN-123-45-6789"
+    response = copy.deepcopy(RESPONSE)
+    response["quarantined_rows"] = [{"index": 3, "row": SENT[3],
+                                     "reason": f"column 'customer_id': value '{secret}' does not cast losslessly back to int"}]
+    response["alerts"] = [{"type": "duplicates", "keys": [secret]}]
+    response["canary"]["opened"][0]["reason"] = f"the value '{secret}' contradicts the repair"
+    receipt = await _issue(env, response)
+    assert secret not in json.dumps(receipt)
+    check = R.verify_receipt(receipt, env.public_keys(), response=response, source_id="vendor_orders",
+                             mode="auto_heal_proven")
+    assert check.valid and check.trusted, check.problems
+
+
+@pytest.mark.asyncio
+async def test_a_salt_in_the_response_keeps_the_reason_digests_unguessable_from_the_receipt_alone(env):
+    response = copy.deepcopy(RESPONSE)
+    response["receipt_salt"] = "5d2e8c"
+    receipt = await _issue(env, response)
+    assert R.sha256_of("amount is not a number") not in json.dumps(receipt)  # what an unsalted receipt would show
+    assert "5d2e8c" not in json.dumps(receipt)
+    keys = env.public_keys()
+    check = R.verify_receipt(receipt, keys, response=response, source_id="vendor_orders", mode="auto_heal_proven")
+    assert check.valid and check.trusted, check.problems
+    assert not R.verify_receipt(receipt, keys, response={k: v for k, v in response.items() if k != "receipt_salt"}).valid
+
+
+@pytest.mark.asyncio
+async def test_a_dict_whose_keys_are_not_text_digests_as_the_client_sees_it(env):
+    response = copy.deepcopy(RESPONSE)
+    response["alerts"] = [{"type": "x", "by_code": {1: "a", 2.5: "b", None: "c", False: "d"}}]
+    receipt = await _issue(env, response)  # mixed keys cannot be sorted; the digest must not try to
+    seen = json.loads(json.dumps(response))
+    assert R.verify_receipt(receipt, env.public_keys(), response=seen).valid
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_receipt_is_invalid_not_a_crash(env):
+    receipt = await _issue(env)
+    for broken in ({**receipt, "body": "x"}, {**receipt, "ledger": []}, {**receipt, "kid": 5}, {**receipt, "signature": None}):
+        assert not R.verify_receipt(broken, env.public_keys()).valid
+
+
+@pytest.mark.asyncio
+async def test_the_receipt_is_bound_to_the_response_it_came_with(env):
+    receipt = await _issue(env)
+    keys = env.public_keys()
+    ok = R.verify_receipt(receipt, keys, sent_rows=SENT, rows=HEALED, quarantined_rows=HELD, response=RESPONSE,
+                          source_id="vendor_orders", mode="auto_heal_proven")
+    assert ok.valid and ok.trusted, ok.problems
+
+    def edited(**changes):
+        response = copy.deepcopy(RESPONSE)
+        for key, edit in changes.items():
+            edit(response)
+        return response
+
+    edits = {
+        "a repair removed": edited(r=lambda x: x["repairs"].clear()),
+        "a repair's proof": edited(r=lambda x: x["repairs"][0]["proof"].update(factor=10)),
+        "an alert removed": edited(r=lambda x: x["alerts"].clear()),
+        "an alert's detail": edited(r=lambda x: x["alerts"][0].update(details="nothing to see")),
+        "a hold reason": edited(r=lambda x: x["quarantined_rows"][0].update(reason="fine")),
+        "a held row dropped": edited(r=lambda x: x["quarantined_rows"].pop()),
+        "healed flipped": edited(r=lambda x: x.update(healed=True)),
+        "a canary decision": edited(r=lambda x: x["canary"]["rolled_back"].append({"type": "rescale"})),
+    }
+    for name, response in edits.items():
+        check = R.verify_receipt(receipt, keys, response=response, source_id="vendor_orders", mode="auto_heal_proven")
+        assert not check.valid and any("not what the response says" in p for p in check.problems), name
+    # a receipt that is genuine but for another source or mode is not this heal's receipt
+    assert not R.verify_receipt(receipt, keys, response=RESPONSE, source_id="other_source").valid
+    assert not R.verify_receipt(receipt, keys, response=RESPONSE, mode="quarantine_only").valid
+
+
+@pytest.mark.asyncio
+async def test_a_kept_new_column_is_not_counted_as_a_repair_of_rows(env):
+    response = copy.deepcopy(RESPONSE)
+    response["repairs"] = [{"type": "new_column", "column": "coupon", "proof": {}}]
+    body = (await _issue(env, response, mode="quarantine_only"))["body"]
+    assert body["counts"]["repaired"] == 0 and body["counts"]["clean"] == len(HEALED)
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_ledger_costs_one_receipt_and_seconds_not_minutes(env, monkeypatch):
+    async def stuck(**_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(L, "append_audit_with_retry", stuck)
+    monkeypatch.setattr(R, "LEDGER_TIMEOUT_SECONDS", 0.2)
+    started = time.monotonic()
+    with pytest.raises(asyncio.TimeoutError):
+        await _issue(env)
+    assert time.monotonic() - started < 5
 
 
 @pytest.mark.asyncio

@@ -22,10 +22,11 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Annotated, Any, AsyncGenerator, Dict, List, Literal, Optional, Tuple
 
 from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -33,6 +34,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.logging_config import get_logger
+from shared.receipt_keys import KeyringError, default_keyring
 from shared.service_factory import create_service
 
 from .cross_source_heal import attempt_cross_source_heal
@@ -53,6 +55,7 @@ from .models import (
     RecoveryStatus,
     set_transformed_rows,
 )
+from .receipts import issue_receipt, rows_sha256_async
 from .recovery_loop import RecoveryLoop, RecoveryLoopConfig
 from .recovery_persistence import load_deployed_shims, mark_shim_rolled_back, standing_shim_filter
 from .repair_canary import RepairCanary, RollbackNotPersisted
@@ -597,6 +600,10 @@ class IngestRequest(BaseModel):
     rows: List[Dict[str, Any]] = Field(default_factory=list)
     schema_snapshot: Optional[Dict[str, Any]] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    # /uasr/heal only; the other endpoints ignore it. "auto_heal_proven" applies the repairs the
+    # batch itself proves (ADR-002). "quarantine_only" changes nothing: a row that a proven repair
+    # would have touched is held back as sent, with the repair returned as a proposal.
+    mode: Literal["auto_heal_proven", "quarantine_only"] = "auto_heal_proven"
 
 
 class BaselineRequest(BaseModel):
@@ -920,7 +927,7 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     a rename, retype or unit fix whose rule the batch itself satisfies, re-proven
     on every batch (``RecoveryLoop.prove_repairs``). A new column is kept. Rows no
     rule covers are never altered: they come back in ``quarantined_rows`` exactly
-    as they were sent (after any standing shims), each with its reason, and a
+    as they were sent (after any standing shims, which ``quarantine_only`` does not apply), each with its reason, and a
     batch-level fault no rule can prove quarantines the whole batch. ``rows`` plus
     ``quarantined_rows`` hold every row the caller sent exactly once; ``index`` is a
     quarantined row's position in it. Standing shims are only those a human approved
@@ -938,6 +945,11 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     never applied to this source again; a batch it would fix is quarantined.
     """
     # BUG-263: the id is placed inside the caller's tenant, never trusted as sent.
+    # The receipt names the source as the caller knows it and fingerprints the rows exactly as
+    # sent, before the tenant namespace and any standing shim touch either.
+    own_source_id = req.source_id
+    sent_count = len(req.rows)
+    sent_sha256 = await rows_sha256_async(req.rows)
     req.source_id = scoped_source(caller_tenant(request), req.source_id)
     batch = BatchPayload(
         source_id=req.source_id,
@@ -952,12 +964,81 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     # source can never act on a watch this one has changed (review of 9180b5b,
     # finding 1). Other sources are not serialised.
     async with _canary.lock(batch.source_id):
-        out, drift_result = await _heal_locked(batch, db)
+        out, drift_result = await _heal_locked(batch, db, req.mode)
         # ADR-002 keyed duplicates (PR #806 review 4): the rows this page delivers join
         # its run's key memory, under the same lock as the next page's check.
         await asyncio.to_thread(_detector.record_delivered_keys, batch, out.get("rows") or [])
+    out["mode"] = req.mode
+    out["batch_id"] = batch.batch_id  # every response names its batch, so a receipt can be bound to it
+    await _attach_receipt(out, tenant=caller_tenant(request), source_id=own_source_id,
+                          batch_id=batch.batch_id, mode=req.mode, sent_count=sent_count, sent_sha256=sent_sha256)
     _enqueue_for_mapek("heal", batch, drift_result, out.get("canary", {}).get("rolled_back", []))
     return out
+
+
+async def _attach_receipt(out: Dict[str, Any], *, tenant: Optional[str], source_id: str, batch_id: str,
+                          mode: str, sent_count: int, sent_sha256: str) -> None:
+    """Sign what this heal did and chain it into the tenant's audit ledger.
+
+    The rows are the caller's whatever happens here, so a receipt that cannot be issued is reported
+    as ``receipt: null`` with ``receipt_error`` -- never as a failed heal and never as a signature
+    the service could not back.
+
+    ``receipt_salt`` is drawn per heal and returned beside the receipt, not in it: it salts the digests of the
+    texts a receipt must not carry (``receipts.claims_of``)."""
+    out["receipt_salt"] = secrets.token_hex(16)
+    try:
+        out["receipt"] = await issue_receipt(
+            tenant_id=tenant or "unscoped", source_id=source_id, batch_id=batch_id, mode=mode,
+            sent_count=sent_count, sent_sha256=sent_sha256, response=out)
+    except asyncio.TimeoutError:
+        logger.error("the audit ledger did not answer in time: no receipt for batch %s of source %s",
+                     batch_id, source_id)
+        out.pop("receipt_salt", None)
+        out["receipt"] = None
+        out["receipt_error"] = "the audit ledger did not answer in time, so no receipt was issued"
+    except KeyringError:
+        logger.exception("the receipt keyring is unreadable: no receipt for batch %s of source %s", batch_id, source_id)
+        out.pop("receipt_salt", None)
+        out["receipt"] = None
+        out["receipt_error"] = "the receipt signing keyring is unreadable, so no receipt was issued"
+    except Exception:
+        logger.exception("could not issue the receipt for batch %s of source %s", batch_id, source_id)
+        out.pop("receipt_salt", None)
+        out["receipt"] = None
+        out["receipt_error"] = "the receipt could not be issued; see the service log"
+
+
+_VALUE_REPAIRS = ("rename", "retype", "rescale")
+
+
+def _repair_text(repair: Any) -> str:
+    proof = repair.proof or {}
+    if repair.type == "rename":
+        return f"the vendor's column '{proof.get('from')}' matches '{repair.column}' ({proof.get('rule')}): rename proposed"
+    if repair.type == "retype":
+        return (f"column '{repair.column}' arrived as {proof.get('from')} but is {proof.get('to')} in the baseline: "
+                "a lossless cast is proposed")
+    return f"column '{repair.column}' changed units by a factor of {proof.get('factor')}: restoring it is proposed"
+
+
+def _hold_proven_repairs(plan: ProvenHealPlan, rows: List[Dict[str, Any]]) -> Tuple[ProvenHealPlan, List[Dict[str, Any]]]:
+    """``quarantine_only``: the proven repairs become proposals and no value changes.
+
+    A rename, retype or unit repair touches every row of the batch, so every row that was not
+    already held for its own reason is held now, exactly as sent, with the repair that would have
+    touched it. Rows the plan had already quarantined keep their own reasons. Returns the new plan and
+    the proposals (what ``repairs`` would have said)."""
+    changing = [r for r in plan.repairs if r.type in _VALUE_REPAIRS]
+    if not changing:
+        return plan, []
+    reason = "held as sent, not changed (quarantine_only): " + "; ".join(_repair_text(r) for r in changing)
+    already = {q.index for q in plan.quarantined_rows}
+    held = sorted([*plan.quarantined_rows,
+                   *(QuarantinedRow(index=i, row=row, reason=reason) for i, row in enumerate(rows) if i not in already)],
+                  key=lambda q: q.index)
+    kept = [r for r in plan.repairs if r.type not in _VALUE_REPAIRS]
+    return plan.model_copy(update={"rows": [], "quarantined_rows": held, "repairs": kept}), [r.model_dump() for r in changing]
 
 
 def _page_id(req: IngestRequest) -> str:
@@ -974,13 +1055,15 @@ def _page_id(req: IngestRequest) -> str:
 
 
 async def _heal_locked(
-    batch: BatchPayload, db: AsyncSession,
+    batch: BatchPayload, db: AsyncSession, mode: str = "auto_heal_proven",
 ) -> Tuple[Dict[str, Any], Optional[DriftDetectionResult]]:
     await _sync_canary(batch.source_id)
     # 1. Apply shims already deployed for this source, so drift that was
     #    resolved earlier does not re-fire on every batch.
     await _sync_shims(batch.source_id)
-    standing = len(_loop.get_deployed_shims(batch.source_id))
+    # quarantine_only changes no value, so a shim an operator approved earlier is not applied to this
+    # batch either: its rows come back as sent, and the drift that shim answers is quarantined again.
+    standing = 0 if mode == "quarantine_only" else len(_loop.get_deployed_shims(batch.source_id))
     standing_applied = 0
     if standing:
         # A shim may change its input in place; keep the rows as sent.
@@ -1046,7 +1129,14 @@ async def _heal_locked(
     ))
     await db.commit()  # BUG-347: see ingest_batch
 
+    rows_as_sent = copy.deepcopy(batch.rows) if mode == "quarantine_only" else []
     plan, loop_result = await _prove_or_propose(drift_result, batch)
+    proposed: List[Dict[str, Any]] = []
+    if mode == "quarantine_only":
+        plan, proposed = _hold_proven_repairs(plan, rows_as_sent)
+        if proposed and loop_result.status == RecoveryStatus.DEPLOYED:
+            # Nothing was deployed: the repairs are only proposed.
+            loop_result = loop_result.model_copy(update={"status": RecoveryStatus.DETECTED})
     # The canary judges its watches on this batch's evidence, then watches the
     # repairs it applied that are new to the source. A repair it rolls back here is
     # never in plan.repairs: a regression means the repair's column failed (so the
@@ -1105,10 +1195,13 @@ async def _heal_locked(
             else "; ".join(plan.unproven) if plan.unproven
             else "detection-only fault(s), nothing to repair: "
             + "; ".join(a["details"] for a in plan.alerts) if plan.alerts
+            else "quarantine_only: the proven repairs are proposed, none was applied (see proposed_repairs)"
+            if proposed
             else "every row was quarantined"
         ),
         "rows": plan.rows,
         "quarantined_rows": [q.model_dump() for q in plan.quarantined_rows],
+        "proposed_repairs": proposed,
         "latency_seconds": round(loop_result.total_latency_seconds, 3),
         "gate": gate_decision.to_dict(),
         "cross_source_healed": cross_healed,
@@ -1584,6 +1677,17 @@ async def list_references(source_id: str, request: Request):
     source_id = scoped_source(caller_tenant(request), source_id)
     versions = _gateway.reference_versions(source_id)
     return {"source_id": source_id, "versions": versions}
+
+
+@app.get("/uasr/receipts/keys")
+async def receipt_keys() -> Dict[str, Any]:
+    """The public keys that receipts are signed with, each with the dates it was current and its
+    status (``active``, ``retired`` or ``revoked``). A receipt names the key that signed it."""
+    try:
+        return {"keys": await asyncio.to_thread(default_keyring().public_keys)}
+    except KeyringError:
+        logger.exception("the receipt keyring is unreadable")
+        raise HTTPException(status_code=503, detail="the receipt signing keys cannot be read; see the service log")
 
 
 @app.get("/uasr/sources")

@@ -187,6 +187,10 @@ services:
       UASR_REDIS_URL: ${UASR_REDIS_URL:-redis://redis:6379/0}
       # BUG-594: see api_gateway; its own file, never the gateway's.
       LOG_FILE: /data/logs/uasr.log
+      # Receipts (uasr/receipts.py): their signing keys live beside the other keys on the volume,
+      # and every receipt is chained into the same audit ledger the gateway writes to.
+      AURA_RECEIPT_KEY_DIR: /data/keys/receipts
+      AURA_LEDGER_DATABASE_URL: sqlite+aiosqlite:////data/state/ledger.db
     volumes:
       - aura-data:/data
     mem_limit: 220m

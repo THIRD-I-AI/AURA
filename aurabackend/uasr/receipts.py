@@ -7,11 +7,14 @@ A receipt binds, with an Ed25519 signature and a record in the tenant's hash-cha
   holding the data can check that the receipt describes it and nothing else;
 - the repairs that were applied (or, in ``quarantine_only`` mode, only proposed), each with the
   digest of the proof the batch itself supplied;
-- why every held row was held;
+- a digest of why each group of held rows was held, and of each alert (``claims_of``);
 - the canary's decisions: repairs it opened a watch on, kept, or rolled back.
 
-It does not contain the rows. Verification needs only the signing key list (``GET /uasr/receipts/keys``)
-and, to tie a receipt to data, the rows themselves. ``cert_hash`` in the ledger record is the hash of
+It contains no cell value: counts, names of columns and rules, and SHA-256 digests only. (A digest of
+a row with little entropy can be confirmed by someone who guesses the row, so a receipt is for the
+parties who may already see the data.) Verification needs only the signing key list
+(``GET /uasr/receipts/keys``) and, to tie a receipt to data, the response and the rows themselves.
+``cert_hash`` in the ledger record is the hash of
 the receipt body, and the signature covers the body and the ledger link together, so neither can be
 swapped. The keys are rotated and revoked through ``shared/receipt_keys.py``.
 """
@@ -27,12 +30,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
 
+from fastapi.encoders import jsonable_encoder
+
 from shared import audit_ledger
 from shared.receipt_keys import Keyring, default_keyring
 from shared.receipt_keys import verify as verify_signature
 
 RECEIPT_VERSION = 1
 KIND = "uasr.heal"
+# A heal stops waiting for the audit ledger after about this long: a locked or unreachable ledger would
+# otherwise hold every heal of the tenant for minutes (SQLite's busy timeout, times the retries) while the
+# caller's own request times out. Cancelling a write that waits inside SQLite takes up to its own busy
+# timeout (5 s) longer, so a heal returns within roughly 5 to 13 seconds. The rows are the caller's
+# whatever happens here (service._attach_receipt).
+LEDGER_TIMEOUT_SECONDS = 5.0
 
 
 def _finite(obj: Any) -> Any:
@@ -84,24 +95,90 @@ async def rows_sha256_async(rows: List[Any], every: int = 1000) -> str:
     return "sha256:" + digest.hexdigest()
 
 
+def _digest(obj: Any, salt: str = "") -> str:
+    """The digest of ``obj`` as the caller receives it: after the service's JSON encoding and a trip through
+    JSON text (a dict key is text there, whatever it was), and salted when a ``salt`` is given."""
+    seen = json.loads(json.dumps(jsonable_encoder(obj)))
+    return sha256_of({"salt": salt, "value": seen} if salt else seen)
+
+
 def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [{"type": r.get("type"), "column": r.get("column"),
-             "proof_sha256": sha256_of(r.get("proof") or {})} for r in items or []]
+             "proof_sha256": _digest(r.get("proof") or {})} for r in items or []]
 
 
-def _watches(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    keep = ("type", "column", "param", "status", "reason")
-    return [{k: w.get(k) for k in keep} for w in items or []]
+def _alerts(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:
+    return [{"type": a.get("type"), "sha256": _digest(a, salt)} for a in items or []]
+
+
+def _watches(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:
+    keep = ("type", "column", "param", "status")
+    return [{**{k: w.get(k) for k in keep}, "reason_sha256": _digest(w.get("reason"), salt)} for w in items or []]
+
+
+def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
+    """What a heal response says about itself, in the form the receipt records it.
+
+    No cell value is copied into a receipt. A hold reason quotes the cell that failed it ("value
+    'SSN-123-45-6789' does not cast losslessly back to int"), and an alert can quote the repeated key it
+    found, so every free-text field is recorded as a digest and the reader who holds the response
+    recomputes it. The SDK's ``verify_receipt`` does that with the same function (``uasr_client/receipt.py``);
+    a receipt that does not describe the response it came with does not verify.
+
+    Those digests are salted with ``response["receipt_salt"]``, which the service draws for each heal and
+    returns in the response, never in the receipt: a reason is a public sentence around one cell, so an
+    unsalted digest of it can be guessed out of a receipt that travels without its response."""
+    rows = response.get("rows") or []
+    held = response.get("quarantined_rows") or []
+    applied = response.get("repairs") or []
+    # A kept new column is listed among the repairs but changes no value of any row.
+    changing = [r for r in applied if r.get("type") != "new_column"]
+    reasons = Counter(str(q.get("reason", "")) for q in held)
+    canary = response.get("canary") or {}
+    salt = str(response.get("receipt_salt") or "")
+    return {
+        "outcome": {
+            "status": response.get("status"), "healed": bool(response.get("healed")),
+            "degraded": bool(response.get("degraded")),
+            "drift_detected": bool(response.get("drift_detected")),
+            "drift_type": response.get("drift_type"),
+        },
+        "counts": {
+            "clean": 0 if changing else len(rows),
+            "repaired": len(rows) if changing else 0,
+            "quarantined": len(held),
+        },
+        "repairs": _repairs(applied),
+        "proposed_repairs": _repairs(response.get("proposed_repairs")),
+        "quarantine_reasons": sorted(({"reason_sha256": _digest(r, salt), "count": n} for r, n in reasons.items()),
+                                     key=lambda d: d["reason_sha256"]),
+        "alerts": _alerts(response.get("alerts"), salt),
+        "canary": {name: _watches(canary.get(name), salt) for name in ("opened", "kept", "rolled_back")},
+    }
+
+
+def claim_problems(body: Dict[str, Any], response: Dict[str, Any], *, source_id: Optional[str] = None,
+                   mode: Optional[str] = None, sent_count: Optional[int] = None,
+                   batch_id: Optional[str] = None) -> List[str]:
+    """The ways a receipt body differs from what the response it came with says about itself.
+    ``batch_id`` is the id the caller sent, when it sent one: a receipt (or a whole response) replayed from an
+    earlier call names another batch."""
+    expected = claims_of(response)
+    if sent_count is not None:
+        expected["counts"] = {"sent": sent_count, **expected["counts"]}
+    elif isinstance(body.get("counts"), dict):
+        body = {**body, "counts": {k: v for k, v in body["counts"].items() if k != "sent"}}
+    for key, value in (("source_id", source_id), ("mode", mode), ("batch_id", batch_id or response.get("batch_id"))):
+        if value is not None:
+            expected[key] = value
+    return [f"the receipt's {key} is not what the response says" for key, value in expected.items()
+            if body.get(key) != value]
 
 
 def build_body(*, tenant_id: str, source_id: str, batch_id: str, mode: str, sent_count: int,
                sent_sha256: str, rows_digest: str, quarantined_digest: str,
                response: Dict[str, Any]) -> Dict[str, Any]:
-    rows = response.get("rows") or []
-    held = response.get("quarantined_rows") or []
-    applied = response.get("repairs") or []
-    reasons = Counter(str(q.get("reason", "")) for q in held)
-    canary = response.get("canary") or {}
+    claims = claims_of(response)
     return {
         "v": RECEIPT_VERSION,
         "kind": KIND,
@@ -111,26 +188,11 @@ def build_body(*, tenant_id: str, source_id: str, batch_id: str, mode: str, sent
         "source_id": source_id,
         "batch_id": batch_id,
         "mode": mode,
-        "outcome": {
-            "status": response.get("status"), "healed": bool(response.get("healed")),
-            "degraded": bool(response.get("degraded")),
-            "drift_detected": bool(response.get("drift_detected")),
-            "drift_type": response.get("drift_type"),
-        },
-        "counts": {
-            "sent": sent_count,
-            "clean": 0 if applied else len(rows),
-            "repaired": len(rows) if applied else 0,
-            "quarantined": len(held),
-        },
         "input_sha256": sent_sha256,
         "rows_sha256": rows_digest,
         "quarantined_sha256": quarantined_digest,
-        "repairs": _repairs(applied),
-        "proposed_repairs": _repairs(response.get("proposed_repairs")),
-        "quarantine_reasons": [{"reason": r, "count": n} for r, n in sorted(reasons.items())],
-        "alerts": _finite(response.get("alerts") or []),
-        "canary": {name: _watches(canary.get(name)) for name in ("opened", "kept", "rolled_back")},
+        **claims,
+        "counts": {"sent": sent_count, **claims["counts"]},
     }
 
 
@@ -147,12 +209,12 @@ async def issue_receipt(*, tenant_id: str, source_id: str, batch_id: str, mode: 
                       response=response)
     kid, _ = ring.current()
     body_hash = sha256_of(body)
-    record = await audit_ledger.append_audit_with_retry(
+    record = await asyncio.wait_for(audit_ledger.append_audit_with_retry(
         tenant_id=tenant_id, kind=KIND, subject_id=source_id, subject_type="uasr_source",
         preparer_id="uasr", cert_hash=body_hash, input_fingerprint=body["input_sha256"],
         payload={"receipt_id": body["receipt_id"], "batch_id": batch_id, "mode": mode,
                  "counts": body["counts"], "kid": kid},
-    )
+    ), LEDGER_TIMEOUT_SECONDS)
     ledger = {"seq": record.seq, "ts": record.ts, "prev_hash": record.prev_hash,
               "record_hash": record.record_hash, "cert_hash": body_hash}
     signed_kid, signature = ring.sign(canonical_bytes({"body": body, "ledger": ledger, "kid": kid, "alg": "EdDSA"}))
@@ -173,14 +235,19 @@ class ReceiptCheck:
 def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *,
                    sent_rows: Optional[List[Dict[str, Any]]] = None,
                    rows: Optional[List[Dict[str, Any]]] = None,
-                   quarantined_rows: Optional[List[Dict[str, Any]]] = None) -> ReceiptCheck:
-    """Check a receipt against the key list and, when given, the data it claims to describe."""
+                   quarantined_rows: Optional[List[Dict[str, Any]]] = None,
+                   response: Optional[Dict[str, Any]] = None, source_id: Optional[str] = None,
+                   mode: Optional[str] = None, batch_id: Optional[str] = None) -> ReceiptCheck:
+    """Check a receipt against the key list and, when given, the data it claims to describe and the
+    response (repairs, alerts, hold reasons, counts) it came with."""
     problems: List[str] = []
     try:
         body, ledger = receipt["body"], receipt["ledger"]
         kid, signature = receipt["kid"], receipt["signature"]
     except (KeyError, TypeError):
         return ReceiptCheck(False, False, problems=["the receipt is missing a body, ledger, kid or signature"])
+    if not (isinstance(body, dict) and isinstance(ledger, dict) and isinstance(kid, str) and isinstance(signature, str)):
+        return ReceiptCheck(False, False, problems=["the receipt is malformed"])
     signed = canonical_bytes({"body": body, "ledger": ledger, "kid": kid, "alg": receipt.get("alg", "EdDSA")})
     signature_check = verify_signature(signed, kid, signature, public_keys)
     if not signature_check.trusted:
@@ -195,6 +262,11 @@ def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *
         if data is not None and rows_sha256(data) != expected:
             data_matches = False
             problems.append(f"the {label} are not the ones this receipt describes")
+    if response is not None:
+        for problem in claim_problems(body, response, source_id=source_id, mode=mode, batch_id=batch_id,
+                                      sent_count=None if sent_rows is None else len(sent_rows)):
+            data_matches = False
+            problems.append(problem)
     valid = signature_check.valid and bound and data_matches
     return ReceiptCheck(valid=valid, trusted=valid and signature_check.trusted, kid=kid,
                         key_status=signature_check.key_status, problems=problems)
