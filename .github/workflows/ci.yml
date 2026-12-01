@@ -26,9 +26,53 @@ permissions:
   contents: read
 
 jobs:
+  # ── What changed ─────────────────────────────────────────────────────────────────────────
+  # A pull request that touches only documentation runs none of the jobs below, and one that touches only the
+  # frontend runs none of the backend ones. A skipped job reports as passing, so the required checks stay
+  # satisfied. Anything that is not a pull request (main, a merge group, a manual run) runs everything, and so
+  # does any doubt: if the file list cannot be read, both outputs are true. Documentation here is docs/, root-level
+  # markdown, the licence and the issue and PR templates; a README under deploy/ or a package is not, because a
+  # test reads one. The matrix job (backend-test) cannot be skipped as a whole: a skipped matrix job reports one
+  # check under its unexpanded name, and the required "Backend Tests (Python 3.11)" would never be reported. It
+  # runs and skips its steps instead.
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      backend: ${{ steps.scope.outputs.backend }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          backend=true
+          frontend=true
+          if [ "$EVENT" = "pull_request" ] && files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename') && [ -n "$files" ]; then
+            docs='^(docs/|[^/]+\.md$|LICENSE|\.github/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)/)'
+            if ! printf '%s\n' "$files" | grep -qvE "$docs"; then
+              backend=false
+              frontend=false
+            elif ! printf '%s\n' "$files" | grep -qvE "$docs|^frontend/"; then
+              backend=false
+            fi
+          fi
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
+          echo "backend jobs: $backend, frontend jobs: $frontend"
+
   # ── Backend tests ────────────────────────────────────────────────────────
   backend-test:
     name: Backend Tests (Python ${{ matrix.python-version }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -46,8 +90,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
 
       - name: Set up Python ${{ matrix.python-version }}
+        if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -55,12 +101,14 @@ jobs:
           cache-dependency-path: aurabackend/requirements*.txt
 
       - name: Install dependencies
+        if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c constraints.txt
           pip install pytest pytest-asyncio pytest-cov
 
       - name: Run tests with coverage
+        if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
         run: |
           python -m pytest tests/ tests_contract/ \
             --tb=short \
@@ -73,7 +121,7 @@ jobs:
             --cov-fail-under=60
 
       - name: Upload coverage report
-        if: always()
+        if: always() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true')
         uses: actions/upload-artifact@v7
         with:
           name: coverage-${{ matrix.python-version }}
@@ -81,6 +129,8 @@ jobs:
   # ── Contract tests ───────────────────────────────────────────────────────
   contract-test:
     name: Contract Tests (Schemathesis)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -133,6 +183,8 @@ jobs:
   # ── Causal tests ─────────────────────────────────────────────────────────
   causal-test:
     name: Causal Tests (Python 3.12)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -174,6 +226,8 @@ jobs:
   # ── Streaming tests ──────────────────────────────────────────────────────
   streaming-test:
     name: Streaming Tests (Python 3.12)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -218,7 +272,8 @@ jobs:
     name: E2E Evaluation Gate (mock)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: backend-test
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
 
     defaults:
       run:
@@ -312,6 +367,8 @@ jobs:
   # openapi.json changes.
   sdk-codegen-sync:
     name: SDK Codegen Sync
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -377,6 +434,8 @@ jobs:
   # Avoids the silent-skip false-green pattern that bit Sprint 12 / 13.
   scheduler-distributed-test:
     name: Scheduler Distributed (Postgres integration)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -446,6 +505,8 @@ jobs:
   # lists every non-correct trial with the seed that replays it.
   heal-accuracy:
     name: Heal Accuracy (ADR-002 benchmark, 500 trials per fault)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -505,6 +566,8 @@ jobs:
   # duplicates (a declared key, across a run's pages too) are gated at 0 misses.
   heal-realism:
     name: Heal Accuracy on real data and steady state (ADR-002, BUG-577)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -570,6 +633,8 @@ jobs:
     # The name still says MinIO on purpose: it is the status-check name branch
     # protection matches on, and renaming it would orphan that rule.
     name: Storage S3 (MinIO integration)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -643,6 +708,8 @@ jobs:
   # image enforce — which is how a broken production build slipped past CI.
   frontend-typecheck:
     name: Frontend Type Check
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -669,6 +736,8 @@ jobs:
   # ── Frontend tests ───────────────────────────────────────────────────────
   frontend-test:
     name: Frontend Tests (Vitest)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -700,6 +769,8 @@ jobs:
   # `vite preview` (no backend needed for a render smoke).
   frontend-e2e:
     name: Frontend Render Smoke (Playwright)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -723,8 +794,20 @@ jobs:
       - name: Build app
         run: npm run build
 
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/package-lock.json') }}
+
       - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright system packages (browsers cached)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
 
       - name: Run render smoke
         run: npx playwright test
@@ -740,6 +823,8 @@ jobs:
   # ── Frontend lint ────────────────────────────────────────────────────────
   frontend-lint:
     name: Frontend Lint
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -766,6 +851,8 @@ jobs:
   # ── Backend security scan ─────────────────────────────────────────────────
   backend-security:
     name: Security Scan (bandit)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -807,6 +894,8 @@ jobs:
   # ── Backend lint ─────────────────────────────────────────────────────────
   backend-lint:
     name: Backend Lint (ruff)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -834,6 +923,8 @@ jobs:
   # ── Database migrations ──────────────────────────────────────────────────
   db-migrations:
     name: DB Migrations (Alembic)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
