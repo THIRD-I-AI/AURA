@@ -16,6 +16,11 @@ from .receipt import ReceiptCheck, canonical_bytes
 MODES = ("quarantine_only", "auto_heal_proven")
 
 
+def _key(key: Any) -> str:
+    """A dict key as JSON text writes it."""
+    return "true" if key is True else "false" if key is False else "null" if key is None else str(key)
+
+
 def _plain(value: Any) -> Any:
     """``value`` as plain JSON. NaN, infinities and pandas' missing markers become null, numpy scalars
     become Python numbers, a Decimal a float, a timestamp ISO text; anything else its ``str``."""
@@ -27,7 +32,7 @@ def _plain(value: Any) -> Any:
     if kind.__name__ in ("NAType", "NaTType"):  # pd.NA, pd.NaT
         return None
     if isinstance(value, dict):
-        return {str(k): _plain(v) for k, v in value.items()}
+        return {_key(k): _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     if isinstance(value, Decimal):
@@ -79,11 +84,12 @@ class HealResult:
     row exactly as sent, its position in the batch, and why it was held back."""
 
     def __init__(self, raw: Dict[str, Any], sent_rows: List[Dict[str, Any]], client: Any = None,
-                 baselined: bool = False, source_id: str = "") -> None:
+                 baselined: bool = False, source_id: str = "", batch_id: str = "") -> None:
         self.raw = raw
         self.sent_rows = sent_rows
         self.baselined = baselined
         self.source_id = source_id
+        self.sent_batch_id = batch_id  # the id the caller sent, "" when it left that to the service
         self._client = client
         self.mode: str = raw.get("mode", "")
         self.status: str = raw.get("status", "")
@@ -120,7 +126,7 @@ class HealResult:
             raise ReceiptError("no client to fetch the signing keys with")
         return self._client._verify_receipt(self.receipt, self.sent_rows, self.clean_rows, self.quarantined_rows,
                                             response=self.raw, source_id=self.source_id or None,
-                                            mode=self.mode or None)
+                                            mode=self.mode or None, batch_id=self.sent_batch_id or None)
 
     def changed_rows(self) -> List[str]:
         """Why the rows of this heal are not the rows that were sent ([] when they are the same rows).

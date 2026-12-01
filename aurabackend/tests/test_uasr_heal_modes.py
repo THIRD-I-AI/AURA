@@ -196,6 +196,52 @@ def test_a_cell_quoted_in_a_hold_reason_stays_out_of_the_receipt_in_both_modes(s
 
 # ── what the independent review of PR 829 found ───────────────────────────────────────────
 
+def test_every_response_names_its_batch_and_carries_the_salt_that_its_receipt_does_not(svc):
+    for mode in ("quarantine_only", "auto_heal_proven"):
+        for day in ("Mon", "Tue"):  # a clean response and a drift response
+            client, source = seeded(svc, mode)
+            result = client.heal(source, demo.vendor_orders(**spec(day)), batch_id=f"b-{mode}-{day}")
+            assert result.raw["batch_id"] == result.receipt["body"]["batch_id"] == f"b-{mode}-{day}"
+            salt = result.raw["receipt_salt"]
+            assert len(salt) >= 16 and salt not in json.dumps(result.receipt) and result.verify().trusted
+
+
+def test_the_same_hold_reasons_get_different_digests_in_two_receipts(svc):
+    sent = demo.vendor_orders(**spec("Tue"))
+    (a, source_a), (b, source_b) = seeded(svc, "auto_heal_proven"), seeded(svc, "auto_heal_proven")
+    first = a.heal(source_a, sent).receipt["body"]["quarantine_reasons"]
+    second = b.heal(source_b, sent).receipt["body"]["quarantine_reasons"]
+    assert {d["reason_sha256"] for d in first}.isdisjoint({d["reason_sha256"] for d in second})
+    assert sorted(d["count"] for d in first) == sorted(d["count"] for d in second)
+
+
+def test_a_whole_response_replayed_for_a_later_call_is_refused(svc):
+    import httpx
+    from uasr_client import ReceiptError
+
+    class Replay(httpx.BaseTransport):
+        """The service, except that the second heal is answered with the first one's response."""
+
+        def __init__(self):
+            self.first = None
+
+        def handle_request(self, request):
+            response = svc.handle_request(request)
+            if request.url.path.endswith("/uasr/heal"):
+                if self.first is None:
+                    self.first = (response.status_code, dict(response.headers), response.read())
+                else:
+                    return httpx.Response(self.first[0], headers=self.first[1], content=self.first[2], request=request)
+            return response
+
+    client = UASRClient("http://uasr.local", transport=Replay(), mode="quarantine_only")
+    source, sent = new_source(), demo.vendor_orders(**spec("Mon"))
+    client.baseline(source, demo.BASELINE())
+    assert client.heal(source, sent, batch_id="monday-1").verify().trusted
+    with pytest.raises(ReceiptError, match="batch_id is not what the response says"):
+        client.heal(source, sent, batch_id="monday-2")  # identical rows, an earlier response: only the id differs
+
+
 _CENTS_SHIM = '''
 def transform(rows):
     return [dict(r, amount=round(r["amount"] * 100)) for r in rows]

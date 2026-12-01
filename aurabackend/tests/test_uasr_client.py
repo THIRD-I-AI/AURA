@@ -34,7 +34,8 @@ DRIFTED = [{"order_id": 6, "amount": 1100}, {"order_id": 7, "amount": 1200}, {"o
 class FakeUASR:
     """Just enough of the gateway's /uasr surface. ``respond`` builds the heal response."""
 
-    def __init__(self, keyring: Keyring, respond=None, echo_mode=True, receipt=True, tamper=None):
+    def __init__(self, keyring: Keyring, respond=None, echo_mode=True, receipt=True, tamper=None, salt=False,
+                 keys_down=False):
         self.ring = keyring
         self.calls = []
         self.baselines = set()
@@ -42,6 +43,8 @@ class FakeUASR:
         self.echo_mode = echo_mode
         self.receipt = receipt
         self.tamper = tamper
+        self.salt = salt
+        self.keys_down = keys_down
 
     @staticmethod
     def _clean(rows, mode):
@@ -69,6 +72,8 @@ class FakeUASR:
         body = json.loads(request.content) if request.content else {}
         self.calls.append((request.method, path, body, dict(request.headers)))
         if path.endswith("/uasr/receipts/keys"):
+            if self.keys_down:
+                return httpx.Response(503, json={"detail": "the receipt signing keys cannot be read"})
             return httpx.Response(200, json={"keys": self.ring.public_keys()})
         if path.endswith("/uasr/baseline"):
             existed = body["source_id"] in self.baselines
@@ -76,6 +81,9 @@ class FakeUASR:
             return httpx.Response(200, json={"status": "exists" if existed and body.get("only_if_absent") else "registered"})
         if path.endswith("/uasr/heal"):
             response = self.respond(body["rows"], body["mode"])
+            response["batch_id"] = body.get("batch_id") or "server-assigned"
+            if self.salt:
+                response["receipt_salt"] = f"salt-{len(self.calls)}"
             if self.echo_mode:
                 response["mode"] = body["mode"]
             if self.receipt:
@@ -302,6 +310,52 @@ def test_a_missing_receipt_error_still_hands_back_what_was_healed(ring):
     assert caught.value.result.clean_rows == BASELINE
 
 
+def test_a_replayed_receipt_names_another_batch_and_is_refused(ring):
+    fake = FakeUASR(ring, respond=_repaired)
+
+    def replay(response):
+        stale = {k: v for k, v in response.items() if k != "receipt"}
+        response["receipt"] = fake._receipt({"source_id": "s1", "mode": "auto_heal_proven", "rows": DRIFTED,
+                                             "batch_id": "yesterday"}, stale)
+
+    fake.tamper = replay
+    with pytest.raises(ReceiptError, match="batch_id is not what the response says"):
+        make(fake).heal("s1", DRIFTED, mode="auto_heal_proven", batch_id="today")
+
+
+def test_a_response_holds_the_salt_its_receipt_digests_use_and_the_receipt_does_not(ring):
+    result = make(FakeUASR(ring, respond=_repaired, salt=True)).heal("s1", DRIFTED, mode="auto_heal_proven")
+    salt = result.raw["receipt_salt"]
+    assert salt and salt not in json.dumps(result.receipt) and result.verify().trusted
+    reason = result.quarantined_rows[0]["reason"]
+    assert client_receipt.sha256_of(reason) not in json.dumps(result.receipt)  # not guessable without the salt
+    result.raw["receipt_salt"] = "another"  # checked with a different salt, a receipt describes nothing
+    assert not result.verify().valid
+
+
+def test_a_malformed_receipt_is_refused_not_a_crash(ring):
+    def tamper(response):
+        response["receipt"]["body"] = "not a body"
+
+    with pytest.raises(ReceiptError, match="malformed"):
+        make(FakeUASR(ring, tamper=tamper)).heal("s1", BASELINE)
+
+
+def test_a_key_list_that_cannot_be_fetched_when_the_cache_expires_still_hands_back_the_result(ring):
+    fake = FakeUASR(ring)
+    uasr = make(fake)
+    uasr.heal("s1", BASELINE)
+    uasr._keys_at -= KEY_CACHE_SECONDS + 1
+    fake.keys_down = True
+    with pytest.raises(ReceiptError, match="could not be verified") as caught:
+        uasr.heal("s1", BASELINE)
+    assert caught.value.result.clean_rows == BASELINE
+
+
+def test_dict_keys_are_written_as_json_text_would_write_them():
+    assert to_rows([{"a": {True: 1, None: 2, 3: 4, "x": 5}}]) == [{"a": {"true": 1, "null": 2, "3": 4, "x": 5}}]
+
+
 def test_a_long_lived_client_sees_a_revocation_once_its_key_list_expires(ring):
     uasr = make(FakeUASR(ring))
     result = uasr.heal("s1", BASELINE)
@@ -442,12 +496,16 @@ def _claims_samples():
     odd["canary"]["rolled_back"] = [{"type": "retype", "column": "q", "param": "str->int", "status": "rolled_back",
                                      "reason": "café ☕ contradicts the repair"}]
     odd["proposed_repairs"] = [{"type": "rename", "column": "amount", "proof": {"from": "order_total", "match": 0.995}}]
-    return [_repaired(DRIFTED, "auto_heal_proven"), FakeUASR._clean(BASELINE, "quarantine_only"), odd, {}]
+    odd["alerts"][0]["by_code"] = {1: "a", 2.5: "b", None: "c", False: "d"}  # keys that are not text
+    salted = _repaired(DRIFTED, "auto_heal_proven")
+    salted["receipt_salt"] = "9f3a"
+    return [_repaired(DRIFTED, "auto_heal_proven"), FakeUASR._clean(BASELINE, "quarantine_only"), odd, salted, {}]
 
 
 @pytest.mark.parametrize("response", _claims_samples())
 def test_both_sides_record_the_same_claims_of_a_response(response):
-    assert client_receipt.claims_of(response) == server_receipts.claims_of(response)
+    # the client holds what came over the wire, which is JSON text: a dict key is text there
+    assert client_receipt.claims_of(json.loads(json.dumps(response))) == server_receipts.claims_of(response)
 
 
 def test_the_package_exports_what_the_quickstart_uses():

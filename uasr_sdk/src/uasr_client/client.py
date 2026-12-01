@@ -239,7 +239,7 @@ class UASRClient:
             # An older service ignores the field and would apply repairs: never let that pass silently.
             raise UASRError("the service did not confirm mode=quarantine_only (it may be too old to support "
                             "it), so nothing it returned can be trusted to be unchanged")
-        result = HealResult(raw, rows, self, baselined=baselined, source_id=source_id)
+        result = HealResult(raw, rows, self, baselined=baselined, source_id=source_id, batch_id=batch_id or "")
         if mode == "quarantine_only":
             changed = result.changed_rows()
             if changed:
@@ -249,7 +249,10 @@ class UASRClient:
             if result.receipt is None:
                 raise ReceiptError("the service returned no receipt"
                                    + (f": {raw['receipt_error']}" if raw.get("receipt_error") else ""), result)
-            check = result.verify()
+            try:
+                check = result.verify()
+            except UASRError as exc:  # the key list could not be fetched: the batch was healed all the same
+                raise ReceiptError(f"the receipt could not be verified: {exc}", result) from exc
             if not check.trusted:
                 raise ReceiptError("the receipt is not trusted: " + "; ".join(check.problems), result)
         return result

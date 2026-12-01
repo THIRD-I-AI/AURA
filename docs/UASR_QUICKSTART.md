@@ -29,10 +29,17 @@ Sending data:
 - **Batch size.** Send up to about 10,000 rows per call to the small hosted box (the UASR container is limited to
   220 MB there). 100,000 rows of six columns took about 8 seconds and half a gigabyte of memory on a development
   machine, and the response repeats each hold reason once per held row.
-- **DataFrames.** Missing markers (`NaN`, `NaT`, `pd.NA`) are sent as null, `Decimal` as a float, timestamps as ISO text.
-  An integer column with a blank cell becomes `float64` in pandas and then reaches UASR as numbers it reads as a
-  retyped column: use the nullable `Int64` dtype to keep integers. A DataFrame with duplicate column names is refused.
-- **Records that omit a key** are fine: the columns of the whole batch are sent, not those of the first row.
+- **DataFrames.** Missing markers (`NaN`, `NaT`, `pd.NA`) are sent as null, timestamps as ISO text, and a `Decimal` as a
+  float: beyond about 15 significant digits it loses precision, and one too large for a float becomes null, so send such
+  a column as text. An integer column with a blank cell becomes `float64` in pandas and then reaches UASR as numbers it
+  reads as a retyped column: use the nullable `Int64` dtype to keep integers. A DataFrame with duplicate column names is
+  refused.
+- **Records that omit a key.** The columns of the whole batch are sent, not those of the first row. So a column that some
+  rows of the baseline have, and no row of a later batch has, is reported as a missing column (BUG-632): send an optional
+  column as null in every row, which a DataFrame does for you.
+- **Batch ids.** The service names the batch in every response and the receipt names it too. Pass your own unique
+  `batch_id` per call and a response or receipt replayed from another call is refused; without one the id is the
+  service's and nothing ties a response to the call that asked for it.
 - **An empty batch** makes no call and returns no receipt.
 
 ## Two modes
@@ -43,7 +50,7 @@ Sending data:
 | A repair the batch proves (rename, retype, unit change) | **nothing changes**: the rows it would touch are held as sent, with the repair returned as a proposal (`applied: False`) | **applied**, returned as `applied: True` with its proof |
 | A fault nothing proves | the rows involved, or the whole batch, held with the reason | held with the reason |
 | Repeated ids, null spike | alert; rows pass untouched | alert; rows pass untouched |
-| A shim an operator approved earlier | **not applied**: rows come back as sent | applied, as before |
+| A shim an operator approved earlier | **not applied**: rows come back as sent, so the drift it answers is held again and files a proposal for review on every batch (BUG-633): run such a source in `auto_heal_proven` | applied, as before |
 | After a repair | n/a | a canary watches it on later batches and **rolls it back** if they contradict it. A rolled-back repair is blocked for an hour (6 hours, then 24, if it is rolled back again within a week); after that it is applied again only if a later batch proves it again |
 
 Start in `quarantine_only`: read what UASR would do for a week, then switch a source to `auto_heal_proven`. In
@@ -56,7 +63,7 @@ apply repairs.
 change. From another language, or with plain `requests`, send `"mode": "quarantine_only"` yourself.
 
 **Alerts.** Repeated ids are reported most reliably when you name the key
-(`metadata={"key_columns": ["order_id"]}`, on the baseline and on each batch): with a declared key every keyed
+(`metadata={"key_columns": ["order_id"]}` on the baseline): with a declared key every keyed
 duplicate in the benchmark was caught, and without one a few repeated rows on a small table can pass unreported.
 A volume change is reported only for complete runs: put `metadata={"complete_run": True}` on the baseline and on the
 batch, and the run sizes must differ a lot (a hundredfold).
@@ -75,9 +82,10 @@ UASR repairs only these, and only when the batch satisfies the rule on its own d
 
 Everything else is held, not repaired, and the response says why. Known limits, measured and not hidden:
 
-- A column that was **renamed and rescaled in the same batch** is held whole ("restoring it would be a guess"): its
-  values no longer match the baseline column, so the rename cannot be proven. A rename by name plus a unit change on
-  another column is repaired.
+- A column whose new name does not match the old one, so that the rename has to be proven by its values, and that is
+  **also rescaled in the same batch**, is held whole ("restoring it would be a guess"): its values no longer match the
+  baseline column. A rename the name shows (only case and separators differ) plus a unit change is repaired, and so is a
+  rename by values plus a unit change on another column.
 - A unit change in **integer cents** on an ordinary money column is usually held, not repaired: on the demo feed the
   scale is not pinned down tightly enough, and on narrower columns a tenth to a third of cent values fail the exact
   round trip, which holds the whole batch (BUG-622). This is the most common real unit fault, so expect to see it in
@@ -99,11 +107,14 @@ Each heal returns a receipt signed with Ed25519 and chained into a per-tenant au
 the rows sent, returned and held, the repairs applied or proposed with a digest of their proof, a digest of each group
 of hold reasons and of each alert, and the canary's keep and roll-back decisions. **It contains no cell value**: only
 counts, column and rule names, and SHA-256 digests. The text of a reason or an alert is in the response, and its digest
-in the receipt binds the two. A digest of a row with little entropy can be confirmed by someone who guesses the row,
-so give a receipt to the parties who may already see the data.
+in the receipt binds the two; those digests are salted with a value (`receipt_salt`) that comes back in the response and
+is not in the receipt, so a receipt handed on without its response does not let a reader guess a cell out of a reason.
+The row fingerprints are not salted, so that whoever holds the data can check them: a digest of a row with little entropy
+can be confirmed by someone who guesses the row, so give a receipt to the parties who may already see the data.
 
 `result.verify()` checks it offline: the signature, the ledger link, the three row fingerprints, and that the repairs,
-alerts, hold reasons, counts, mode, source and batch id in the response are the ones the receipt signed. It checks
+alerts, hold reasons, counts, mode, source and batch id in the response are the ones the receipt signed. (Other fields of
+the response, such as `reason` or `severity`, are not part of the receipt.) It checks
 against the key list at `GET /api/v1/uasr/receipts/keys`, which the client keeps for five minutes (so a key revoked on the
 service stops being trusted by a long-lived client within that time); save the list once
 (`uasr.save_public_keys("keys.json")`) and pass `pinned_keys="keys.json"` if you do not want to trust the server for it.
@@ -111,12 +122,13 @@ service stops being trusted by a long-lived client within that time); save the l
 A receipt proves what UASR says it did to those rows and that the record has not been altered since. It does not prove
 the vendor's data is right, and it does not replace your own checks. If the audit ledger or the signing keys are
 unavailable the heal still returns its rows, with `receipt: null` and the cause in `receipt_error`; the Python client
-raises `ReceiptError` unless you pass `verify_receipts=False`.
+raises `ReceiptError` (carrying the rows) unless you pass `verify_receipts=False`. A heal waits for the audit ledger
+about five seconds, up to roughly thirteen if a write is already in flight inside it.
 
 **Signing keys.** Receipts use a new key set with key ids, rotation and revocation: a retired key's receipts still
 verify, and a revoked key's are reported untrusted. Operators list, rotate and revoke with
-`python scripts/rotate_receipt_key.py list | rotate | revoke KID` (run it where `AURA_RECEIPT_KEY_DIR` is; the service
-re-reads the keyring on every use). These keys are not the older audit-certificate key, which sat on a server whose files
+`docker compose exec uasr_service python -m uasr.rotate_receipt_key list | rotate | revoke KID` (it names the key
+directory it used; the service re-reads the keyring on every use). These keys are not the older audit-certificate key, which sat on a server whose files
 any signed-in user could read for two months (BUG-189) with no logs to say whether anyone did.
 The first receipt key was created on **DATE-OF-FIRST-LIVE-KEY (to be filled in at the first live run)**; the key list
 shows each key's start date and status.
