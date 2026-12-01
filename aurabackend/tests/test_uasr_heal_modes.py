@@ -181,6 +181,76 @@ def test_a_receipt_names_the_source_the_caller_knows_and_never_contains_row_data
     assert not any(row["customer_id"] in body or row["sku"] in body for row in sent), "a row value is in the receipt"
 
 
+def test_a_cell_quoted_in_a_hold_reason_stays_out_of_the_receipt_in_both_modes(svc):
+    # Tuesday's unparseable quantities are quoted in the reason a row is held with, in the response.
+    sent = demo.vendor_orders(**spec("Tue"))
+    for mode in ("quarantine_only", "auto_heal_proven"):
+        client, source = seeded(svc, mode)
+        result = client.heal(source, sent)
+        reasons = " ".join(q["reason"] for q in result.quarantined_rows)
+        assert "N/A" in reasons or "three" in reasons, "the response should explain itself with the value"
+        body = json.dumps(result.receipt["body"])
+        assert "N/A" not in body and "three" not in body and "does not cast" not in body
+        assert result.verify().trusted  # and the digests still bind the reasons to the receipt
+
+
+# ── what the independent review of PR 829 found ───────────────────────────────────────────
+
+_CENTS_SHIM = '''
+def transform(rows):
+    return [dict(r, amount=round(r["amount"] * 100)) for r in rows]
+'''
+
+
+def test_quarantine_only_does_not_apply_a_standing_shim_an_operator_approved(svc):
+    from uasr import service
+
+    client, source = seeded(svc, "quarantine_only")
+    service._loop.deploy_approved_shim(source, _CENTS_SHIM, "rec-approved-by-a-human")
+    sent = demo.vendor_orders(**spec("Mon"))
+    result = client.heal(source, sent)  # the client itself refuses rows that are not the rows sent
+    assert result.clean_rows == sent and result.raw["shims_applied"] == 0 and result.verify().trusted
+
+
+def test_a_stuck_ledger_gives_a_heal_without_a_receipt_in_seconds_not_minutes(svc, monkeypatch):
+    import asyncio
+    import time
+
+    from uasr_client import ReceiptError
+
+    from shared import audit_ledger
+    from uasr import receipts
+
+    async def stuck(**_):
+        await asyncio.sleep(120)
+
+    monkeypatch.setattr(audit_ledger, "append_audit_with_retry", stuck)
+    monkeypatch.setattr(receipts, "LEDGER_TIMEOUT_SECONDS", 0.3)
+    client, source = seeded(svc, "quarantine_only")
+    sent = demo.vendor_orders(**spec("Mon"))
+    started = time.monotonic()
+    with pytest.raises(ReceiptError, match="did not answer in time") as caught:
+        client.heal(source, sent)
+    assert time.monotonic() - started < 15
+    assert caught.value.result.clean_rows == sent and caught.value.result.receipt is None
+
+
+def test_an_unreadable_keyring_is_a_503_on_the_key_list_and_a_named_cause_on_a_heal(svc, tmp_path, monkeypatch):
+    from uasr_client import ReceiptError, UASRAPIError
+
+    bad = tmp_path / "bad_keys"
+    bad.mkdir()
+    (bad / "keyring.json").write_text("{ not json", encoding="utf-8")
+    client, source = seeded(svc, "quarantine_only")
+    monkeypatch.setenv("AURA_RECEIPT_KEY_DIR", str(bad))
+    with pytest.raises(UASRAPIError) as caught:
+        client._request("GET", "/uasr/receipts/keys")
+    assert caught.value.status_code == 503
+    with pytest.raises(ReceiptError, match="keyring is unreadable") as heal_error:
+        client.heal(source, demo.vendor_orders(**spec("Mon")))
+    assert len(heal_error.value.result.clean_rows) == 120  # the rows are the caller's whatever happens to the receipt
+
+
 # ── the whole story ───────────────────────────────────────────────────────────────────────
 
 def test_the_vendor_feed_demo_tells_the_documented_story(svc):

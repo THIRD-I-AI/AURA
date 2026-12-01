@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -18,9 +19,10 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "uasr_sdk" / "src"))
 
-import uasr_client  # noqa: E402
-from uasr_client import ReceiptError, UASRAPIError, UASRClient, UASRError, to_rows  # noqa: E402
+from uasr_client import MODES, ReceiptError, UASRAPIError, UASRClient, UASRError, to_rows  # noqa: E402
+from uasr_client import __all__ as PACKAGE_EXPORTS  # noqa: E402
 from uasr_client import receipt as client_receipt  # noqa: E402
+from uasr_client.client import KEY_CACHE_SECONDS  # noqa: E402
 
 from shared.receipt_keys import Keyring  # noqa: E402
 from uasr import receipts as server_receipts  # noqa: E402
@@ -197,12 +199,142 @@ def test_a_server_that_does_not_confirm_quarantine_only_is_refused(ring):
 
 # ── the receipt ──────────────────────────────────────────────────────────────────────────
 
-def test_rows_changed_on_the_way_are_caught(ring):
+def _repaired(rows, mode):
+    return {"status": "healed", "healed": False, "degraded": True, "drift_detected": True, "drift_type": "unit_change",
+            "rows": [dict(r, amount=r["amount"] / 100) for r in rows[:2]],
+            "quarantined_rows": [{"index": 2, "row": rows[2], "reason": "column 'amount': value 1200 is repeated"}],
+            "repairs": [{"type": "rescale", "column": "amount", "proof": {"factor": 100.0}}],
+            "alerts": [{"type": "duplicates", "details": "1 repeated key"}],
+            "canary": {"opened": [{"type": "rescale", "column": "amount", "param": "100.0", "status": "watching",
+                                   "reason": None}], "kept": [], "rolled_back": []}}
+
+
+def test_rows_changed_on_the_way_are_caught_by_the_receipt(ring):
     def tamper(response):
         response["rows"][0]["amount"] = 999999
 
     with pytest.raises(ReceiptError, match="not the ones"):
-        make(FakeUASR(ring, tamper=tamper)).heal("s1", BASELINE)
+        make(FakeUASR(ring, respond=_repaired, tamper=tamper)).heal("s1", DRIFTED, mode="auto_heal_proven")
+
+
+def test_rows_changed_on_the_way_in_quarantine_only_are_caught_without_the_receipt(ring):
+    def tamper(response):
+        response["rows"][0]["amount"] = 999999
+
+    for verify in (True, False):
+        with pytest.raises(UASRError, match="not the rows sent"):
+            make(FakeUASR(ring, tamper=tamper), verify_receipts=verify).heal("s1", BASELINE)
+
+
+def test_quarantine_only_refuses_rows_the_service_changed_even_with_a_valid_receipt(ring):
+    # What a standing, operator-approved transform does when a service applies it regardless of the mode:
+    # the receipt is genuine (it describes the changed rows) and says quarantine_only. Only the rows give it away.
+    def shimmed(rows, mode):
+        return {"status": "clean", "healed": True, "degraded": False, "drift_detected": False,
+                "rows": [dict(r, amount=r["amount"] * 100) for r in rows], "quarantined_rows": [], "repairs": [],
+                "alerts": [], "canary": {"opened": [], "kept": [], "rolled_back": []}}
+
+    with pytest.raises(UASRError, match="clean row 0 is not the row that was sent"):
+        make(FakeUASR(ring, respond=shimmed)).heal("s1", BASELINE)
+    # auto_heal_proven is allowed to change rows: its receipt describes what it did
+    assert make(FakeUASR(ring, respond=shimmed)).heal("s1", BASELINE, mode="auto_heal_proven").verify().trusted
+
+
+def test_a_held_row_that_is_not_the_row_sent_or_sits_at_a_bad_position_is_refused(ring):
+    def held(index, row):
+        def respond(rows, mode):
+            return {"status": "quarantined", "healed": False, "degraded": True, "drift_detected": True, "rows": [],
+                    "quarantined_rows": [{"index": index, "row": row, "reason": "r"}], "repairs": [], "alerts": [],
+                    "canary": {"opened": [], "kept": [], "rolled_back": []}}
+        return respond
+
+    for respond in (held(0, {"order_id": 1, "amount": 1}), held(99, BASELINE[0]), held(True, BASELINE[0])):
+        with pytest.raises(UASRError, match="not the rows sent"):
+            make(FakeUASR(ring, respond=respond)).heal("s1", BASELINE)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda r: r["repairs"].clear(),
+    lambda r: r["repairs"][0]["proof"].update(factor=10.0),
+    lambda r: r["alerts"].clear(),
+    lambda r: r["alerts"][0].update(details="nothing to see"),
+    lambda r: r.update(healed=True),
+    lambda r: r["canary"]["opened"].clear(),
+    lambda r: r["canary"]["kept"].append({"type": "rescale", "column": "amount"}),
+])
+def test_a_response_edited_on_the_way_does_not_match_its_receipt(ring, edit):
+    with pytest.raises(ReceiptError, match="not what the response says"):
+        make(FakeUASR(ring, respond=_repaired, tamper=edit)).heal("s1", DRIFTED, mode="auto_heal_proven")
+
+
+def test_a_genuine_receipt_for_another_source_or_mode_is_not_this_heals_receipt(ring):
+    fake = FakeUASR(ring, respond=_repaired)
+
+    def swap(source, mode):
+        def tamper(response):
+            body = {k: v for k, v in response.items() if k != "receipt"}
+            response["receipt"] = fake._receipt({"source_id": source, "mode": mode, "rows": DRIFTED}, body)
+        return tamper
+
+    for source, mode in (("other_source", "auto_heal_proven"), ("s1", "quarantine_only")):
+        fake.tamper = swap(source, mode)
+        with pytest.raises(ReceiptError, match="not what the response says"):
+            make(fake).heal("s1", DRIFTED, mode="auto_heal_proven")
+
+
+def test_the_receipt_the_client_holds_contains_no_cell_value(ring):
+    secret = "SSN-123-45-6789"
+
+    def respond(rows, mode):
+        out = _repaired(rows, mode)
+        out["quarantined_rows"][0]["reason"] = f"column 'customer_id': value '{secret}' does not cast losslessly back to int"
+        out["alerts"] = [{"type": "duplicates", "keys": [secret]}]
+        return out
+
+    result = make(FakeUASR(ring, respond=respond)).heal("s1", DRIFTED, mode="auto_heal_proven")
+    assert secret in json.dumps(result.quarantined_rows)  # the response explains itself, in the caller's hands
+    assert secret not in json.dumps(result.receipt) and result.verify().trusted
+
+
+def test_a_missing_receipt_error_still_hands_back_what_was_healed(ring):
+    with pytest.raises(ReceiptError, match="no receipt") as caught:
+        make(FakeUASR(ring, receipt=False)).heal("s1", BASELINE)
+    assert caught.value.result.clean_rows == BASELINE
+
+
+def test_a_long_lived_client_sees_a_revocation_once_its_key_list_expires(ring):
+    uasr = make(FakeUASR(ring))
+    result = uasr.heal("s1", BASELINE)
+    ring.revoke(result.receipt["kid"], "may have leaked")
+    assert result.verify().trusted  # the list it holds still says active
+    uasr._keys_at -= KEY_CACHE_SECONDS + 1
+    assert not result.verify().trusted
+
+
+def test_odd_cell_types_become_plain_json():
+    pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+    rows = to_rows([{"d": Decimal("20.25"), "inf": Decimal("Infinity"), "na": pd.NA, "nat": pd.NaT,
+                     "f32": np.float32("nan"), "i": np.int64(7), "b": np.bool_(True), "f": np.float64(1.5),
+                     "ts": pd.Timestamp("2026-01-02"), "nested": {"k": [np.int32(1), None]}}])
+    assert rows == [{"d": 20.25, "inf": None, "na": None, "nat": None, "f32": None, "i": 7, "b": True, "f": 1.5,
+                     "ts": "2026-01-02T00:00:00", "nested": {"k": [1, None]}}]
+    assert type(rows[0]["i"]) is int and rows[0]["b"] is True and type(rows[0]["f"]) is float
+    json.dumps(rows, allow_nan=False)
+
+
+def test_a_dataframe_with_duplicate_column_names_is_refused():
+    pd = pytest.importorskip("pandas")
+    with pytest.raises(ValueError, match="duplicate column names"):
+        to_rows(pd.DataFrame([[1, 2]], columns=["a", "a"]))
+
+
+def test_the_columns_of_the_whole_batch_are_sent_not_those_of_the_first_row(ring):
+    fake = FakeUASR(ring)
+    make(fake).heal("s1", [{"a": 1}, {"a": 2, "b": 3}, {"c": 4, "a": 5}])
+    heal_call = next(c for c in fake.calls if c[1].endswith("/uasr/heal"))
+    baseline_call = next(c for c in fake.calls if c[1].endswith("/uasr/baseline"))
+    assert heal_call[2]["columns"] == ["a", "b", "c"] == baseline_call[2]["columns"]
 
 
 def test_a_receipt_edited_on_the_way_is_caught(ring):
@@ -304,6 +436,20 @@ def test_both_sides_produce_the_same_bytes_and_fingerprints(sample):
         assert client_receipt.rows_sha256(sample) == server_receipts.rows_sha256(sample)
 
 
+def _claims_samples():
+    odd = _repaired(DRIFTED, "auto_heal_proven")
+    odd["alerts"] = [{"type": "null_spike", "share": 0.1 + 0.2, "columns": ["é", "x"], "big": 10 ** 20}]
+    odd["canary"]["rolled_back"] = [{"type": "retype", "column": "q", "param": "str->int", "status": "rolled_back",
+                                     "reason": "café ☕ contradicts the repair"}]
+    odd["proposed_repairs"] = [{"type": "rename", "column": "amount", "proof": {"from": "order_total", "match": 0.995}}]
+    return [_repaired(DRIFTED, "auto_heal_proven"), FakeUASR._clean(BASELINE, "quarantine_only"), odd, {}]
+
+
+@pytest.mark.parametrize("response", _claims_samples())
+def test_both_sides_record_the_same_claims_of_a_response(response):
+    assert client_receipt.claims_of(response) == server_receipts.claims_of(response)
+
+
 def test_the_package_exports_what_the_quickstart_uses():
-    assert {"UASRClient", "HealResult", "UASRError", "ReceiptError", "verify_receipt"} <= set(uasr_client.__all__)
-    assert copy.deepcopy(uasr_client.MODES) == ("quarantine_only", "auto_heal_proven")
+    assert {"UASRClient", "HealResult", "UASRError", "ReceiptError", "verify_receipt"} <= set(PACKAGE_EXPORTS)
+    assert copy.deepcopy(MODES) == ("quarantine_only", "auto_heal_proven")

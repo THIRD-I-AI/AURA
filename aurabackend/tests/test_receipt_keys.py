@@ -110,6 +110,19 @@ def test_an_unreadable_keyring_is_an_error_not_a_reason_to_start_a_new_one(ring,
     assert (tmp_path / "receipts" / f"receipt-{kid}.pem").exists()
 
 
+def test_a_keyring_that_lists_no_keys_beside_key_files_is_a_truncated_one_not_a_new_one(ring, tmp_path):
+    kid, _ = ring.current()
+    (tmp_path / "receipts" / "keyring.json").write_text('{"version": 1, "keys": []}', encoding="utf-8")
+    with pytest.raises(KeyringError, match="restore the keyring"):
+        Keyring(tmp_path / "receipts").current()
+    assert (tmp_path / "receipts" / f"receipt-{kid}.pem").exists()
+    # with no key file beside it, an empty list is only a keyring that has not issued anything yet
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    (fresh / "keyring.json").write_text('{"version": 1, "keys": []}', encoding="utf-8")
+    assert len(Keyring(fresh).current()[0]) == 16
+
+
 def test_a_missing_private_key_stops_signing_instead_of_issuing_a_new_one(ring, tmp_path):
     kid, _ = ring.current()
     (tmp_path / "receipts" / f"receipt-{kid}.pem").unlink()
