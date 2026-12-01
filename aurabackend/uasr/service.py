@@ -926,7 +926,7 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     a rename, retype or unit fix whose rule the batch itself satisfies, re-proven
     on every batch (``RecoveryLoop.prove_repairs``). A new column is kept. Rows no
     rule covers are never altered: they come back in ``quarantined_rows`` exactly
-    as they were sent (after any standing shims), each with its reason, and a
+    as they were sent (after any standing shims, which ``quarantine_only`` does not apply), each with its reason, and a
     batch-level fault no rule can prove quarantines the whole batch. ``rows`` plus
     ``quarantined_rows`` hold every row the caller sent exactly once; ``index`` is a
     quarantined row's position in it. Standing shims are only those a human approved
