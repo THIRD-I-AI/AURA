@@ -926,7 +926,7 @@ def restore_scaled(
     precision known (``decimals``), a value that scales back exactly in decimal
     arithmetic (``_restore_scaled_decimal``) is restored too. Whole units carry no
     evidence of the factor, so a batch that needs that route is held to a stricter
-    scale proof (``prove_scale``, ``_restores_only_in_decimals``).
+    scale proof (``prove_scale``, ``_in_whole_units``).
     """
     restored = _restore_scaled(value, power)
     if restored is None and decimals is not None:
@@ -999,10 +999,24 @@ def in_baseline_range(value: float, dist: ColumnDistribution) -> bool:
     return bounds is not None and bounds[0] <= value <= bounds[1]
 
 
-def _restores_only_in_decimals(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
-    """Whether some value restores by 10**power only through ``_restore_scaled_decimal`` (BUG-622)."""
-    return dist.decimals is not None and any(
-        _restore_scaled(v, power) is None and _restore_scaled_decimal(v, power) is not None for v in values)
+def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
+    """Whether the batch is the column in a smaller unit, written to no finer a precision than the column (BUG-622).
+
+    Integer cents of a two-decimal amount carry no digit the amount does not: every whole number restores to a valid
+    amount whatever the factor behind it, so "every value restores exactly" proves nothing about them, and a
+    conversion by an exchange rate rounded to whole units gives whole numbers just the same. A float product such
+    as 1998.9999999999998 is different: only the true factor restores it. The batch is in whole units when some value
+    restores only through ``_restore_scaled_decimal`` (a whole number the float product of its quotient misses), or
+    when none is written to more places than a restored amount would be recorded to once scaled (a float column whose
+    cents happen to multiply out exactly is the same data as the integers).
+    """
+    if dist.decimals is None:
+        return False
+    if power > 0 and dist.decimals > 0:
+        allowed = max(dist.decimals - power, 0)
+        if all(DriftDetector._decimal_places(v) <= allowed for v in values):
+            return True
+    return any(_restore_scaled(v, power) is None and _restore_scaled_decimal(v, power) is not None for v in values)
 
 
 def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[Optional[int], Dict[str, Any]]:
@@ -1039,7 +1053,7 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
     # beyond the noise of one sample: a neighbouring factor the mean and the histogram still accept is
     # not ruled out by a standard deviation that happens to differ (a heavy tail's does, often), and the
     # chosen factor must hold the mean tightly: a true unit change is within 3 standard errors 99.7% of the time.
-    whole_units = _restores_only_in_decimals(values, n, dist)
+    whole_units = _in_whole_units(values, n, dist)
     # "No other factor does": a batch that also fits at 0.8x or 1.25x the factor does
     # not pin the factor down -- a x7 or x12 fault would pass as x10 (ADR-002).
     near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m, spread=not whole_units)[1]]
@@ -1060,4 +1074,5 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
         "inside_ratio": round(results[n][0], 6),
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
+        **({"whole_units": True} if whole_units else {}),
     }

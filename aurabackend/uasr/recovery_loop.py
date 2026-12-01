@@ -941,6 +941,7 @@ class RecoveryLoop:
         alive = list(range(len(rows)))
         held: Dict[int, str] = {}
         repairs: List[ProvenRepair] = []
+        proposals: List[ProvenRepair] = []
         unproven: List[str] = []
         snapshot = dict(batch.schema_snapshot) if batch.schema_snapshot else None
         findings = self._findings(drift)
@@ -1122,6 +1123,18 @@ class RecoveryLoop:
                             f"to the column's precision ({_precision(dist.decimals)}), so the "
                             "unit factor is not proven")
                         continue
+                    if proof.get("whole_units"):
+                        # BUG-622: whole units (integer cents of a two-decimal amount) restore exactly, but a
+                        # conversion by an exchange rate rounded to whole units gives whole numbers too, and a
+                        # rate near 1 cannot be told from the unit change by the batch's distribution. So the
+                        # repair is proposed with its proof and never applied: the batch is held as sent.
+                        failed_columns.add(col)
+                        proposals.append(ProvenRepair(type="rescale", column=col, proof=proof))
+                        unproven.append(
+                            f"column '{col}': the values are whole units and restore exactly by {10.0 ** power:g}, "
+                            "but a conversion by an exchange rate rounded to whole units looks the same, so that "
+                            "repair is proposed (see proposed_repairs) and not applied")
+                        continue
                     outside = 0
                     for i, value in restored.items():
                         if in_baseline_range(value, dist):
@@ -1187,6 +1200,7 @@ class RecoveryLoop:
                 QuarantinedRow(index=i, row=batch.rows[i], reason=held[i]) for i in sorted(held)
             ],
             repairs=repairs,
+            proposals=proposals,
             alerts=[_alert(t, v) for t, v in alerts.items()],
             unproven=unproven,
         )

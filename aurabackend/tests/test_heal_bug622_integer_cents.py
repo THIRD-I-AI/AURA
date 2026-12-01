@@ -92,10 +92,17 @@ def _cents(amount: float) -> int:
     return int(round(amount * 100))
 
 
-async def _heal(baseline_n: int, batch_rows: list, mode: str = "auto_heal_proven") -> dict:
+def _narrow_amounts(n: int, seed: int) -> list:
+    """A narrow, high column (about 100 +- 8, clipped to 85..120): above 64 and below 128 the float product
+    of a two-decimal amount and 100 is exact for every value, so the float route restores all of its cents."""
+    rnd = random.Random(seed)
+    return [round(min(max(rnd.gauss(100, 8), 85.0), 120.0), 2) for _ in range(n)]
+
+
+async def _heal(baseline_n: int, batch_rows: list, mode: str = "auto_heal_proven", baseline: list = None) -> dict:
     source = f"src_{uuid.uuid4().hex[:8]}"
     service._detector.register_baseline(source, BatchPayload(
-        source_id=source, columns=list(SCHEMA), rows=_rows(_amounts(baseline_n, 1), 0)))
+        source_id=source, columns=list(SCHEMA), rows=_rows(baseline or _amounts(baseline_n, 1), 0)))
     req = service.IngestRequest(source_id=source, rows=copy.deepcopy(batch_rows), mode=mode)
     async with get_session_factory()() as db:
         return await service.heal_batch(req, _request(), db=db)
@@ -133,22 +140,52 @@ def test_a_factor_that_is_not_a_power_of_ten_leaves_values_that_do_not_restore()
 
 # ── through /uasr/heal ───────────────────────────────────────────────────────────────────────
 
-async def test_a_large_cents_batch_is_restored_to_the_dollars_it_was():
-    truth = _amounts(2000, 5)
-    out = await _heal(1000, _rows([_cents(a) for a in truth], 1000))
-    assert out["healed"] is True and out["quarantined_rows"] == []
-    assert [(r["type"], r["column"], r["proof"]["factor"]) for r in out["repairs"]] == [("rescale", "amount", 100.0)]
-    assert [r["amount"] for r in out["rows"]] == truth and all(type(r["amount"]) is float for r in out["rows"])
-    assert [r["order_id"] for r in out["rows"]] == list(range(1000, 3000))
+@pytest.mark.parametrize("mode", ["auto_heal_proven", "quarantine_only"])
+async def test_a_large_cents_batch_is_held_as_sent_and_the_unit_repair_is_proposed_never_applied(mode):
+    # Whole units restore exactly, but an exchange rate rounded to whole units looks the same (see the rate
+    # sweep in the registry), so the restoration is a proposal for a person, in either mode.
+    sent = _rows([_cents(a) for a in _amounts(2000, 5)], 1000)
+    out = await _heal(1000, sent, mode=mode)
+    assert out["rows"] == [] and out["healed"] is False and out["repairs"] == []
+    assert [q["row"] for q in sorted(out["quarantined_rows"], key=lambda q: q["index"])] == sent  # nothing changed
+    proposal, = out["proposed_repairs"]
+    assert (proposal["type"], proposal["column"]) == ("rescale", "amount")
+    assert proposal["proof"]["factor"] == 100.0 and proposal["proof"]["whole_units"] is True
+    assert "proposed (see proposed_repairs) and not applied" in out["quarantined_rows"][0]["reason"]
 
 
-async def test_quarantine_only_proposes_the_unit_repair_and_changes_no_value():
-    truth = _amounts(2000, 5)
-    sent = _rows([_cents(a) for a in truth], 1000)
-    out = await _heal(1000, sent, mode="quarantine_only")
-    assert out["rows"] == [] and [q["row"] for q in sorted(out["quarantined_rows"], key=lambda q: q["index"])] == sent
-    assert [(r["type"], r["column"]) for r in out["proposed_repairs"]] == [("rescale", "amount")]
-    assert "not changed (quarantine_only)" in out["quarantined_rows"][0]["reason"]
+async def test_floats_that_are_a_unit_change_by_a_float_multiplication_are_still_repaired():
+    # The float route is untouched: values a float multiplication made (19.99 * 100) restore and are applied.
+    truth = _amounts(1500, 6)
+    out = await _heal(1000, _rows([a * 100 for a in truth], 1000))
+    assert out["healed"] is True and [(r["type"], r["column"]) for r in out["repairs"]] == [("rescale", "amount")]
+    assert [r["amount"] for r in out["rows"]] == truth and out["proposed_repairs"] == []
+
+
+@pytest.mark.parametrize("mode", ["auto_heal_proven", "quarantine_only"])
+async def test_cents_that_all_restore_in_binary_floats_are_still_only_proposed(mode):
+    # The float route alone cannot tell these from an exchange rate rounded to whole units: its exact restore is
+    # vacuous for whole numbers, so it must not be the way a whole-unit batch gets applied.
+    sent_amounts = _narrow_amounts(60, 4)
+    cents = [_cents(a) for a in sent_amounts]
+    assert all(_restore_scaled(c, 2) is not None for c in cents), "the premise: the float route restores every cent value"
+    sent = _rows(cents, 1000)
+    out = await _heal(1000, sent, mode=mode, baseline=_narrow_amounts(1000, 9))
+    assert out["rows"] == [] and out["healed"] is False and out["repairs"] == []
+    assert [q["row"] for q in sorted(out["quarantined_rows"], key=lambda q: q["index"])] == sent
+    proposal, = out["proposed_repairs"]
+    assert (proposal["type"], proposal["column"], proposal["proof"]["whole_units"]) == ("rescale", "amount", True)
+
+
+@pytest.mark.parametrize("rate", [0.98, 1.02])
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+async def test_an_exchange_rate_near_one_never_gets_its_rows_returned(rate, seed):
+    # Whole numbers after a conversion at 0.98 or 1.02 restore "exactly" by 100 and fit the baseline within noise.
+    # Nothing can prove them apart from a unit change, so nothing may be applied.
+    sent = _rows([int(round(a * rate * 100)) for a in _narrow_amounts(80, seed)], 1000)
+    out = await _heal(1000, sent, baseline=_narrow_amounts(1000, 9))
+    assert out["rows"] == [] and out["repairs"] == [] and out["healed"] is False
+    assert all(q["row"] == sent[q["index"]] for q in out["quarantined_rows"]) and len(out["quarantined_rows"]) == 80
 
 
 async def test_a_small_cents_batch_is_held_with_the_reason_because_the_scale_is_not_pinned():

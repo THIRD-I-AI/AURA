@@ -385,7 +385,12 @@ INJECTORS: Dict[str, Callable[[Trial, random.Random], None]] = {
 FIXED_POINT_FAULTS: Dict[str, Callable[[Trial, random.Random], None]] = {
     "fixed_point": _fixed_point(1),
     "decoy_fixed_x0.8": _fixed_point(0.8),
+    # A rate this close to 1 cannot be told from the unit change by any batch of ordinary size, so the most that
+    # may be claimed for it is that no row is returned (it may be proposed).
+    "decoy_fixed_x0.98": _fixed_point(0.98),
+    "decoy_fixed_x1.02": _fixed_point(1.02),
 }
+FIXED_POINT_DECOYS = tuple(f for f in FIXED_POINT_FAULTS if f.startswith("decoy_fixed_x"))
 _BUILDABLE = {**INJECTORS, **FIXED_POINT_FAULTS}
 
 # Pairs on distinct columns; a row-count fault always goes last so the row-level

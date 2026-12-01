@@ -63,16 +63,16 @@ def vendor_orders(n: int, start: int, seed: int, *, rename: bool = False, string
     return rows
 
 
-BASELINE = lambda: vendor_orders(400, 1000, 1)  # noqa: E731  Monday's known-good history
+BASELINE = lambda: vendor_orders(1000, 1000, 1)  # noqa: E731  Monday's known-good history: a thousand orders
 
 DROPS = [
-    ("Mon", "a clean drop, same format as the baseline", dict(n=120, start=1400, seed=2)),
+    ("Mon", "a clean drop, same format as the baseline", dict(n=120, start=2000, seed=2)),
     ("Tue", "amount renamed to order_total, qty sent as text, 4 cells unparseable",
-     dict(n=120, start=1520, seed=3, rename=True, stringify=True, bad=4)),
+     dict(n=120, start=2120, seed=3, rename=True, stringify=True, bad=4)),
     ("Wed", "column name back to amount, qty still text, 3 repeated order ids",
-     dict(n=120, start=1640, seed=4, stringify=True, dup=3)),
+     dict(n=120, start=2240, seed=4, stringify=True, dup=3)),
     ("Thu", "amount now in integer cents, a busy day of 2,000 orders",
-     dict(n=2000, start=1760, seed=5, cents=True)),
+     dict(n=2000, start=2360, seed=5, cents=True)),
 ]
 
 

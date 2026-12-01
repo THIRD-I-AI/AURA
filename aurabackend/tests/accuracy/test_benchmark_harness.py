@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from .datasets import make_dataset, strict_equal
-from .faults import FAULT_TYPES, FIXED_POINT_FAULTS, INJECTORS, build_clean, build_trial
+from .faults import FAULT_TYPES, FIXED_POINT_DECOYS, FIXED_POINT_FAULTS, INJECTORS, build_clean, build_trial
 from .harness import CORRECT, QUARANTINED, WRONG, applied, classify, classify_clean, metrics, scores
 
 
@@ -72,12 +72,14 @@ def test_fixed_point_sends_whole_numbers_of_the_smallest_unit_and_expects_the_ex
         assert sent == [int(round(v * 10 ** digits)) for v in truth]
 
 
-def test_the_exchange_rate_decoy_has_no_correct_value_for_any_changed_row():
+@pytest.mark.parametrize("fault", FIXED_POINT_DECOYS)
+def test_the_exchange_rate_decoy_has_no_correct_value_for_any_changed_row(fault):
     for seed in range(10):
-        t = build_trial("decoy_fixed_x0.8", seed)
+        t = build_trial(fault, seed)
         col = next(c for c in t.dataset.columns if c.name in t.detail)
-        for sent, expected in zip(t.sent, t.expected):  # a null cell is not converted: only the other rows are voided
-            assert (expected is not None) == (sent.get(col.name) is None), t.detail
+        # a null cell, and a zero (0 * rate is 0), is not changed by the conversion: only the other rows are voided
+        for sent, expected, truth in zip(t.sent, t.expected, t.dataset.truth):
+            assert (expected is not None) == (sent.get(col.name) == truth.get(col.name)), t.detail
         leaked = classify(t, _response(t.sent, healed=True))
         assert leaked.outcome == WRONG
 

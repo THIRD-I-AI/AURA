@@ -1137,6 +1137,7 @@ async def _heal_locked(
         if proposed and loop_result.status == RecoveryStatus.DEPLOYED:
             # Nothing was deployed: the repairs are only proposed.
             loop_result = loop_result.model_copy(update={"status": RecoveryStatus.DETECTED})
+    proposed = proposed + [p.model_dump() for p in plan.proposals]  # proposal-only repairs, in either mode
     # The canary judges its watches on this batch's evidence, then watches the
     # repairs it applied that are new to the source. A repair it rolls back here is
     # never in plan.repairs: a regression means the repair's column failed (so the
