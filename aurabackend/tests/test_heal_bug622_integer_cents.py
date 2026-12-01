@@ -162,12 +162,14 @@ async def test_floats_that_are_a_unit_change_by_a_float_multiplication_are_still
     assert [r["amount"] for r in out["rows"]] == truth and out["proposed_repairs"] == []
 
 
+@pytest.mark.parametrize("as_float", [False, True], ids=["ints", "whole floats"])
 @pytest.mark.parametrize("mode", ["auto_heal_proven", "quarantine_only"])
-async def test_cents_that_all_restore_in_binary_floats_are_still_only_proposed(mode):
+async def test_cents_that_all_restore_in_binary_floats_are_still_only_proposed(mode, as_float):
     # The float route alone cannot tell these from an exchange rate rounded to whole units: its exact restore is
-    # vacuous for whole numbers, so it must not be the way a whole-unit batch gets applied.
+    # vacuous for whole numbers, so it must not be the way a whole-unit batch gets applied. A float64 column
+    # writes its cents as 8555.0, which is the same data.
     sent_amounts = _narrow_amounts(60, 4)
-    cents = [_cents(a) for a in sent_amounts]
+    cents = [float(_cents(a)) if as_float else _cents(a) for a in sent_amounts]
     assert all(_restore_scaled(c, 2) is not None for c in cents), "the premise: the float route restores every cent value"
     sent = _rows(cents, 1000)
     out = await _heal(1000, sent, mode=mode, baseline=_narrow_amounts(1000, 9))

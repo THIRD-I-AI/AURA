@@ -1014,7 +1014,8 @@ def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> 
         return False
     if power > 0 and dist.decimals > 0:
         allowed = max(dist.decimals - power, 0)
-        if all(DriftDetector._decimal_places(v) <= allowed for v in values):
+        # a whole float (8555.0, how a float64 column writes cents) has no places; _decimal_places counts its ".0"
+        if all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values):
             return True
     return any(_restore_scaled(v, power) is None and _restore_scaled_decimal(v, power) is not None for v in values)
 
