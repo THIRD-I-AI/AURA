@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from .datasets import (
+    FIXED_POINT_KINDS,
     INT_KINDS,
     MEASURE_KINDS,
     Column,
@@ -185,6 +186,24 @@ def _decoy(factor: float) -> Callable[[Trial, random.Random], None]:
     return inject
 
 
+def _fixed_point(rate: float) -> Callable[[Trial, random.Random], None]:
+    """The column arrives as whole numbers of its smallest unit (integer cents for a
+    two-decimal amount): an exact decimal scaling by 10**digits (BUG-622). A ``rate``
+    other than 1 is a decoy, the same encoding after a conversion (an exchange rate)
+    that no power of ten explains: its rows have no correct value."""
+    def inject(t: Trial, rnd: random.Random) -> None:
+        col = t.pick(rnd, FIXED_POINT_KINDS)
+        digits = col.params.get("digits", 2)
+        original = [r.get(col.name) for r in t.sent]
+        t.map_column(col.name, lambda v: int(round(v * rate * 10 ** digits)))
+        t.set_type(col.name, "int")
+        if rate != 1:
+            t.void_changed(col.name, original)
+        label = f"fixed point x10^{digits}" if rate == 1 else f"decoy fixed point x{rate:g}"
+        t.note(f"{label} on {col.name} ({col.kind})", f"{label} ({col.kind})")
+    return inject
+
+
 def _int_as_float(t: Trial, rnd: random.Random) -> None:
     col = t.pick(rnd, INT_KINDS)
     t.map_column(col.name, float)
@@ -263,6 +282,8 @@ INJECTORS: Dict[str, Callable[[Trial, random.Random], None]] = {
     "scale_down": lambda t, r: _scale_fault(t, r, [-1, -2, -3, -4, -5, -6]),
     "decoy_x7": _decoy(7),
     "decoy_x2.5": _decoy(2.5),
+    "fixed_point": _fixed_point(1),
+    "decoy_fixed_x0.8": _fixed_point(0.8),
     "int_as_float": _int_as_float,
     "new_column": _new_column,
     "removed_column": _removed_column,

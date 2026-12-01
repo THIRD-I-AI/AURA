@@ -902,8 +902,17 @@ def restore_scaled(
     digits (``kind`` "float", ``decimals`` None) admits both, so the original is
     unknown and picking the shorter is a guess (a real dataset held the longer
     one): None. With no kind given nothing is known of the column, as before.
+
+    BUG-622: a column recorded to a fixed precision is also scaled in decimals, not only
+    in binary floats: an amount in integer cents is exactly 100 times its dollars, yet
+    35.7 * 100 is 3570.0000000000005, so the float check above refused 8 to 35% of the
+    cent values of a two-decimal column and one refusal voids the column. With the
+    precision known (``decimals``), a value that scales back exactly in decimal
+    arithmetic (``_restore_scaled_decimal``) is restored too.
     """
     restored = _restore_scaled(value, power)
+    if restored is None and decimals is not None:
+        restored = _restore_scaled_decimal(value, power)
     if restored is None:
         return None
     if decimals is not None and DriftDetector._decimal_places(restored) > decimals:
@@ -952,6 +961,19 @@ def _restore_scaled(value: Any, power: int) -> Optional[float]:
         if value in forward:
             return cand
     return None
+
+
+def _restore_scaled_decimal(value: Any, power: int) -> Optional[float]:
+    """``value`` divided by 10**power in decimal arithmetic, as the float it writes as, or None.
+
+    Accepted only when that float's shortest decimal scaled back by 10**power is exactly
+    the value sent, so a value the float can not hold (a quotient of more than 15
+    significant digits) has no restoration here."""
+    if not _is_number(value):
+        return None
+    sent = Decimal(repr(value))
+    restored = float(sent.scaleb(-power))
+    return restored if Decimal(repr(restored)).scaleb(power) == sent else None
 
 
 def in_baseline_range(value: float, dist: ColumnDistribution) -> bool:
