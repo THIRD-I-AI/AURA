@@ -123,6 +123,14 @@ def test_a_keyring_that_lists_no_keys_beside_key_files_is_a_truncated_one_not_a_
     assert len(Keyring(fresh).current()[0]) == 16
 
 
+def test_a_keyring_file_deleted_beside_key_files_is_not_a_reason_to_start_a_new_one(ring, tmp_path):
+    kid, _ = ring.current()
+    (tmp_path / "receipts" / "keyring.json").unlink()
+    with pytest.raises(KeyringError, match="restore the keyring"):
+        Keyring(tmp_path / "receipts").current()
+    assert (tmp_path / "receipts" / f"receipt-{kid}.pem").exists()
+
+
 def test_a_missing_private_key_stops_signing_instead_of_issuing_a_new_one(ring, tmp_path):
     kid, _ = ring.current()
     (tmp_path / "receipts" / f"receipt-{kid}.pem").unlink()

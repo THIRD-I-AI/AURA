@@ -88,6 +88,35 @@ async def test_a_cell_value_quoted_in_a_reason_alert_or_watch_never_reaches_the_
 
 
 @pytest.mark.asyncio
+async def test_a_salt_in_the_response_keeps_the_reason_digests_unguessable_from_the_receipt_alone(env):
+    response = copy.deepcopy(RESPONSE)
+    response["receipt_salt"] = "5d2e8c"
+    receipt = await _issue(env, response)
+    assert R.sha256_of("amount is not a number") not in json.dumps(receipt)  # what an unsalted receipt would show
+    assert "5d2e8c" not in json.dumps(receipt)
+    keys = env.public_keys()
+    check = R.verify_receipt(receipt, keys, response=response, source_id="vendor_orders", mode="auto_heal_proven")
+    assert check.valid and check.trusted, check.problems
+    assert not R.verify_receipt(receipt, keys, response={k: v for k, v in response.items() if k != "receipt_salt"}).valid
+
+
+@pytest.mark.asyncio
+async def test_a_dict_whose_keys_are_not_text_digests_as_the_client_sees_it(env):
+    response = copy.deepcopy(RESPONSE)
+    response["alerts"] = [{"type": "x", "by_code": {1: "a", 2.5: "b", None: "c", False: "d"}}]
+    receipt = await _issue(env, response)  # mixed keys cannot be sorted; the digest must not try to
+    seen = json.loads(json.dumps(response))
+    assert R.verify_receipt(receipt, env.public_keys(), response=seen).valid
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_receipt_is_invalid_not_a_crash(env):
+    receipt = await _issue(env)
+    for broken in ({**receipt, "body": "x"}, {**receipt, "ledger": []}, {**receipt, "kid": 5}, {**receipt, "signature": None}):
+        assert not R.verify_receipt(broken, env.public_keys()).valid
+
+
+@pytest.mark.asyncio
 async def test_the_receipt_is_bound_to_the_response_it_came_with(env):
     receipt = await _issue(env)
     keys = env.public_keys()

@@ -22,6 +22,7 @@ import copy
 import hashlib
 import json
 import os
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -968,6 +969,7 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
         # its run's key memory, under the same lock as the next page's check.
         await asyncio.to_thread(_detector.record_delivered_keys, batch, out.get("rows") or [])
     out["mode"] = req.mode
+    out["batch_id"] = batch.batch_id  # every response names its batch, so a receipt can be bound to it
     await _attach_receipt(out, tenant=caller_tenant(request), source_id=own_source_id,
                           batch_id=batch.batch_id, mode=req.mode, sent_count=sent_count, sent_sha256=sent_sha256)
     _enqueue_for_mapek("heal", batch, drift_result, out.get("canary", {}).get("rolled_back", []))
@@ -980,7 +982,11 @@ async def _attach_receipt(out: Dict[str, Any], *, tenant: Optional[str], source_
 
     The rows are the caller's whatever happens here, so a receipt that cannot be issued is reported
     as ``receipt: null`` with ``receipt_error`` -- never as a failed heal and never as a signature
-    the service could not back."""
+    the service could not back.
+
+    ``receipt_salt`` is drawn per heal and returned beside the receipt, not in it: it salts the digests of the
+    texts a receipt must not carry (``receipts.claims_of``)."""
+    out["receipt_salt"] = secrets.token_hex(16)
     try:
         out["receipt"] = await issue_receipt(
             tenant_id=tenant or "unscoped", source_id=source_id, batch_id=batch_id, mode=mode,
@@ -988,14 +994,17 @@ async def _attach_receipt(out: Dict[str, Any], *, tenant: Optional[str], source_
     except asyncio.TimeoutError:
         logger.error("the audit ledger did not answer in time: no receipt for batch %s of source %s",
                      batch_id, source_id)
+        out.pop("receipt_salt", None)
         out["receipt"] = None
         out["receipt_error"] = "the audit ledger did not answer in time, so no receipt was issued"
     except KeyringError:
         logger.exception("the receipt keyring is unreadable: no receipt for batch %s of source %s", batch_id, source_id)
+        out.pop("receipt_salt", None)
         out["receipt"] = None
         out["receipt_error"] = "the receipt signing keyring is unreadable, so no receipt was issued"
     except Exception:
         logger.exception("could not issue the receipt for batch %s of source %s", batch_id, source_id)
+        out.pop("receipt_salt", None)
         out["receipt"] = None
         out["receipt_error"] = "the receipt could not be issued; see the service log"
 

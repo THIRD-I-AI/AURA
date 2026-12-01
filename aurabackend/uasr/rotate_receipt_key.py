@@ -1,13 +1,14 @@
-#!/usr/bin/env python3
-"""rotate_receipt_key.py -- list, rotate or revoke the key UASR receipts are signed with.
+"""List, rotate or revoke the key UASR receipts are signed with.
 
-    python scripts/rotate_receipt_key.py list
-    python scripts/rotate_receipt_key.py rotate --note "scheduled, 2026-12"
-    python scripts/rotate_receipt_key.py revoke KID --reason "the key directory was exposed"
+    python -m uasr.rotate_receipt_key list
+    python -m uasr.rotate_receipt_key rotate --note "scheduled, 2026-12"
+    python -m uasr.rotate_receipt_key revoke KID --reason "the key directory was exposed"
 
-The keys live under AURA_RECEIPT_KEY_DIR, the variable the UASR service reads. Run this where that
-directory is (inside the uasr_service container on the free-tier box); the running service re-reads
-the keyring on every use, so a rotation takes effect on the next heal without a restart.
+Run it where the key directory is: inside the uasr_service container (``docker compose exec uasr_service
+python -m uasr.rotate_receipt_key list``), with the same AURA_RECEIPT_KEY_DIR the service has. It names the
+directory it used, because with the variable unset it would create a new, empty keyring in the working
+directory. The running service re-reads the keyring on every use, so a rotation takes effect on the next
+heal without a restart.
 
 ``rotate`` issues a new key and retires the current one: receipts the old key signed still verify and
 say which key signed them. ``revoke`` is for a key that may have leaked: its receipts still check
@@ -19,23 +20,21 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 from typing import List, Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aurabackend"))
-
-from shared.receipt_keys import Keyring, KeyringError, key_dir  # noqa: E402
+from shared.receipt_keys import Keyring, KeyringError
 
 
 def _table(keyring: Keyring) -> str:
     keys = keyring.public_keys()
+    where = f"receipt keys in {keyring.directory.resolve()}"
     if not keys:
-        return f"no receipt keys yet in {key_dir()}"
+        return f"no {where} yet"
     rows = [("kid", "status", "created_at", "retired_at", "revoked_at")] + [
         (k["kid"], str(k.get("status")), str(k.get("created_at")), str(k.get("retired_at") or "-"),
          str(k.get("revoked_at") or "-")) for k in keys]
     widths = [max(len(r[i]) for r in rows) for i in range(5)]
-    return "\n".join("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in rows)
+    return where + "\n" + "\n".join("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in rows)
 
 
 def main(argv: Optional[List[str]] = None, keyring: Optional[Keyring] = None) -> int:

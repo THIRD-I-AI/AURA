@@ -38,9 +38,11 @@ from shared.receipt_keys import verify as verify_signature
 
 RECEIPT_VERSION = 1
 KIND = "uasr.heal"
-# A heal waits no longer than this for the audit ledger: a locked or unreachable ledger would otherwise
-# hold every heal of the tenant for minutes (SQLite's busy timeout, times the retries) while the caller's
-# own request times out. The rows are the caller's whatever happens here (service._attach_receipt).
+# A heal stops waiting for the audit ledger after about this long: a locked or unreachable ledger would
+# otherwise hold every heal of the tenant for minutes (SQLite's busy timeout, times the retries) while the
+# caller's own request times out. Cancelling a write that waits inside SQLite takes up to its own busy
+# timeout (5 s) longer, so a heal returns within roughly 5 to 13 seconds. The rows are the caller's
+# whatever happens here (service._attach_receipt).
 LEDGER_TIMEOUT_SECONDS = 5.0
 
 
@@ -93,9 +95,11 @@ async def rows_sha256_async(rows: List[Any], every: int = 1000) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _digest(obj: Any) -> str:
-    """The digest of ``obj`` as the caller receives it, i.e. after the service's JSON encoding."""
-    return sha256_of(jsonable_encoder(obj))
+def _digest(obj: Any, salt: str = "") -> str:
+    """The digest of ``obj`` as the caller receives it: after the service's JSON encoding and a trip through
+    JSON text (a dict key is text there, whatever it was), and salted when a ``salt`` is given."""
+    seen = json.loads(json.dumps(jsonable_encoder(obj)))
+    return sha256_of({"salt": salt, "value": seen} if salt else seen)
 
 
 def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -103,13 +107,13 @@ def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
              "proof_sha256": _digest(r.get("proof") or {})} for r in items or []]
 
 
-def _alerts(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [{"type": a.get("type"), "sha256": _digest(a)} for a in items or []]
+def _alerts(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:
+    return [{"type": a.get("type"), "sha256": _digest(a, salt)} for a in items or []]
 
 
-def _watches(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _watches(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:
     keep = ("type", "column", "param", "status")
-    return [{**{k: w.get(k) for k in keep}, "reason_sha256": _digest(w.get("reason"))} for w in items or []]
+    return [{**{k: w.get(k) for k in keep}, "reason_sha256": _digest(w.get("reason"), salt)} for w in items or []]
 
 
 def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
@@ -119,7 +123,11 @@ def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
     'SSN-123-45-6789' does not cast losslessly back to int"), and an alert can quote the repeated key it
     found, so every free-text field is recorded as a digest and the reader who holds the response
     recomputes it. The SDK's ``verify_receipt`` does that with the same function (``uasr_client/receipt.py``);
-    a receipt that does not describe the response it came with does not verify."""
+    a receipt that does not describe the response it came with does not verify.
+
+    Those digests are salted with ``response["receipt_salt"]``, which the service draws for each heal and
+    returns in the response, never in the receipt: a reason is a public sentence around one cell, so an
+    unsalted digest of it can be guessed out of a receipt that travels without its response."""
     rows = response.get("rows") or []
     held = response.get("quarantined_rows") or []
     applied = response.get("repairs") or []
@@ -127,6 +135,7 @@ def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
     changing = [r for r in applied if r.get("type") != "new_column"]
     reasons = Counter(str(q.get("reason", "")) for q in held)
     canary = response.get("canary") or {}
+    salt = str(response.get("receipt_salt") or "")
     return {
         "outcome": {
             "status": response.get("status"), "healed": bool(response.get("healed")),
@@ -141,22 +150,25 @@ def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
         },
         "repairs": _repairs(applied),
         "proposed_repairs": _repairs(response.get("proposed_repairs")),
-        "quarantine_reasons": sorted(({"reason_sha256": sha256_of(r), "count": n} for r, n in reasons.items()),
+        "quarantine_reasons": sorted(({"reason_sha256": _digest(r, salt), "count": n} for r, n in reasons.items()),
                                      key=lambda d: d["reason_sha256"]),
-        "alerts": _alerts(response.get("alerts")),
-        "canary": {name: _watches(canary.get(name)) for name in ("opened", "kept", "rolled_back")},
+        "alerts": _alerts(response.get("alerts"), salt),
+        "canary": {name: _watches(canary.get(name), salt) for name in ("opened", "kept", "rolled_back")},
     }
 
 
 def claim_problems(body: Dict[str, Any], response: Dict[str, Any], *, source_id: Optional[str] = None,
-                   mode: Optional[str] = None, sent_count: Optional[int] = None) -> List[str]:
-    """The ways a receipt body differs from what the response it came with says about itself."""
+                   mode: Optional[str] = None, sent_count: Optional[int] = None,
+                   batch_id: Optional[str] = None) -> List[str]:
+    """The ways a receipt body differs from what the response it came with says about itself.
+    ``batch_id`` is the id the caller sent, when it sent one: a receipt (or a whole response) replayed from an
+    earlier call names another batch."""
     expected = claims_of(response)
     if sent_count is not None:
         expected["counts"] = {"sent": sent_count, **expected["counts"]}
     elif isinstance(body.get("counts"), dict):
         body = {**body, "counts": {k: v for k, v in body["counts"].items() if k != "sent"}}
-    for key, value in (("source_id", source_id), ("mode", mode), ("batch_id", response.get("batch_id"))):
+    for key, value in (("source_id", source_id), ("mode", mode), ("batch_id", batch_id or response.get("batch_id"))):
         if value is not None:
             expected[key] = value
     return [f"the receipt's {key} is not what the response says" for key, value in expected.items()
@@ -225,7 +237,7 @@ def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *
                    rows: Optional[List[Dict[str, Any]]] = None,
                    quarantined_rows: Optional[List[Dict[str, Any]]] = None,
                    response: Optional[Dict[str, Any]] = None, source_id: Optional[str] = None,
-                   mode: Optional[str] = None) -> ReceiptCheck:
+                   mode: Optional[str] = None, batch_id: Optional[str] = None) -> ReceiptCheck:
     """Check a receipt against the key list and, when given, the data it claims to describe and the
     response (repairs, alerts, hold reasons, counts) it came with."""
     problems: List[str] = []
@@ -234,6 +246,8 @@ def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *
         kid, signature = receipt["kid"], receipt["signature"]
     except (KeyError, TypeError):
         return ReceiptCheck(False, False, problems=["the receipt is missing a body, ledger, kid or signature"])
+    if not (isinstance(body, dict) and isinstance(ledger, dict) and isinstance(kid, str) and isinstance(signature, str)):
+        return ReceiptCheck(False, False, problems=["the receipt is malformed"])
     signed = canonical_bytes({"body": body, "ledger": ledger, "kid": kid, "alg": receipt.get("alg", "EdDSA")})
     signature_check = verify_signature(signed, kid, signature, public_keys)
     if not signature_check.trusted:
@@ -249,7 +263,7 @@ def verify_receipt(receipt: Dict[str, Any], public_keys: List[Dict[str, Any]], *
             data_matches = False
             problems.append(f"the {label} are not the ones this receipt describes")
     if response is not None:
-        for problem in claim_problems(body, response, source_id=source_id, mode=mode,
+        for problem in claim_problems(body, response, source_id=source_id, mode=mode, batch_id=batch_id,
                                       sent_count=None if sent_rows is None else len(sent_rows)):
             data_matches = False
             problems.append(problem)
