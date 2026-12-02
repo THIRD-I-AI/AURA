@@ -106,14 +106,25 @@ def test_duplicate_ids_are_an_alert_not_a_change_in_either_mode(svc):
         assert [a["type"] for a in result.alerts] == ["duplicate"] and result.degraded and not result.healed
 
 
-def test_a_unit_change_the_batch_cannot_prove_is_held_not_guessed_in_both_modes(svc):
+def test_a_unit_change_in_integer_cents_is_proposed_in_both_modes_and_never_applied(svc):
     sent = demo.vendor_orders(**spec("Thu"))
+    for mode in ("auto_heal_proven", "quarantine_only"):
+        client, source = seeded(svc, mode)
+        result = client.heal(source, sent)
+        assert result.clean_rows == [] and [q["row"] for q in result.quarantined_rows] == sent  # nothing changed
+        assert [(r["type"], r["column"], r["applied"]) for r in result.repairs] == [("rescale", "amount", False)]
+        assert result.repairs[0]["proof"]["factor"] == 100.0
+        assert "proposed (see proposed_repairs) and not applied" in result.quarantined_rows[0]["reason"]
+
+
+def test_a_unit_change_the_batch_cannot_pin_down_is_held_not_guessed_in_both_modes(svc):
+    sent = demo.vendor_orders(**{**spec("Thu"), "n": 120})  # too few rows of a wide column to tell x100 from x80
     for mode in ("quarantine_only", "auto_heal_proven"):
         client, source = seeded(svc, mode)
         result = client.heal(source, sent)
         assert result.clean_rows == [] and len(result.quarantined_rows) == 120 and result.repairs == []
         assert all(q["row"] == sent[q["index"]] for q in result.quarantined_rows)
-        assert "no proven repair applies" in result.quarantined_rows[0]["reason"]
+        assert "do not pin the scale down" in result.quarantined_rows[0]["reason"]
 
 
 def test_rows_sent_equal_rows_returned_plus_rows_held(svc):
@@ -307,7 +318,9 @@ def test_the_vendor_feed_demo_tells_the_documented_story(svc):
     assert (out["Tue"][q]["clean"], out["Tue"][q]["held"]) == (0, 120)
     assert out["Tue"][a]["applied"] == ["rename(amount)", "retype(qty)"] and out["Tue"][q]["proposed"] == out["Tue"][a]["applied"]
     assert out["Wed"][a]["clean"] == 120 and out["Wed"][a]["alerts"] == ["duplicate"] and out["Wed"][q]["held"] == 120
-    assert out["Thu"][a]["held"] == out["Thu"][q]["held"] == 120 and not out["Thu"][a]["applied"]
+    for mode in (a, q):  # integer cents are proposed, never applied, in either mode
+        assert (out["Thu"][mode]["clean"], out["Thu"][mode]["held"]) == (0, 2000)
+        assert out["Thu"][mode]["applied"] == [] and out["Thu"][mode]["proposed"] == ["rescale(amount)"]
     assert all(m["receipt_trusted"] for day in ("Mon", "Tue", "Wed", "Thu") for m in out[day].values())
     assert not out["tamper"]["trusted"] and out["tamper"]["problems"]
     assert out["keys"] and out["keys"][0]["status"] in ("active", "retired")

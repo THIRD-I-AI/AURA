@@ -561,6 +561,7 @@ _MIN_FINGERPRINT_VALUES = 20    # fewer values cannot tell two columns apart
 _SCALE_INSIDE = 0.999           # ADR-002: >= 99.9% of values back inside the baseline range
 _SCALE_POWERS = tuple(n for n in range(-9, 10) if n != 0)
 _SCALE_NEIGHBOURS = (0.5, 0.8, 1.25, 2.0)  # factors a proven power of ten must beat
+_WHOLE_UNITS_MEAN_Z = 3.0  # BUG-622: standard errors a whole-unit batch's mean may be from the baseline's
 # The baseline's range is the min/max of a finite sample, so clean values land past it
 # (about 2n/(n0+1) of n values -- more than 0.1% for any batch of real size): widen it
 # by half its span on each side. A wrong power of ten still lands far outside, and the
@@ -596,9 +597,11 @@ def _baseline_range(dist: ColumnDistribution) -> Optional[Tuple[float, float]]:
     return lo - margin, hi + margin
 
 
-def _moments_match(values: List[float], dist: ColumnDistribution) -> bool:
+def _moments_match(values: List[float], dist: ColumnDistribution, spread: bool = True) -> bool:
     """Mean and spread agree with the baseline's within five standard errors of the
-    two samples, so a correct repair fails this about once in a million batches."""
+    two samples, so a correct repair fails this about once in a million batches.
+    ``spread=False`` checks the mean only: a sample's standard deviation is unstable
+    in a heavy tail, so it is no reliable evidence AGAINST a factor (BUG-622)."""
     n = len(values)
     n0 = max(int(dist.sample_size or 0), 1)
     mu, sigma = float(dist.mean or 0.0), float(dist.std or 0.0)
@@ -608,7 +611,7 @@ def _moments_match(values: List[float], dist: ColumnDistribution) -> bool:
         return abs(mean - mu) <= 1e-9 * max(1.0, abs(mu))
     if abs(mean - mu) > 5 * sigma * math.sqrt(1 / n + 1 / n0):
         return False
-    if n < 2:
+    if n < 2 or not spread:
         return True
     ratio = float(arr.std()) / sigma
     t = 5 * math.sqrt(1 / (2 * n) + 1 / (2 * n0)) + 0.05
@@ -651,17 +654,30 @@ def location_shift(values: List[Any], dist: Optional[ColumnDistribution]) -> Opt
     return DriftDetector._rank_shift(arr.tolist(), dist)
 
 
-def _fits_baseline(values: List[float], dist: ColumnDistribution) -> Tuple[float, bool]:
+def _mean_z(values: List[float], dist: ColumnDistribution) -> float:
+    """How many standard errors of the two samples the batch's mean is from the baseline's."""
+    n = len(values)
+    n0 = max(int(dist.sample_size or 0), 1)
+    mu, sigma = float(dist.mean or 0.0), float(dist.std or 0.0)
+    gap = abs(float(np.mean(values)) - mu)
+    se = sigma * math.sqrt(1 / n + 1 / n0)
+    if se <= 1e-12:
+        return 0.0 if gap <= 1e-9 * max(1.0, abs(mu)) else math.inf
+    return gap / se
+
+
+def _fits_baseline(values: List[float], dist: ColumnDistribution, spread: bool = True) -> Tuple[float, bool]:
     """(share inside the baseline's range, whether the values are indistinguishable
     from the baseline: >= 99.9% inside, same moments, and the detector's own
-    aligned-histogram G test finds no difference)."""
+    aligned-histogram G test finds no difference). ``spread=False`` leaves the
+    standard deviation out of the moments (``_moments_match``)."""
     bounds = _baseline_range(dist)
     edges = DriftDetector._baseline_edges(dist.histogram or {})
     if bounds is None or edges is None or not values:
         return 0.0, False
     arr = np.asarray(values, dtype=float)
     inside = float(((arr >= bounds[0]) & (arr <= bounds[1])).mean())
-    if inside < _SCALE_INSIDE or not _moments_match(values, dist):
+    if inside < _SCALE_INSIDE or not _moments_match(values, dist, spread):
         return inside, False
     _, significant = DriftDetector._aligned_kl(
         DriftDetector._histogram_on_edges(arr, edges)["counts"], dist.histogram["counts"])
@@ -902,8 +918,19 @@ def restore_scaled(
     digits (``kind`` "float", ``decimals`` None) admits both, so the original is
     unknown and picking the shorter is a guess (a real dataset held the longer
     one): None. With no kind given nothing is known of the column, as before.
+
+    BUG-622: a column recorded to a fixed precision is also scaled in decimals, not only
+    in binary floats: an amount in integer cents is exactly 100 times its dollars, yet
+    35.7 * 100 is 3570.0000000000005, so the float check above refused a tenth to a third of
+    the cent values of a two-decimal column and one refusal voids the column. With the
+    precision known (``decimals``), a value that scales back exactly in decimal
+    arithmetic (``_restore_scaled_decimal``) is restored too. Whole units carry no
+    evidence of the factor, so a batch that needs that route is held to a stricter
+    scale proof (``prove_scale``, ``_in_whole_units``).
     """
     restored = _restore_scaled(value, power)
+    if restored is None and decimals is not None:
+        restored = _restore_scaled_decimal(value, power)
     if restored is None:
         return None
     if decimals is not None and DriftDetector._decimal_places(restored) > decimals:
@@ -954,9 +981,43 @@ def _restore_scaled(value: Any, power: int) -> Optional[float]:
     return None
 
 
+def _restore_scaled_decimal(value: Any, power: int) -> Optional[float]:
+    """``value`` divided by 10**power in decimal arithmetic, as the float it writes as, or None.
+
+    Accepted only when that float's shortest decimal scaled back by 10**power is exactly
+    the value sent, so a value the float can not hold (a quotient of more than 15
+    significant digits) has no restoration here."""
+    if not _is_number(value):
+        return None
+    sent = Decimal(repr(value))
+    restored = float(sent.scaleb(-power))
+    return restored if Decimal(repr(restored)).scaleb(power) == sent else None
+
+
 def in_baseline_range(value: float, dist: ColumnDistribution) -> bool:
     bounds = _baseline_range(dist)
     return bounds is not None and bounds[0] <= value <= bounds[1]
+
+
+def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
+    """Whether the batch is the column in a smaller unit, written to no finer a precision than the column (BUG-622).
+
+    Integer cents of a two-decimal amount carry no digit the amount does not: every whole number restores to a valid
+    amount whatever the factor behind it, so "every value restores exactly" proves nothing about them, and a
+    conversion by an exchange rate rounded to whole units gives whole numbers just the same. That holds while the
+    power is no more than the column's decimals, and the batch is written to no more places than a restored amount
+    would be recorded to once scaled: cents of a two-decimal amount (power 2), tenths of a one-decimal height
+    (power 1), a whole float such as 8555.0 (how a float64 column writes cents) or a float column whose cents happen to
+    multiply out exactly, which is the same data as the integers. A float product such as 1998.9999999999998 is
+    different: only the true factor restores it. Past the column's precision (a one-decimal height sent x1000) a
+    restored value must be a multiple of 10**(power - decimals), which a rate rounded to whole units misses, so the
+    exact restore is evidence there.
+    """
+    if dist.decimals is None or not 0 < power <= dist.decimals:
+        return False
+    allowed = dist.decimals - power
+    # a whole float (8555.0) has no places; _decimal_places counts its ".0"
+    return all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values)
 
 
 def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[Optional[int], Dict[str, Any]]:
@@ -973,8 +1034,8 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
         return None, {"reason": "the column holds non-numeric values, so no unit factor applies"}
     nums = np.asarray([float(v) for v in values], dtype=float)
 
-    def fit(factor: float) -> Tuple[float, bool]:
-        return _fits_baseline(list(nums / factor), dist)
+    def fit(factor: float, spread: bool = True) -> Tuple[float, bool]:
+        return _fits_baseline(list(nums / factor), dist, spread)
 
     if fit(1.0)[1]:
         return None, {"reason": "the values already fit the baseline unscaled, so the drift is not a unit error"}
@@ -986,17 +1047,33 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
             else f"more than one factor fits ({[10.0 ** n for n in passing]}), so the scale is ambiguous"
         )}
     n = passing[0]
+    # BUG-622: values that restore only in decimal arithmetic (whole cents of a two-decimal amount) are
+    # whole numbers, and a conversion by an exchange rate followed by rounding to whole units gives
+    # whole numbers just the same (USD dollars to EUR cents at 0.8 are 80 times the dollars). Their digits
+    # say nothing about the factor, so the batch's distribution alone must pin it, and it must do so
+    # beyond the noise of one sample: a neighbouring factor the mean and the histogram still accept is
+    # not ruled out by a standard deviation that happens to differ (a heavy tail's does, often), and the
+    # chosen factor must hold the mean tightly: a true unit change is within 3 standard errors 99.7% of the time.
+    whole_units = _in_whole_units(values, n, dist)
     # "No other factor does": a batch that also fits at 0.8x or 1.25x the factor does
     # not pin the factor down -- a x7 or x12 fault would pass as x10 (ADR-002).
-    near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m)[1]]
+    near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m, spread=not whole_units)[1]]
     if near:
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits, but so do {[10.0 ** n * m for m in near]}; "
             "the values do not pin the scale down")}
+    if whole_units:
+        z = _mean_z(list(nums / 10.0 ** n), dist)
+        if z > _WHOLE_UNITS_MEAN_Z:
+            return None, {"reason": (
+                f"factor {10.0 ** n:g} fits only loosely (the batch's mean is {z:.1f} standard errors from the "
+                "baseline's) and the values arrive as whole units, which a conversion rate near that factor "
+                "would also produce; the values do not pin the scale down")}
     return n, {
         "rule": "unit_scale",
         "factor": 10.0 ** n,
         "inside_ratio": round(results[n][0], 6),
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
+        **({"whole_units": True} if whole_units else {}),
     }

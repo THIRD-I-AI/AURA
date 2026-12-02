@@ -377,6 +377,9 @@ class ProvenHealPlan(BaseModel):
     repairs: List[ProvenRepair] = Field(default_factory=list)
     alerts: List[Dict[str, Any]] = Field(default_factory=list)
     unproven: List[str] = Field(default_factory=list)
+    # Repairs the batch supports but that are never applied (BUG-622: whole-unit scale changes): the batch is
+    # held as unproven and these are returned as ``proposed_repairs``.
+    proposals: List[ProvenRepair] = Field(default_factory=list)
     # What the post-heal canary reads (uasr/repair_canary.py); internal, never serialised.
     canary_evidence: Dict[str, Any] = Field(default_factory=dict, exclude=True)
 
