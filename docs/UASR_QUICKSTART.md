@@ -78,6 +78,8 @@ UASR repairs only these, and only when the batch satisfies the rule on its own d
   that do not (`N/A`, `three`) are held, one by one, with that reason; the rest are repaired.
 - **Unit change by a power of ten**: only when exactly one factor brings the batch back inside the baseline, no
   neighbouring factor (x0.8, x1.25) also fits, and **every value restores exactly** at the column's recorded precision.
+  Values written in whole units of the smaller unit (integer cents) are the exception: they are proposed, never
+  applied (below).
 - **New column**: kept.
 
 Everything else is held, not repaired, and the response says why. Known limits, measured and not hidden:
@@ -86,19 +88,35 @@ Everything else is held, not repaired, and the response says why. Known limits, 
   **also rescaled in the same batch**, is held whole ("restoring it would be a guess"): its values no longer match the
   baseline column. A rename the name shows (only case and separators differ) plus a unit change is repaired, and so is a
   rename by values plus a unit change on another column.
-- A unit change in **integer cents** on an ordinary money column is usually held, not repaired: on the demo feed the
-  scale is not pinned down tightly enough, and on narrower columns a tenth to a third of cent values fail the exact
-  round trip, which holds the whole batch (BUG-622). This is the most common real unit fault, so expect to see it in
-  quarantine.
+- A unit change that arrives in **whole units of the smaller unit**, with no digit the restored amount lacks (a
+  two-decimal amount sent as integer cents, `19.99` as `1999`, or `1723.0` for a height of `172.3`), is **proposed,
+  never applied**, in either mode: the batch is held as sent and `proposed_repairs` carries the `rescale` (factor 100)
+  with its proof. Every such value restores to a valid amount, so "restores exactly" proves nothing about them, and a
+  currency conversion rounded to whole units looks the same: a rate within a few percent of 1 cannot be told from the
+  unit change by any batch of ordinary size (a version that applied them repaired 34 of 150 x0.98 conversions wrongly).
+  The proposal is for a person to act on. A batch whose values carry the digits a multiplication leaves
+  (`19.99 * 100` is `1998.9999999999998`) is evidence of the multiplication and is still repaired when the factor is
+  proven.
+- A unit change has to be **pinned down by the batch itself**: a few hundred rows of a wide column (a lognormal amount)
+  cannot tell x100 from x80 or x125 and are held with "the values do not pin the scale down". On the demo feed 1,000
+  rows against a 1,000-row baseline pin it; 120 rows against 400 do not (BUG-622). A column whose declared type changes
+  with its unit (integer cents sent with a schema snapshot that says `int`) is held without a proposal (BUG-631).
+- A unit change that makes the values **smaller** (cents to dollars, dollars to hundreds of dollars) on a column recorded
+  to a fixed precision, or on whole numbers, is held with a reason that does not say why ("not exactly 0.01 times any
+  float recorded to the column's precision"); it is neither repaired nor proposed (BUG-635).
 - Duplicates and null spikes are alerts, not repairs.
 
 **What the benchmark says**, by lane (synthetic faults, public real datasets, steady-state streams; ADR-002): no wrong
-repair in 5,332 synthetic, 4,749 real and 776 steady-state repaired batches, and no false alarm on clean batches.
-It repaired automatically 70.7% of synthetic faults, 52.4% of faults on real datasets and 79.0% in steady state, and
+repair in 5,322 synthetic, 4,692 real and 766 steady-state repaired batches, and no false alarm on clean batches.
+It repaired automatically 70.6% of synthetic faults, 51.8% of faults on real datasets and 79.0% in steady state, and
 detected 100%, 93.9% and 99.1%. What it does not catch: in the real-data lane 550 of 8,950 faulted batches were
 not reported at all (448 repeated rows on tables with no declared key, 65 rescales by x2.5 or x7 that the detector
 could not see, 25 rescales, 10 null spikes, 2 combinations). One wrong-value case is open (BUG-621): in a batch that
 also contains a proven repair, a single value scaled by 100 in a small-count column can come back marked healed.
+A lane of its own covers integer minor units (500 trials per fault, `tests/accuracy/test_heal_accuracy_fixed_point.py`):
+no value returned or changed in any trial; the cents change proposed in 29.6% of its batches; the x0.8, x0.98
+and x1.02 currency conversions rounded to whole units held in all 1,500 (x0.8 never proposed, the near-1 ones in
+23% and 24%, which is the limit above).
 Your feeds will differ, which is why the default mode changes nothing.
 
 ## The receipt
