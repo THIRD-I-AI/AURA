@@ -118,13 +118,13 @@ async def record(db: AsyncSession, source_id: str, proposals: Sequence[ProvenRep
             else:
                 out.append(row)
                 continue
-        row.times_seen = (row.times_seen or 0) + 1
-        row.rows_held = rows_held
-        row.proof = dict(repair.proof)
-        row.last_batch_id = batch_id
-        row.last_recovery_id = recovery_id
-        row.last_seen_at = now
+        # Counted in SQL, not read and written back: two heals of one source are serialised by the canary lock, but
+        # a count that two processes could lose is not a count.
+        await db.execute(update(RepairProposal).where(RepairProposal.id == row.id).values(
+            times_seen=RepairProposal.times_seen + 1, rows_held=rows_held, proof=dict(repair.proof),
+            last_batch_id=batch_id, last_recovery_id=recovery_id, last_seen_at=now))
         await db.commit()
+        await db.refresh(row)
         out.append(row)
     return out
 

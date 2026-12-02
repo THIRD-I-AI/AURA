@@ -119,6 +119,32 @@ and x1.02 currency conversions rounded to whole units held in all 1,500 (x0.8 ne
 23% and 24%, which is the limit above).
 Your feeds will differ, which is why the default mode changes nothing.
 
+## Proposals: approve a repair once
+
+A repair the data supports but cannot prove (a unit change in whole units, such as integer cents) is held and proposed.
+UASR files the proposal once per source, however many batches raise it:
+
+```python
+result = client.heal("vendor_orders", rows)
+result.proposals     # [{'type': 'rescale', 'column': 'amount', 'proposal_id': '...', 'status': 'pending', 'times_seen': 3, ...}]
+client.proposals()   # everything pending, newest first
+client.approve_proposal(pid, approver="you@example.com", note="the vendor moved to cents on Thursday")
+```
+
+Approving authorizes **that one repair for that one source**. It applies nothing by itself and is not a standing
+transform: every later batch is still held to the whole proof (the factor must be the one power of ten that fits, no
+neighbour fits, every value restores exactly, the rows land inside the baseline's range), the canary watches it like any
+other repair, and the receipt of each batch it applied names the approval (`repairs[].proof.approval`). A feed that goes
+back to dollars needs nothing: a batch that fits the baseline is untouched. One that moves to something else is a new
+proposal. `reject_proposal` keeps the batch held and stops it showing as pending; `revoke_proposal` ends an approval.
+Each decision is chained into your audit ledger with who made it, and is not made if the ledger cannot record it.
+
+Where it shows: heal responses and receipts (`proposed_repairs`), pipeline and ETL runs (`heal.proposals`, and
+`proposed_repairs` per source), the gateway (`/api/v1/uasr/proposals`) and the CLI (`uasr proposals`,
+`uasr approve-proposal`). `quarantine_only` never applies an approved repair: the batch is held as sent and the proposal
+comes back marked approved. Rows already held are not released by an approval; the next run, or a re-send of the batch,
+is healed.
+
 ## The receipt
 
 Each heal returns a receipt signed with Ed25519 and chained into a per-tenant audit ledger. It records fingerprints of

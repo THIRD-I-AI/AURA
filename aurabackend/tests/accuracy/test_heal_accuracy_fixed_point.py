@@ -17,15 +17,28 @@ seeded trials and one more fault type there would move all of them:
 Gates: applied-fix precision >= 0.999 per fault and overall (ADR-002), the row accounting of every trial, no row
 returned for any decoy and no proposal for the x0.8 decoy, no whole-unit repair ever applied, and a proposal for a
 fifth of the fixed-point trials at least.
+
+The approval lane (ADR-002 phase 2c): every ``fixed_point`` trial that was proposed is approved the way a person
+would, and the same batch is sent again. Approval is a person's answer to the one question the data cannot answer, so
+the batch must come back as the exact original dollars (precision 1.0, every approved trial restored), and the heal
+must say whose approval it ran under.
 """
 from __future__ import annotations
 
 import os
+import tempfile
+import uuid
 
 import pytest
 
+from shared import audit_ledger, receipt_keys
+from uasr import service
+from uasr.db import get_session_factory
+
 from .faults import FIXED_POINT_DECOYS, FIXED_POINT_FAULTS, NotApplicable, build_trial
-from .harness import by_fault, classify, failing_classes, heal_run, metrics, run_isolated
+from .harness import (
+    _request, by_fault, classify, failing_classes, forget, heal_on, heal_run, metrics, register, run_isolated,
+)
 
 pytestmark = pytest.mark.heal_accuracy
 
@@ -114,3 +127,78 @@ def test_the_unit_change_is_proposed_often_enough_to_show_the_proof_works(lane):
     mine = [v for (fault, _), v in facts.items() if fault == "fixed_point"]
     share = sum(v["proposed"] for v in mine) / len(mine)
     assert share >= PROPOSAL_FLOOR, f"only {share:.3f} of the cents batches got the proposal (floor {PROPOSAL_FLOOR})"
+
+
+# ── the approval lane ───────────────────────────────────────────────────────────────────
+
+async def _run_approved():
+    """Each proposed ``fixed_point`` trial: approve its proposal, send the same batch again, score the answer."""
+    scored = []
+    for seed in range(TRIALS):
+        try:
+            trial = build_trial("fixed_point", seed)
+        except NotApplicable:
+            continue
+        raw = register(trial)
+        try:
+            first = await heal_on(raw, trial)
+            pending = [p for p in first.get("proposed_repairs") or [] if p.get("status") == "pending"]
+            if not pending:
+                continue
+            for p in pending:
+                async with get_session_factory()() as db:
+                    await service.approve_proposal(
+                        p["proposal_id"], service.ApprovalRequest(approver="bench"), _request(trial.tenant), db=db)
+            second = await heal_on(raw, trial)
+            scored.append((classify(trial, second), second, [p["proposal_id"] for p in pending]))
+        finally:
+            forget(raw, trial.tenant)
+    return scored
+
+
+@pytest.fixture(scope="module")
+def approved_lane():
+    """The approvals write to the audit ledger: a temp ledger and keyring, as the demo's in-process service uses."""
+    tmp = tempfile.mkdtemp(prefix="aura_approved_lane_")
+    saved = {k: os.environ.get(k) for k in ("AURA_RECEIPT_KEY_DIR", "AURA_LEDGER_DATABASE_URL")}
+    os.environ["AURA_RECEIPT_KEY_DIR"] = os.path.join(tmp, "keys")
+    os.environ["AURA_LEDGER_DATABASE_URL"] = f"sqlite+aiosqlite:///{os.path.join(tmp, 'ledger_' + uuid.uuid4().hex + '.db')}"
+    receipt_keys._default = None
+    audit_ledger._engine = None
+    audit_ledger._session_factory = None
+    audit_ledger._schema_initialized = False
+    audit_ledger._tenant_locks.clear()
+
+    async def main():
+        await audit_ledger.init_database()
+        try:
+            return await _run_approved()
+        finally:
+            await audit_ledger.close_database()
+
+    try:
+        scored, elapsed = run_isolated(main)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        receipt_keys._default = None
+    restored = sum(1 for r, _, _ in scored if r.outcome == "CORRECT")
+    print(f"\nBUG-622 approval lane, {TRIALS} fixed_point trials, {elapsed:.0f}s: {len(scored)} approved, "
+          f"{restored} restored to the exact dollars, {sum(1 for r, _, _ in scored if r.outcome == 'WRONG')} wrong")
+    return scored
+
+
+def test_an_approved_proposal_restores_the_batch_to_the_exact_original(approved_lane):
+    assert approved_lane, "no trial was proposed, so nothing was approved"
+    wrong = [r for r, _, _ in approved_lane if r.outcome != "CORRECT"]
+    assert not wrong, f"{len(wrong)} of {len(approved_lane)} approved batches were not restored exactly:\n" + failing_classes(wrong)
+
+
+def test_every_approved_repair_names_the_approval_it_ran_under(approved_lane):
+    for _, out, proposal_ids in approved_lane:
+        repair, = [r for r in out["repairs"] if r["type"] == "rescale"]
+        assert repair["proof"]["approved"] is True and repair["proof"]["approval"]["proposal_id"] in proposal_ids
+        assert out["proposed_repairs"] == []

@@ -222,6 +222,40 @@ data.
 - **Accuracy:** the phase-2a benchmark stays green. Pipeline tests reuse its fault injectors
   end to end.
 
+## Phase 2c contract (2026-12-02): a person can approve what no batch can prove
+
+Decision 1 (no human gate) stands for everything a batch proves. One class of repair cannot be proven by data at
+all: a unit change written in whole units (integer cents of a two-decimal amount). Every whole number restores to a
+valid amount whatever the factor behind it, and an exchange rate rounded to whole units looks the same, so a rate
+within a few percent of 1 cannot be told from the unit change by any batch (BUG-622: a version that applied it
+repaired 34 of 150 x0.98 conversions wrongly). Decision 2 therefore holds it: quarantine, with the reason. Phase 2c
+adds what to do next, because a held batch that nobody is told about heals nothing.
+
+- **Filed, once.** The repair is returned in `proposed_repairs` and filed per source and repair
+  (`uasr_repair_proposals`, unique on source, type, column and factor). A feed that sends cents every day files one
+  proposal and counts the batches (`times_seen`), not one per batch.
+- **A person answers the one question the data cannot.** `POST /uasr/proposals/{id}/approve` authorizes exactly that
+  repair for exactly that source. `reject` keeps it held and stops it showing as pending; `revoke` ends an approval; a
+  rejected or revoked proposal can be approved again. The deciding principal is the authenticated caller, never the
+  request body, and another tenant's proposal answers like a missing one.
+- **Authorization is not a transform.** It applies nothing by itself and it is not a standing shim (a shim applies last
+  week's proof to today's data). `prove_repairs` re-proves the repair on every batch: the factor must be the one power
+  of ten that fits, no neighbour (x0.5, x0.8, x1.25, x2) may fit, every value restores exactly, the rows land inside
+  the baseline's range, and the sandbox passes. Only the whole-unit mean test is waived, because that test exists to
+  guess what the person has now said. The canary watches the repair like any other, and one it rolled back stays
+  blocked until an operator clears it, approval or not. A feed that returns to dollars needs nothing (a batch that
+  fits the baseline is untouched); one that moves to something else is a new proposal.
+- **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, the repair,
+  a digest of the note) and the decision is not made if the ledger cannot record it in time. The receipt of every batch
+  the approval applied names it in `repairs[].proof.approval`.
+- **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
+  (`heal.proposals`, and `proposed_repairs` per source), in the stream's metrics, through the gateway
+  (`/api/v1/uasr/proposals`), the SDK and its CLI. `quarantine_only` never applies an approved repair: the batch is held
+  as sent and the proposal comes back marked approved. Rows already held are not released by an approval; the next run,
+  or a re-send, is healed.
+- **Measured.** The fixed-point lane's approval part (`tests/accuracy/test_heal_accuracy_fixed_point.py`) approves
+  every proposed trial and sends the batch again: it must come back as the exact original dollars.
+
 ## Detection limits (BUG-579)
 
 A numeric column's shift is proven only by tests that hold for any distribution, at 1e-6 a
