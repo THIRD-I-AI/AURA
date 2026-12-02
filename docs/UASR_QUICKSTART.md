@@ -94,10 +94,11 @@ Everything else is held, not repaired, and the response says why. Known limits, 
   with its proof. Every such value restores to a valid amount, so "restores exactly" proves nothing about them, and a
   currency conversion rounded to whole units looks the same: a rate within a few percent of 1 cannot be told from the
   unit change by any batch of ordinary size (a version that applied them repaired 34 of 150 x0.98 conversions wrongly).
-  The proposal is for a person to act on. A batch whose values carry the digits a multiplication leaves
-  (`19.99 * 100` is `1998.9999999999998`) is evidence of the multiplication and is still repaired when the factor is
-  proven, and so is a unit change past the column's recorded decimals (a one-decimal height sent x1000 must be a
-  multiple of 100 to restore, which a conversion rounded to whole units misses 99 times in 100).
+  A person approves the proposal once and later batches are repaired (Proposals, below). A batch whose values carry
+  the digits a multiplication leaves (`19.99 * 100` is `1998.9999999999998`) is evidence of the multiplication and is
+  still repaired when the factor is proven, and so is a unit change past the column's recorded decimals (a one-decimal
+  height sent x1000 must be a multiple of 100 to restore, which a conversion rounded to whole units misses 99 times in
+  100).
 - A unit change has to be **pinned down by the batch itself**: a few hundred rows of a wide column (a lognormal amount)
   cannot tell x100 from x80 or x125 and are held with "the values do not pin the scale down". On the demo feed 1,000
   rows against a 1,000-row baseline pin it; 120 rows against 400 do not (BUG-622). A column whose declared type changes

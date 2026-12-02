@@ -676,6 +676,42 @@ async def uasr_recovery_detail(recovery_id: str, request: Request):
     return await _uasr("GET", f"/uasr/recovery/{recovery_id}", 15, request)
 
 
+# ── ADR-002 phase 2c: repair proposals a person decides on (proxied to UASR) ──
+# Pass-through only: UASR owns the proposal state machine, the tenant scoping and
+# the audit-ledger chaining. The literal GET /uasr/proposals is declared before
+# GET /uasr/proposals/{proposal_id} (backend.md); the approve/reject/revoke POSTs
+# have their own sub-paths, so their order does not matter.
+
+@router.get("/uasr/proposals")
+async def uasr_list_proposals(
+    request: Request, status: str = "pending", source_id: Optional[str] = None, limit: int = 50,
+):
+    params: Dict[str, Any] = {"status": status, "limit": limit}
+    if source_id:
+        params["source_id"] = source_id
+    return await _uasr("GET", "/uasr/proposals", 15, request, params=params)
+
+
+@router.get("/uasr/proposals/{proposal_id}")
+async def uasr_proposal_detail(proposal_id: str, request: Request):
+    return await _uasr("GET", f"/uasr/proposals/{proposal_id}", 15, request)
+
+
+@router.post("/uasr/proposals/{proposal_id}/approve")
+async def uasr_approve_proposal(proposal_id: str, req: Dict[str, Any], request: Request):
+    return await _uasr("POST", f"/uasr/proposals/{proposal_id}/approve", 30, request, json=req)
+
+
+@router.post("/uasr/proposals/{proposal_id}/reject")
+async def uasr_reject_proposal(proposal_id: str, req: Dict[str, Any], request: Request):
+    return await _uasr("POST", f"/uasr/proposals/{proposal_id}/reject", 30, request, json=req)
+
+
+@router.post("/uasr/proposals/{proposal_id}/revoke")
+async def uasr_revoke_proposal(proposal_id: str, req: Dict[str, Any], request: Request):
+    return await _uasr("POST", f"/uasr/proposals/{proposal_id}/revoke", 30, request, json=req)
+
+
 # ── Causal Discovery proxy routes ────────────────────────────────────
 # causal_service is a separately-deployed microservice (DoWhy-GCM root-cause
 # attribution, falls back to partial-correlation when dowhy isn't installed
