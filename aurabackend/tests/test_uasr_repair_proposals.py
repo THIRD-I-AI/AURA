@@ -1,0 +1,191 @@
+"""Proposals (ADR-002 phase 2c), end to end against the REAL service app and the real SDK client.
+
+A unit change that arrives in whole units (integer cents) cannot be proved by the batch, so UASR holds the batch and
+proposes the repair. These tests follow one proposal through its life: filed once per source however many batches
+raise it, approved by a person, applied -- and re-proved -- on the next batch, revoked. Nothing about UASR is mocked
+(the same in-process harness as ``test_uasr_heal_modes.py``)."""
+from __future__ import annotations
+
+import os
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, str(_REPO / "uasr_sdk" / "src"))
+sys.path.insert(0, str(_REPO / "uasr_sdk" / "examples"))
+
+import vendor_feed_demo as demo  # noqa: E402
+from uasr_client import UASRClient  # noqa: E402
+from uasr_client.client import UASRAPIError  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def svc():
+    service = demo.InProcessService()
+    yield service
+    service.shutdown()
+
+
+def new_client(svc, mode="auto_heal_proven"):
+    return UASRClient("http://uasr.local", transport=svc, mode=mode)
+
+
+def seeded(svc, mode="auto_heal_proven"):
+    client, source = new_client(svc, mode), "verify_" + uuid.uuid4().hex[:8] + "_uasr"
+    client.baseline(source, demo.BASELINE())
+    return client, source
+
+
+def cents(start: int, seed: int, n: int = 2000):
+    """A busy day of the vendor's feed with ``amount`` in integer cents, and the dollars it was."""
+    return (demo.vendor_orders(n=n, start=start, seed=seed, cents=True),
+            demo.vendor_orders(n=n, start=start, seed=seed))
+
+
+def only(repairs):
+    assert len(repairs) == 1, repairs
+    return repairs[0]
+
+
+# ── filing ──────────────────────────────────────────────────────────────────────────────
+
+def test_a_cents_batch_files_one_proposal_and_each_later_batch_counts_it(svc):
+    client, source = seeded(svc)
+    sent, _ = cents(5000, 11)
+    first = client.heal(source, sent)
+    assert first.clean_rows == [] and len(first.quarantined_rows) == 2000 and not first.healed
+    proposal = only(first.proposals)
+    assert proposal["type"] == "rescale" and proposal["column"] == "amount" and proposal["proof"]["factor"] == 100.0
+    assert proposal["status"] == "pending" and proposal["times_seen"] == 1 and proposal["applied"] is False
+
+    second = client.heal(source, cents(7000, 12)[0])
+    again = only(second.proposals)
+    assert again["proposal_id"] == proposal["proposal_id"] and again["times_seen"] == 2
+
+    listed = client.proposals(source_id=source)
+    assert [p["id"] for p in listed] == [proposal["proposal_id"]]
+    assert listed[0]["times_seen"] == 2 and listed[0]["status"] == "pending" and listed[0]["rows_held"] == 2000
+    assert listed[0]["repair"] == {"type": "rescale", "column": "amount", "factor": 100.0}
+
+
+def test_each_source_files_its_own_proposal(svc):
+    one, source_one = seeded(svc)
+    two, source_two = seeded(svc)
+    a = only(one.heal(source_one, cents(5000, 11)[0]).proposals)
+    b = only(two.heal(source_two, cents(5000, 11)[0]).proposals)
+    assert a["proposal_id"] != b["proposal_id"]
+    assert [p["id"] for p in one.proposals(source_id=source_one)] == [a["proposal_id"]]
+
+
+# ── approving ───────────────────────────────────────────────────────────────────────────
+
+def test_an_approved_proposal_is_applied_to_the_next_batch_and_proved_on_it(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+
+    decided = client.approve_proposal(pid, approver="ops@acme.test", note="the vendor moved to cents on Thursday")
+    assert decided["status"] == "approved" and decided["decided_by"] == "ops@acme.test"
+
+    sent, truth = cents(7000, 12)
+    result = client.heal(source, sent)
+    assert result.clean_rows == truth and result.quarantined_rows == [] and result.healed  # the dollars, to the cent
+    repair = only([r for r in result.repairs if r["applied"]])
+    assert (repair["type"], repair["column"]) == ("rescale", "amount")
+    assert repair["proof"]["approved"] is True and repair["proof"]["approval"]["proposal_id"] == pid
+    assert repair["proof"]["approval"]["decided_by"] == "ops@acme.test"
+    assert result.proposals == [] and result.verify().trusted
+
+
+def test_an_approval_covers_one_source_and_one_repair(svc):
+    client, source = seeded(svc)
+    other, other_source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    elsewhere = other.heal(other_source, cents(7000, 12)[0])  # the same column, another source
+    assert elsewhere.clean_rows == [] and only(elsewhere.proposals)["status"] == "pending"
+
+
+def test_an_approved_repair_is_not_applied_to_a_batch_that_fits_unscaled(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    dollars = demo.vendor_orders(n=300, start=9000, seed=13)  # the vendor went back to dollars
+    result = client.heal(source, dollars)
+    assert result.clean_rows == dollars and result.repairs == [] and result.healed
+
+
+def test_an_approved_repair_is_not_applied_to_a_conversion_the_neighbours_rule_out(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    sent = demo.vendor_orders(n=2000, start=9000, seed=14)  # then a euro feed at 0.8, in cents
+    sent = [{**r, "amount": int(round(r["amount"] * 0.8 * 100))} for r in sent]
+    result = client.heal(source, sent)
+    assert result.clean_rows == [] and not result.healed and not [r for r in result.repairs if r["applied"]]
+    assert all(q["row"] == sent[q["index"]] for q in result.quarantined_rows)
+
+
+def test_quarantine_only_never_applies_an_approved_repair(svc):
+    client, source = seeded(svc, "quarantine_only")
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    sent, _ = cents(7000, 12)
+    result = client.heal(source, sent)
+    assert result.clean_rows == [] and [q["row"] for q in result.quarantined_rows] == sent  # nothing changed
+    proposal = only(result.proposals)
+    assert proposal["proposal_id"] == pid and proposal["status"] == "approved" and proposal["applied"] is False
+    assert result.verify().trusted
+
+
+# ── rejecting and revoking ──────────────────────────────────────────────────────────────
+
+def test_a_rejected_proposal_stays_held_and_can_be_approved_later(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    assert client.reject_proposal(pid, approver="ops@acme.test", reason="that is a euro feed")["status"] == "rejected"
+
+    held = client.heal(source, cents(7000, 12)[0])
+    assert held.clean_rows == [] and only(held.proposals)["status"] == "rejected"
+    assert client.proposals(source_id=source) == []  # not pending any more
+    assert [p["id"] for p in client.proposals(source_id=source, status="rejected")] == [pid]
+
+    assert client.approve_proposal(pid, approver="ops@acme.test")["status"] == "approved"
+    sent, truth = cents(9000, 15)
+    assert client.heal(source, sent).clean_rows == truth
+
+
+def test_a_revoked_approval_stops_the_repair_and_returns_the_batch_to_the_queue(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+    sent, truth = cents(7000, 12)
+    assert client.heal(source, sent).clean_rows == truth
+
+    assert client.revoke_proposal(pid, approver="ops@acme.test", reason="the feed changed currency")["status"] == "revoked"
+    held = client.heal(source, cents(9000, 16)[0])
+    assert held.clean_rows == [] and only(held.proposals)["status"] == "revoked"
+
+
+def test_decisions_are_made_once_and_only_from_the_states_that_allow_them(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    with pytest.raises(UASRAPIError) as exc:
+        client.revoke_proposal(pid, approver="ops@acme.test", reason="nothing approved yet")
+    assert exc.value.status_code == 409
+    client.approve_proposal(pid, approver="ops@acme.test")
+    for decide in (lambda: client.approve_proposal(pid, approver="ops@acme.test"),
+                   lambda: client.reject_proposal(pid, approver="ops@acme.test", reason="late")):
+        with pytest.raises(UASRAPIError) as exc:
+            decide()
+        assert exc.value.status_code == 409
+    with pytest.raises(UASRAPIError) as exc:
+        client.approve_proposal("does-not-exist", approver="ops@acme.test")
+    assert exc.value.status_code == 404

@@ -23,7 +23,7 @@ import time
 import types
 import uuid
 from collections import Counter
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from agents.base import AgentContext
 
@@ -476,6 +476,7 @@ class RecoveryLoop:
     async def prove_repairs(
         self, drift_result: DriftDetectionResult, batch: BatchPayload,
         blocked: FrozenSet[Signature] = frozenset(),
+        approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
     ) -> ProvenHealPlan:
         """Repair what the data proves, quarantine the rest, change nothing else.
 
@@ -493,10 +494,14 @@ class RecoveryLoop:
         is not applied, and the batch is quarantined with that reason. The plan's
         ``canary_evidence`` says, per stage, what the batch showed, so the canary can
         tell a repair that failed on its own column from drift elsewhere.
+
+        ``approved`` maps the repairs a person approved for this source (``repair_proposals``) to who approved
+        them and when. It authorizes, it does not apply: a whole-unit repair no batch can prove (BUG-622) is
+        applied only when its signature is here, and then only if this batch still proves it.
         """
         # detect() can block on Redis under the fleet state backend, and the rules
         # are a few passes over every row: keep both off the event loop.
-        return await asyncio.to_thread(self._prove_repairs, drift_result, batch, blocked)
+        return await asyncio.to_thread(self._prove_repairs, drift_result, batch, blocked, approved or {})
 
     @staticmethod
     def _findings(drift: DriftDetectionResult) -> Dict[str, Dict[str, Any]]:
@@ -931,7 +936,9 @@ class RecoveryLoop:
     def _prove_repairs(
         self, drift: DriftDetectionResult, batch: BatchPayload,
         blocked: FrozenSet[Signature] = frozenset(),
+        approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
     ) -> ProvenHealPlan:
+        approved = approved or {}
         source = batch.source_id
         schema = self._detector.schema_baseline(source) or {}
         baseline = self._detector.baseline_distributions(source)
@@ -1100,7 +1107,8 @@ class RecoveryLoop:
                 for col in scale_seen:
                     dist = baseline.get(col)
                     values = [rows[i][col] for i in alive if rows[i].get(col) is not None]
-                    power, proof = prove_scale(values, dist)
+                    power, proof = prove_scale(
+                        values, dist, {sig[2] for sig in approved if sig[0] == "rescale" and sig[1] == col})
                     if power is not None and refuse_blocked(repair_signature("rescale", col, proof)):
                         continue
                     if power is None or dist is None:
@@ -1123,7 +1131,11 @@ class RecoveryLoop:
                             f"to the column's precision ({_precision(dist.decimals)}), so the "
                             "unit factor is not proven")
                         continue
-                    if proof.get("whole_units"):
+                    if proof.get("approved"):
+                        # A person approved this factor for this column (ADR-002 phase 2c) and the batch still
+                        # proves it: the repair is applied like any other, and its proof says who approved it.
+                        proof = {**proof, "approval": approved[repair_signature("rescale", col, proof)]}
+                    elif proof.get("whole_units"):
                         # BUG-622: whole units (integer cents of a two-decimal amount) restore exactly, but a
                         # conversion by an exchange rate rounded to whole units gives whole numbers too, and a
                         # rate near 1 cannot be told from the unit change by the batch's distribution. So the

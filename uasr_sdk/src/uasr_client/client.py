@@ -331,6 +331,31 @@ class UASRClient:
         body = {"approver": approver, "reason": reason}
         return self._request("POST", f"/uasr/recovery/{recovery_id}/reject", json=body)
 
+    # Proposals: repairs a batch supports but cannot prove (a unit change in whole units, integer cents), held and
+    # filed once per source for a person to decide on. Approving one authorizes that repair for that source; every
+    # heal still proves it on its own batch (ADR-002 phase 2c).
+
+    def proposals(self, *, status: str = "pending", source_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        """The proposed repairs, newest first. ``status`` is pending, approved, rejected, revoked or all."""
+        params: Dict[str, Any] = {"status": status, "limit": limit}
+        if source_id:
+            params["source_id"] = source_id
+        return self._request("GET", "/uasr/proposals", params=params)["proposals"]
+
+    def approve_proposal(self, proposal_id: str, *, approver: str, note: Optional[str] = None) -> Dict[str, Any]:
+        """Authorize the repair for its source: from the next batch on it is applied whenever the batch proves it."""
+        body = {"approver": approver, "note": note}
+        return self._request("POST", f"/uasr/proposals/{proposal_id}/approve", json=body)["proposal"]
+
+    def reject_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        body = {"approver": approver, "reason": reason}
+        return self._request("POST", f"/uasr/proposals/{proposal_id}/reject", json=body)["proposal"]
+
+    def revoke_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        """End an approval: the next batch that needs the repair is held and proposed again."""
+        body = {"approver": approver, "reason": reason}
+        return self._request("POST", f"/uasr/proposals/{proposal_id}/revoke", json=body)["proposal"]
+
     def rollback(self, source_id: str) -> Any:
         return self._request("POST", "/uasr/rollback", json={"source_id": source_id})
 
@@ -442,6 +467,27 @@ class AsyncUASRClient:
     async def reject(self, recovery_id: str, *, approver: str, reason: str) -> Any:
         body = {"approver": approver, "reason": reason}
         return await self._request("POST", f"/uasr/recovery/{recovery_id}/reject", json=body)
+
+    async def proposals(
+        self, *, status: str = "pending", source_id: Optional[str] = None, limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """The proposed repairs, newest first (see ``UASRClient.proposals``)."""
+        params: Dict[str, Any] = {"status": status, "limit": limit}
+        if source_id:
+            params["source_id"] = source_id
+        return (await self._request("GET", "/uasr/proposals", params=params))["proposals"]
+
+    async def approve_proposal(self, proposal_id: str, *, approver: str, note: Optional[str] = None) -> Dict[str, Any]:
+        body = {"approver": approver, "note": note}
+        return (await self._request("POST", f"/uasr/proposals/{proposal_id}/approve", json=body))["proposal"]
+
+    async def reject_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        body = {"approver": approver, "reason": reason}
+        return (await self._request("POST", f"/uasr/proposals/{proposal_id}/reject", json=body))["proposal"]
+
+    async def revoke_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        body = {"approver": approver, "reason": reason}
+        return (await self._request("POST", f"/uasr/proposals/{proposal_id}/revoke", json=body))["proposal"]
 
     async def rollback(self, source_id: str) -> Any:
         return await self._request("POST", "/uasr/rollback", json={"source_id": source_id})

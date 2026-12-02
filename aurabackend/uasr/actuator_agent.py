@@ -20,7 +20,7 @@ import sys
 import textwrap
 from collections import Counter
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Collection, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 
@@ -1020,13 +1020,20 @@ def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> 
     return all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values)
 
 
-def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[Optional[int], Dict[str, Any]]:
+def prove_scale(
+    values: List[Any], dist: Optional[ColumnDistribution], approved: Collection[str] = (),
+) -> Tuple[Optional[int], Dict[str, Any]]:
     """Find the one power of ten that explains a drifted numeric column (ADR-002).
 
     Returns ``(power, proof)`` when exactly one factor 10**n (n = -9..9, n != 0) brings
     >= 99.9% of the values inside the baseline's range with the baseline's mean,
     spread and histogram; the unscaled values do not fit; and no factor near it
     (``_SCALE_NEIGHBOURS``) fits either. Otherwise ``(None, {"reason": ...})``.
+
+    ``approved`` holds the factors (as ``repr(float)``, the signature's param) a person approved for this
+    column (ADR-002 phase 2c). A batch in whole units is held to a mean test that guesses whether the factor is a
+    unit change or an exchange rate near it (``_WHOLE_UNITS_MEAN_Z``); a person has answered that, so the test
+    is waived for an approved factor and the ordinary proof still decides. The proof then says ``approved``.
     """
     if dist is None or _baseline_range(dist) is None:
         return None, {"reason": "the baseline column is not numeric, so no unit factor applies"}
@@ -1062,7 +1069,8 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits, but so do {[10.0 ** n * m for m in near]}; "
             "the values do not pin the scale down")}
-    if whole_units:
+    approved_here = whole_units and repr(10.0 ** n) in approved
+    if whole_units and not approved_here:
         z = _mean_z(list(nums / 10.0 ** n), dist)
         if z > _WHOLE_UNITS_MEAN_Z:
             return None, {"reason": (
@@ -1076,4 +1084,5 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
         **({"whole_units": True} if whole_units else {}),
+        **({"approved": True} if approved_here else {}),
     }

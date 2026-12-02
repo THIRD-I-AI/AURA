@@ -15,7 +15,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -159,6 +159,36 @@ class RepairWatch(Base):
     batches_required: Mapped[int] = mapped_column(Integer, nullable=False)
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
+    decided_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
+
+
+class RepairProposal(Base):
+    """A repair a batch supports but cannot prove, waiting for a person (ADR-002 phase 2c).
+
+    One row per source and repair: a feed that sends the same unit change every day files it once and counts the
+    batches. Approving it authorizes exactly this repair for exactly this source; every heal still proves it on its
+    own batch (``RecoveryLoop.prove_repairs``), the canary still watches it, and a revoke ends it."""
+    __tablename__ = "uasr_repair_proposals"
+    __table_args__ = (UniqueConstraint("source_id", "repair_type", "column_name", "param",
+                                       name="uq_uasr_repair_proposals_repair"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex[:16])
+    source_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    repair_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    column_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # What pins the repair down beyond its column: the factor, as ``repair_canary.repair_signature`` writes it.
+    param: Mapped[str] = mapped_column(String(64), nullable=False)
+    proof: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
+    # pending | approved | rejected | revoked
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    times_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    rows_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_batch_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    last_recovery_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
+    last_seen_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
+    decided_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    decision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
 
 
