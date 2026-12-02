@@ -78,8 +78,8 @@ UASR repairs only these, and only when the batch satisfies the rule on its own d
   that do not (`N/A`, `three`) are held, one by one, with that reason; the rest are repaired.
 - **Unit change by a power of ten**: only when exactly one factor brings the batch back inside the baseline, no
   neighbouring factor (x0.8, x1.25) also fits, and **every value restores exactly** at the column's recorded precision.
-  Values written in whole units of the smaller unit (integer cents) are the exception: they are proposed, never
-  applied (below).
+  Values written in whole units of the smaller unit (integer cents) are the exception: the data alone never applies
+  them; they are proposed, and applied only once a person approves the proposal (below).
 - **New column**: kept.
 
 Everything else is held, not repaired, and the response says why. Known limits, measured and not hidden:
@@ -89,9 +89,9 @@ Everything else is held, not repaired, and the response says why. Known limits, 
   baseline column. A rename the name shows (only case and separators differ) plus a unit change is repaired, and so is a
   rename by values plus a unit change on another column.
 - A unit change that arrives in **whole units of the smaller unit**, with no digit the restored amount lacks (a
-  two-decimal amount sent as integer cents, `19.99` as `1999`, or `1723.0` for a height of `172.3`), is **proposed,
-  never applied**, in either mode: the batch is held as sent and `proposed_repairs` carries the `rescale` (factor 100)
-  with its proof. Every such value restores to a valid amount, so "restores exactly" proves nothing about them, and a
+  two-decimal amount sent as integer cents, `19.99` as `1999`, or `1723.0` for a height of `172.3`), is **held as
+  sent and proposed** in either mode, never applied on the data's say-so: `proposed_repairs` carries the `rescale`
+  (factor 100) with its proof. Every such value restores to a valid amount, so "restores exactly" proves nothing about them, and a
   currency conversion rounded to whole units looks the same: a rate within a few percent of 1 cannot be told from the
   unit change by any batch of ordinary size (a version that applied them repaired 34 of 150 x0.98 conversions wrongly).
   A person approves the proposal once and later batches are repaired (Proposals, below). A batch whose values carry

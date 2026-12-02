@@ -8,6 +8,8 @@ Command-line interface for the UASR self-healing service.
     uasr metrics
     uasr sources
     uasr approve <recovery_id> --approver alice --note "looks right"
+    uasr proposals --source orders
+    uasr approve-proposal <proposal_id> --approver alice --note "the vendor moved to cents"
 
 Batches are read from CSV (header row -> columns) or JSON (list of objects,
 or an object with ``columns``/``rows``). Numeric-looking CSV cells are cast
@@ -180,6 +182,58 @@ def approve(client: UASRClient, recovery_id: str, approver: str, note: str) -> N
 def reject(client: UASRClient, recovery_id: str, approver: str, reason: str) -> None:
     """Reject a held recovery (escalates it)."""
     _echo_json(_run(lambda: client.reject(recovery_id, approver=approver, reason=reason)))
+
+
+@cli.command()
+@click.option("--status", default="pending", show_default=True, help="pending, approved, rejected, revoked or all.")
+@click.option("--source", default=None, help="Filter by source id.")
+@click.option("--limit", default=50, show_default=True)
+@click.pass_obj
+def proposals(client: UASRClient, status: str, source: str, limit: int) -> None:
+    """List proposed repairs waiting for a person."""
+    found = _run(lambda: client.proposals(status=status, source_id=source, limit=limit))
+    if not found:
+        click.echo("no proposals" if status == "all" else f"no {status} proposals")
+        return
+    for p in found:
+        repair = p["repair"]
+        what = f"{repair['type']}({repair['column']})" + (f" x{repair['factor']:g}" if repair.get("factor") else "")
+        by = f" by={p['decided_by']}" if p.get("decided_by") else ""
+        click.echo(f"{p['id']:<16} {p['source_id']:<24} {what:<22} {p['status']:<9} "
+                   f"seen={p['times_seen']} held={p['rows_held']}{by}")
+
+
+@cli.command("approve-proposal")
+@click.argument("proposal_id")
+@click.option("--approver", required=True)
+@click.option("--note", default=None)
+@click.pass_obj
+def approve_proposal(client: UASRClient, proposal_id: str, approver: str, note: str) -> None:
+    """Approve a proposed repair for its source.
+
+    From the next batch on it is applied whenever that batch still proves it.
+    """
+    _echo_json(_run(lambda: client.approve_proposal(proposal_id, approver=approver, note=note)))
+
+
+@cli.command("reject-proposal")
+@click.argument("proposal_id")
+@click.option("--approver", required=True)
+@click.option("--reason", required=True)
+@click.pass_obj
+def reject_proposal(client: UASRClient, proposal_id: str, approver: str, reason: str) -> None:
+    """Reject a pending proposal (its batches stay held)."""
+    _echo_json(_run(lambda: client.reject_proposal(proposal_id, approver=approver, reason=reason)))
+
+
+@cli.command("revoke-proposal")
+@click.argument("proposal_id")
+@click.option("--approver", required=True)
+@click.option("--reason", required=True)
+@click.pass_obj
+def revoke_proposal(client: UASRClient, proposal_id: str, approver: str, reason: str) -> None:
+    """End an approval (the next batch is held and proposed again)."""
+    _echo_json(_run(lambda: client.revoke_proposal(proposal_id, approver=approver, reason=reason)))
 
 
 @cli.command()

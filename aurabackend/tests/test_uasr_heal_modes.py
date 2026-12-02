@@ -106,7 +106,7 @@ def test_duplicate_ids_are_an_alert_not_a_change_in_either_mode(svc):
         assert [a["type"] for a in result.alerts] == ["duplicate"] and result.degraded and not result.healed
 
 
-def test_a_unit_change_in_integer_cents_is_proposed_in_both_modes_and_never_applied(svc):
+def test_an_unapproved_unit_change_in_integer_cents_is_proposed_in_both_modes_and_never_applied(svc):
     sent = demo.vendor_orders(**spec("Thu"))
     for mode in ("auto_heal_proven", "quarantine_only"):
         client, source = seeded(svc, mode)
@@ -311,16 +311,48 @@ def test_an_unreadable_keyring_is_a_503_on_the_key_list_and_a_named_cause_on_a_h
 # ── the whole story ───────────────────────────────────────────────────────────────────────
 
 def test_the_vendor_feed_demo_tells_the_documented_story(svc):
-    out = demo.run_demo("http://uasr.local", transport=svc, quiet=True)
+    import httpx
+
+    class Tap(httpx.BaseTransport):
+        """The service, with every heal response it gave kept, by source."""
+
+        def __init__(self):
+            self.heals = {}
+
+        def handle_request(self, request):
+            response = svc.handle_request(request)
+            if request.url.path.endswith("/uasr/heal"):
+                self.heals.setdefault(json.loads(request.content)["source_id"], []).append(response.json())
+            return response
+
+    tap = Tap()
+    out = demo.run_demo("http://uasr.local", transport=tap, quiet=True)
     q, a = "quarantine_only", "auto_heal_proven"
     assert out["Mon"][q]["clean"] == out["Mon"][a]["clean"] == 120
     assert (out["Tue"][a]["clean"], out["Tue"][a]["held"]) == (116, 4)
     assert (out["Tue"][q]["clean"], out["Tue"][q]["held"]) == (0, 120)
     assert out["Tue"][a]["applied"] == ["rename(amount)", "retype(qty)"] and out["Tue"][q]["proposed"] == out["Tue"][a]["applied"]
     assert out["Wed"][a]["clean"] == 120 and out["Wed"][a]["alerts"] == ["duplicate"] and out["Wed"][q]["held"] == 120
-    for mode in (a, q):  # integer cents are proposed, never applied, in either mode
+    for mode in (a, q):  # the first day of integer cents is held as sent and proposed, never applied, in either mode
         assert (out["Thu"][mode]["clean"], out["Thu"][mode]["held"]) == (0, 2000)
         assert out["Thu"][mode]["applied"] == [] and out["Thu"][mode]["proposed"] == ["rescale(amount)"]
-    assert all(m["receipt_trusted"] for day in ("Mon", "Tue", "Wed", "Thu") for m in out[day].values())
+    # a person approves the proposal of the auto_heal_proven source, and only that one...
+    assert len(out["proposals"]) == 1, out["proposals"]
+    approval = out["proposals"][0]
+    assert approval["status"] == "approved" and approval["decided_by"] == demo.APPROVER
+    assert approval["source_id"] == out["sources"][a] and approval["repair"]["type"] == "rescale"
+    # ...so Friday's cents are the dollars there, to the cent and under that approval...
+    friday = tap.heals[out["sources"][a]][-1]
+    assert (out["Fri"][a]["clean"], out["Fri"][a]["held"]) == (2000, 0)
+    assert out["Fri"][a]["applied"] == ["rescale(amount)"] and out["Fri"][a]["proposed"] == []
+    assert friday["rows"] == demo.vendor_orders(**{**spec("Fri"), "cents": False})
+    assert [r["proof"]["approval"]["proposal_id"] for r in friday["repairs"]] == [approval["id"]]
+    # ...and held as sent in the quarantine_only mode, where the proposal stays proposed
+    held = tap.heals[out["sources"][q]][-1]
+    assert (out["Fri"][q]["clean"], out["Fri"][q]["held"]) == (0, 2000)
+    assert out["Fri"][q]["applied"] == [] and out["Fri"][q]["proposed"] == ["rescale(amount)"]
+    assert [h["row"] for h in held["quarantined_rows"]] == demo.vendor_orders(**spec("Fri"))
+    assert [(p["status"], p["times_seen"]) for p in held["proposed_repairs"]] == [("pending", 2)]
+    assert all(m["receipt_trusted"] for day in ("Mon", "Tue", "Wed", "Thu", "Fri") for m in out[day].values())
     assert not out["tamper"]["trusted"] and out["tamper"]["problems"]
     assert out["keys"] and out["keys"][0]["status"] in ("active", "retired")
