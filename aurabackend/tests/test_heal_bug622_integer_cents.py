@@ -190,6 +190,28 @@ async def test_an_exchange_rate_near_one_never_gets_its_rows_returned(rate, seed
     assert all(q["row"] == sent[q["index"]] for q in out["quarantined_rows"]) and len(out["quarantined_rows"]) == 80
 
 
+def _heights(n: int, seed: int) -> list:
+    """A measurement recorded to one decimal, wide enough that a 5% factor hides in it."""
+    rnd = random.Random(seed)
+    return [round(rnd.gauss(2800.0, 392.0), 1) for _ in range(n)]
+
+
+@pytest.mark.parametrize("factor, proposed", [(10, True), (1000, False)])
+async def test_the_exact_restore_is_evidence_only_past_the_columns_precision(factor, proposed):
+    # A one-decimal height sent x10 is whole numbers, and any rate rounded to whole units gives those too, so the
+    # repair is proposed. Sent x1000 each value must be a multiple of 100 to restore at one decimal, which such a
+    # rate misses 99 times in 100: the restore is evidence there, and the repair is applied.
+    truth = _heights(184, 178)
+    sent = _rows([int(round(h * factor)) for h in truth], 1000)  # whole numbers, as an integer column writes them
+    out = await _heal(900, sent, baseline=_heights(900, 100))
+    if proposed:
+        assert out["rows"] == [] and out["repairs"] == [] and out["healed"] is False
+        assert [p["proof"]["factor"] for p in out["proposed_repairs"]] == [10.0]
+    else:
+        assert out["healed"] is True, out.get("reason")
+        assert [r["amount"] for r in out["rows"]] == truth and out["proposed_repairs"] == []
+
+
 async def test_a_small_cents_batch_is_held_with_the_reason_because_the_scale_is_not_pinned():
     # 120 rows of a wide lognormal column cannot tell x100 from x80 or x125: the factors fit alike.
     sent = _rows([_cents(a) for a in _amounts(120, 5)], 1000)

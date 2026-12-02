@@ -1004,20 +1004,20 @@ def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> 
 
     Integer cents of a two-decimal amount carry no digit the amount does not: every whole number restores to a valid
     amount whatever the factor behind it, so "every value restores exactly" proves nothing about them, and a
-    conversion by an exchange rate rounded to whole units gives whole numbers just the same. A float product such
-    as 1998.9999999999998 is different: only the true factor restores it. The batch is in whole units when some value
-    restores only through ``_restore_scaled_decimal`` (a whole number the float product of its quotient misses), or
-    when none is written to more places than a restored amount would be recorded to once scaled (a float column whose
-    cents happen to multiply out exactly is the same data as the integers).
+    conversion by an exchange rate rounded to whole units gives whole numbers just the same. That holds while the
+    power is no more than the column's decimals, and the batch is written to no more places than a restored amount
+    would be recorded to once scaled: cents of a two-decimal amount (power 2), tenths of a one-decimal height
+    (power 1), a whole float such as 8555.0 (how a float64 column writes cents) or a float column whose cents happen to
+    multiply out exactly, which is the same data as the integers. A float product such as 1998.9999999999998 is
+    different: only the true factor restores it. Past the column's precision (a one-decimal height sent x1000) a
+    restored value must be a multiple of 10**(power - decimals), which a rate rounded to whole units misses, so the
+    exact restore is evidence there.
     """
-    if dist.decimals is None:
+    if dist.decimals is None or not 0 < power <= dist.decimals:
         return False
-    if power > 0 and dist.decimals > 0:
-        allowed = max(dist.decimals - power, 0)
-        # a whole float (8555.0, how a float64 column writes cents) has no places; _decimal_places counts its ".0"
-        if all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values):
-            return True
-    return any(_restore_scaled(v, power) is None and _restore_scaled_decimal(v, power) is not None for v in values)
+    allowed = dist.decimals - power
+    # a whole float (8555.0) has no places; _decimal_places counts its ".0"
+    return all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values)
 
 
 def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[Optional[int], Dict[str, Any]]:
