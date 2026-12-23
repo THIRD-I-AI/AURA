@@ -5927,3 +5927,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-650: Three of the four checks of the lending example run out of time, so its certificate says they did not pass
+- **Status:** fixed (this PR)
+- **Found by:** timing all five examples before the front page called them "ready to run", 2026-12-23.
+- **Severity:** medium (a certificate that understates its evidence, after a wait of about two minutes)
+- **Root cause:** `run_refuters` in `counterfactual_service/engine.py` makes one baseline estimate, and each DoWhy refuter repeats it 100 times and reads only its value. When the DAG has effect modifiers (columns that act on the outcome alone, here `income` and `dti`), DoWhy also splits the data into up to 25 groups and estimates each one, in every repetition. That took about 40 s per refuter against a limit of 30 s.
+- **Failure scenario:** run the lending example, or an audit through the API whose DAG has a column with an arrow to the outcome only. After about two minutes the placebo, data-subset and random-common-cause checks read "timeout after 30.0s" and count as not passed.
+- **Fix:** the baseline is told not to estimate the groups (`need_conditional_estimates=False`). `tests/test_counterfactual_refuter_speed.py` fails on the old code with that very timeout.
+- **Measured:** the four checks together, old and new: lending 123 s and 11 s, healthcare 44 s and 14 s, insurance 42 s and 14 s, hiring 26 s and 12 s, COMPAS 12 s and 13 s (it has no effect modifiers). Without a time limit both versions give the same values (largest difference 4e-12) and the same passes.
