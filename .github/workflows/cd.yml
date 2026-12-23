@@ -4,9 +4,21 @@ on:
   push:
     branches:
       - main
+    # A change that is only documentation builds no image and redeploys nothing (a tag push ignores path filters).
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - LICENSE
     tags:
       - 'v*'
   workflow_dispatch:
+
+# One build of a ref at a time, in order: two runs racing could end with :latest pointing at the older commit.
+# A run in progress is never cancelled (a half-pushed set of images is worse than a slow one); only the newest
+# run that is still waiting is kept.
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
