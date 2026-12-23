@@ -54,7 +54,7 @@ export function MapStep({ columns, mapping, errors, notes = {}, onChange }: {
               className={cn(
                 'py-1 px-3 rounded-none cursor-pointer border',
                 mapping.confounders.includes(c)
-                  ? 'border-signal bg-brand text-[var(--text-on-accent)]'
+                  ? 'border-primary bg-brand text-[var(--text-on-accent)]'
                   : 'border-border bg-transparent text-text-secondary',
               )}>
               {c}

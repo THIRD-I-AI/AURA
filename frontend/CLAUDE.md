@@ -28,8 +28,7 @@ shadcn/ui + Tailwind v4. This is non-negotiable — do not hand-roll inline
   sentence-case labels, tonal grounds instead of hairline rules, blue accent,
   mono ONLY for hashes, code and numbers. Long pages call `useDocumentScroll()`
   because the app shell fixes `html/body/#root` at `overflow: hidden`.
-- **The Workbench** keeps the dense terminal-authority rules below until its own
-  pass lands.
+- **The Workbench** keeps the dense terminal-authority rules below.
 
 ## Rules
 
@@ -43,7 +42,8 @@ shadcn/ui + Tailwind v4. This is non-negotiable — do not hand-roll inline
    - Borders: `border border-border-hairline` `border-border-subtle` `border-border-strong`
    - Accents: `text-primary`/`bg-primary` (blue accent), `text-signal` / `bg-signal` (green, status only), `text-warn` `text-danger` `text-info`
    - Type: `font-mono` (JetBrains Mono) for data/labels, `font-display` for headings
-   - Sharp corners (`rounded-none`) is the house style; mono, dense, green-signal.
+   - Sizes: only `text-2xs` (11 px, the smallest allowed) to `text-3xl`; never `text-[..px]`
+   - Sharp corners (`rounded-none`) is the house style; mono and dense.
 3. **`cn()` for conditionals** — `cn('base', active && 'bg-selected text-text-primary')`.
 4. **Dark-first, token-driven.** Never use Tailwind's `dark:` variant — theming is
    `[data-theme]`-driven through the tokens (already handled). Don't add raw hex.
@@ -55,7 +55,7 @@ shadcn/ui + Tailwind v4. This is non-negotiable — do not hand-roll inline
 ## Verify before pushing (from `frontend/`)
 
 ```sh
-npx tsc --noEmit && npx eslint src --max-warnings 0 && npx vitest run
+npm run build && npx eslint src --max-warnings 0 && npx vitest run   # build is the typecheck
 ```
 
 ## Workbench native panels

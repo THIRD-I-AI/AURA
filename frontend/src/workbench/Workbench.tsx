@@ -421,11 +421,11 @@ function WorkbenchInner() {
         {/* main */}
         <main id="wb-main" tabIndex={-1} className="aw-main flex-1 min-w-0 flex flex-col gap-4 overflow-y-auto pt-6 pb-7 px-[26px]">
           <div className="flex flex-col gap-1.5">
-            <div className="aw-mono text-[11px] text-[var(--text3)] flex items-center gap-1.5">
+            <div className="aw-mono text-2xs text-[var(--text3)] flex items-center gap-1.5">
               <span>{getCurrentWorkspaceId()}</span><span aria-hidden="true">/</span><span className="text-[var(--text2)]">{nav}</span>
             </div>
             <div className="flex items-center gap-3.5">
-              <div className="aw-display font-semibold text-[22px]">{nav}</div>
+              <div className="aw-display font-semibold text-2xl">{nav}</div>
               <div className="aw-chip flex items-center gap-1.5 tracking-[0.08em]" role="status" aria-live="polite" aria-atomic="true" aria-label={`System status: ${systemStatus.label}`} style={{ fontWeight: 600, color: statusColor, background: statusBg, border: `1px solid ${systemStatus.tone === 'ok' ? 'var(--accent-bd)' : statusColor}` }}><span aria-hidden="true" className="w-[5px] h-[5px] rounded-full animate-[awpulse_2.4s_infinite]" style={{ background: statusColor }} />{systemStatus.label}</div>
             </div>
           </div>
@@ -462,8 +462,8 @@ function WorkbenchInner() {
 
           {showStub && (
             <div className="bg-[var(--surface)] border border-dashed border-[var(--border)] rounded-none p-9 flex flex-col items-center gap-2.5 text-center" data-testid="wb-stub">
-              <div className="aw-display font-semibold text-[13px]">{nav}</div>
-              <div className="text-[12.5px] text-[var(--text2)] max-w-[460px] leading-[1.6]">This module has no panel yet. Nothing is being shown for it — no data is implied.</div>
+              <div className="aw-display font-semibold text-sm">{nav}</div>
+              <div className="text-sm text-[var(--text2)] max-w-[460px] leading-[1.6]">This module has no panel yet. Nothing is being shown for it — no data is implied.</div>
             </div>
           )}
           </motion.div>
