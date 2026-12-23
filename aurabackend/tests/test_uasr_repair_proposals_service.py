@@ -9,10 +9,13 @@ import os
 import sys
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy import update
 from starlette.requests import Request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -83,9 +86,15 @@ async def _file(tenant: str | None = "acme", *, column: str = "amount") -> tuple
         return row.id, source
 
 
+async def _raise_again(source: str) -> None:
+    """The next batch of ``source`` that needs the same repair and is held."""
+    async with get_session_factory()() as db:
+        await repair_proposals.record(db, source, [_repair()], rows_held=10, batch_id="b2", recovery_id="r2")
+
+
 async def _decide(action: str, proposal_id: str, user: dict | None, who: str = "someone-else@victim.test"):
     fn = {"approve": service.approve_proposal, "reject": service.reject_proposal, "revoke": service.revoke_proposal}[action]
-    body = (service.ApprovalRequest(approver=who) if action == "approve"
+    body = (service.ProposalApprovalRequest(approver=who) if action == "approve"
             else service.RejectionRequest(approver=who, reason="because"))
     async with get_session_factory()() as db:
         return await fn(proposal_id, body, _request(user), db=db)
@@ -146,6 +155,25 @@ async def test_only_approved_repairs_are_authorizations():
     await _decide("revoke", pid, ACME)
     async with get_session_factory()() as db:
         assert await repair_proposals.approvals(db, source) == {}
+
+
+@pytest.mark.parametrize("state", ["no proposal", "pending", "approved", "lapsed"])
+async def test_reading_the_approvals_leaves_the_database_writable(state):
+    # Every drifted heal reads them, on a session it keeps open while it proves the repairs and the canary writes its
+    # watches on another. A write left uncommitted here held SQLite's one write lock for the whole heal, so a rollback
+    # could not be persisted and the heal answered 503 (BUG-347's class).
+    source = f"acme::src_{uuid.uuid4().hex[:6]}"
+    if state != "no proposal":
+        pid, source = await _file()
+        if state != "pending":
+            await _decide("approve", pid, ACME)
+        if state == "lapsed":
+            await _lapse(pid)
+    async with get_session_factory()() as heal:
+        await repair_proposals.approvals(heal, source)
+        async with get_session_factory()() as canary:
+            await asyncio.wait_for(repair_proposals.record(
+                canary, f"acme::other_{uuid.uuid4().hex[:6]}", [_repair()], rows_held=1, batch_id="b", recovery_id="r"), 3)
 
 
 # ── who may decide, and who is recorded ──────────────────────────────────────────────────
@@ -211,6 +239,82 @@ async def test_unknown_id_is_404_and_only_the_states_that_allow_a_decision_accep
     rejected, _ = await _file()
     await _decide("reject", rejected, ACME)
     assert (await _decide("approve", rejected, ACME))["status"] == "approved"  # and so can a rejected one
+
+
+# ── an approval lapses ──────────────────────────────────────────────────────────────────
+
+async def _lapse(proposal_id: str, days: int = 1) -> None:
+    async with get_session_factory()() as db:
+        await db.execute(update(RepairProposal).where(RepairProposal.id == proposal_id).values(
+            expires_at=datetime.now(timezone.utc) - timedelta(days=days)))
+        await db.commit()
+
+
+async def test_an_approval_has_an_expiry_and_a_lapsed_one_authorizes_nothing_until_it_is_renewed():
+    pid, source = await _file()
+    out = await _decide("approve", pid, ACME)
+    expires = datetime.fromisoformat(out["proposal"]["expires_at"])
+    assert timedelta(days=89) < expires - datetime.now(timezone.utc).replace(tzinfo=None) < timedelta(days=91)  # a quarter by default
+    async with get_session_factory()() as db:
+        assert list(await repair_proposals.approvals(db, source)) == [("rescale", "amount", "100.0")]
+
+    await _lapse(pid)
+    async with get_session_factory()() as db:
+        assert await repair_proposals.approvals(db, source) == {}
+    assert (await _row(pid)).status == "expired"
+    with pytest.raises(HTTPException) as exc:  # a lapsed approval cannot be revoked: there is nothing to end
+        await _decide("revoke", pid, ACME)
+    assert exc.value.status_code == 409
+
+    renewed = await _decide("approve", pid, ACME)
+    assert renewed["proposal"]["status"] == "approved"
+    async with get_session_factory()() as db:
+        assert list(await repair_proposals.approvals(db, source)) == [("rescale", "amount", "100.0")]
+
+
+async def test_a_batch_that_needs_a_lapsed_approval_puts_the_proposal_back_to_pending():
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    await _lapse(pid)
+    async with get_session_factory()() as db:
+        await repair_proposals.approvals(db, source)
+    assert (await _row(pid)).status == "expired"  # no batch has needed it since, so nobody is asked anything
+
+    await _raise_again(source)
+    row = await _row(pid)
+    assert row.status == "pending" and row.times_seen == 2
+    assert row.decided_by == "ops@acme.test" and row.expires_at is not None  # it still says whose approval lapsed, and when
+    assert (await _decide("reject", pid, ACME))["status"] == "rejected"  # and a person can now refuse it, not only renew it
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "revoke"])
+async def test_a_batch_never_touches_a_decision_a_person_made(decision):
+    pid, source = await _file()
+    if decision == "revoke":
+        await _decide("approve", pid, ACME)
+    decided = (await _decide(decision, pid, ACME))["proposal"]["status"]
+    await _raise_again(source)
+    assert (await _row(pid)).status == decided
+
+
+async def test_the_expiry_is_bounded_and_a_rejection_or_a_revocation_clears_it():
+    for days in (0, -1, 366):
+        with pytest.raises(ValidationError):
+            service.ProposalApprovalRequest(approver="x", expires_in_days=days)
+    assert service.ProposalApprovalRequest(approver="x", expires_in_days=365).expires_in_days == 365
+    pid, _ = await _file()
+    await _decide("approve", pid, ACME)
+    assert (await _decide("revoke", pid, ACME))["proposal"]["expires_at"] is None
+    other, _ = await _file()
+    assert (await _decide("reject", other, ACME))["proposal"]["expires_at"] is None
+
+
+async def test_the_expiry_is_in_the_audit_ledger_record():
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    own = source.split("::", 1)[1]
+    [record] = [r for r in await L.subject_history("acme", own) if r.kind == repair_proposals.KIND_DECISION]
+    assert record.payload["expires_at"] is not None
 
 
 # ── the audit ledger ────────────────────────────────────────────────────────────────────

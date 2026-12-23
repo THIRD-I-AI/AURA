@@ -179,7 +179,8 @@ class RepairProposal(Base):
     # What pins the repair down beyond its column: the factor, as ``repair_canary.repair_signature`` writes it.
     param: Mapped[str] = mapped_column(String(64), nullable=False)
     proof: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
-    # pending | approved | rejected | revoked
+    # pending | approved | rejected | revoked | expired (an approval lapses: the feed's unit and currency are vouched for
+    # for a while, not for ever; the next batch that needs the repair makes the proposal pending again)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     times_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rows_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -190,6 +191,7 @@ class RepairProposal(Base):
     decided_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     decision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
 
 
 class DistributionSnapshot(Base):

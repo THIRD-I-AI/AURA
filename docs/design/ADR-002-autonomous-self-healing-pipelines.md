@@ -245,8 +245,18 @@ adds what to do next, because a held batch that nobody is told about heals nothi
   guess what the person has now said. The canary watches the repair like any other, and one it rolled back stays
   blocked until an operator clears it, approval or not. A feed that returns to dollars needs nothing (a batch that
   fits the baseline is untouched); one that moves to something else is a new proposal.
-- **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, the repair,
-  a digest of the note) and the decision is not made if the ledger cannot record it in time. The receipt of every batch
+- **It lapses, and it warns.** An approval vouches that the feed is in this unit and this currency, which no batch
+  can check: a conversion rate near the factor looks the same, and nothing in a batch notices when a feed switches
+  to one. So the approval expires (90 days unless the person grants 1 to 365; the next batch that needs a lapsed one is
+  held and puts the proposal back to `pending`, so runs count it and the list shows it like a new one, and a person
+  approves once more) and revoking is one call. The mean test the
+  approval waives is not forgotten: every batch applied under it records `proof.mean_z`, and one past the test's own
+  limit (3 standard errors from the baseline's mean, the batches only the approval lets through) is applied with an
+  `approval_mean_shift` alert, which leaves the run DEGRADED and says to confirm the feed and renew or revoke.
+  Nothing statistical can promise more: at small batch sizes a rate near 1 stays invisible, which is why a person
+  approves only after the vendor confirms the unit and currency.
+- **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, until when,
+  the repair, a digest of the note) and the decision is not made if the ledger cannot record it in time. The receipt of every batch
   the approval applied names it in `repairs[].proof.approval`.
 - **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
   (`heal.proposals`, and `proposed_repairs` per source), in the stream's metrics, through the gateway

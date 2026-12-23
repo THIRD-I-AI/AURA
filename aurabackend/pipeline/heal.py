@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import httpx
 
 from pipeline.models import PipelineHealSummary, SourceHealSummary
+from pipeline.proposals import approved_ids
 from shared.sql_identifiers import quote_identifier as _q
 
 logger = logging.getLogger("aura.pipeline.heal")
@@ -44,6 +45,9 @@ PAGE_MAX_ROWS = 2000
 PAGE_MAX_CELLS = 200_000
 _TIMEOUT_SECONDS = 120.0
 _MAX_ALERTS_KEPT = 50
+# A wide table whose every column changed units raises a proposal per column (UASR files up
+# to 100 for one batch); the run record keeps this many per source, each still current.
+_MAX_PROPOSALS_KEPT = 50
 
 QUARANTINE_STAGE = "__aura_quarantine_stage"
 # The private row id a run gives each source row while it heals the table. DuckDB's
@@ -142,11 +146,14 @@ class RunHealer:
         return f"{self.kind}:{_safe(self.pipeline_id)}:{source}"
 
     def summary(self) -> PipelineHealSummary:
+        pending = {_proposal_key(p, s.source_id) for s in self.sources
+                   for p in s.proposed_repairs if p.get("status") == "pending"}
         return PipelineHealSummary(
             sources=self.sources,
             rows_quarantined=self.quarantined,
             repairs=sum(len(s.repairs) for s in self.sources),
             alerts=sum(len(s.alerts) for s in self.sources),
+            proposals=len(pending),
             quarantine_table=self.quarantine_table,
         )
 
@@ -280,6 +287,11 @@ class RunHealer:
         for a in out.get("alerts") or []:
             if len(summary.alerts) < _MAX_ALERTS_KEPT:
                 summary.alerts.append(a)
+        _merge_proposals(summary.proposed_repairs, out.get("proposed_repairs"))
+        approved = approved_ids(out.get("repairs"))
+        for i, p in enumerate(summary.proposed_repairs):
+            if p.get("proposal_id") in approved and p.get("status") != "approved":
+                summary.proposed_repairs[i] = {**p, "status": "approved"}  # an earlier page raised it; this one ran under it
         if out.get("degraded"):
             self._uasr_degraded = True
 
@@ -451,6 +463,40 @@ def _page_table(table: str, k: int) -> str:
 
 def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", str(name)) or "pipeline"
+
+
+def _proposal_key(p: Dict[str, Any], source_id: str = "") -> Tuple[Any, ...]:
+    """What makes two entries one proposal: its id, or, for an entry that carries none, the
+    repair itself on ``source_id`` (ids are unique across sources, a bare repair is not)."""
+    if p.get("proposal_id"):
+        return ("id", p["proposal_id"])
+    proof = p.get("proof")
+    return ("repair", source_id, p.get("type"), p.get("column"),
+            proof.get("factor") if isinstance(proof, dict) else None)
+
+
+def _merge_proposals(kept: List[Dict[str, Any]], page: Any) -> None:
+    """Fold one page's ``proposed_repairs`` into the source's list.
+
+    A later entry replaces an earlier one for the same proposal: a person can approve or
+    reject it while the run is still paging, and the summary must say where it ended, not
+    where it started. Past ``_MAX_PROPOSALS_KEPT`` a new proposal is dropped, a kept one
+    still updates. ``_check_answer`` guards what row handling needs; this field only reports
+    a fix, so a malformed entry is skipped instead of failing a load whose rows are all
+    accounted for.
+    """
+    if not isinstance(page, list) or not page:
+        return
+    at = {_proposal_key(p): i for i, p in enumerate(kept)}
+    for p in page:
+        if not isinstance(p, dict):
+            continue
+        key = _proposal_key(p)
+        if key in at:
+            kept[at[key]] = p
+        elif len(kept) < _MAX_PROPOSALS_KEPT:
+            at[key] = len(kept)
+            kept.append(p)
 
 
 def _check_answer(out: Dict[str, Any], sent: int, source: str) -> Set[int]:

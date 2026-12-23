@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 vi.mock('../../services/api', () => ({
@@ -19,6 +19,7 @@ vi.mock('../../services/api', () => ({
     save: vi.fn(),
     remove: vi.fn(),
     getDownloadUrl: vi.fn(),
+    approveRepairProposal: vi.fn(),
   },
 }));
 
@@ -35,7 +36,7 @@ vi.mock('../../components/PipelineMonitor', async () => {
 });
 
 import PipelinesPanel from '../PipelinesPanel';
-import { uploadService } from '../../services/api';
+import { etlService, pipelineService, uploadService } from '../../services/api';
 import { ToastProvider } from '../../contexts/ToastContext';
 
 // PipelinesPanel reads useToast() (BUG-148: unified onto the shared queue),
@@ -241,5 +242,387 @@ describe('PipelinesPanel degraded runs (ADR-002 phase 2b)', () => {
     expect(notice).toHaveTextContent('3 rows could not be verified');
     expect(notice).toHaveTextContent('_aura_quarantine_pipe_1');
     expect(notice).not.toHaveTextContent('alert');
+  });
+});
+
+// ADR-002 phase 2c: a repair no batch can prove is held and filed as a proposal. A person
+// approves it once from the run's notice, and later runs apply it automatically. An approval
+// lets UASR rewrite the column on every later batch and is ledger-logged, so (as for a
+// recovery, BUG-143) the first click only arms it and a second, explicit click commits.
+describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
+  const APPROVED = 'Approved for 90 days. The next run applies it.';
+  const VOUCH = 'Confirm that this feed is in plain integer units and one currency. The approval lasts 90 days.';
+
+  const proposal = (id: string, extra: Record<string, unknown> = {}) => ({
+    type: 'rescale', column: 'amount', proof: { factor: 100 }, proposal_id: id,
+    status: 'pending', times_seen: 3, ...extra,
+  });
+  const source = (name: string, proposedRepairs: unknown[]) => ({
+    source: name, mode: 'healed', rows_in: 10, rows_out: 10, rows_quarantined: 0, alerts: [],
+    proposed_repairs: proposedRepairs,
+  });
+  const healFor = (sources: unknown[], extra: Record<string, unknown> = {}) => ({
+    sources, rows_quarantined: 0, repairs: 0, alerts: 0, proposals: 0, quarantine_table: null, ...extra,
+  });
+  // What ApiClient throws for a non-2xx answer: an Error carrying the HTTP status.
+  const httpError = (status: number, message = 'raw upstream detail') =>
+    Object.assign(new Error(message), { status });
+  const approveMock = () => vi.mocked(pipelineService.approveRepairProposal);
+
+  // The person's clicks: arm the approval, then confirm it (or cancel it).
+  const arm = (id: string) => fireEvent.click(screen.getByTestId(`approve-proposal-${id}`));
+  const confirm = (id: string) => fireEvent.click(screen.getByTestId(`confirm-approve-proposal-${id}`));
+  const cancel = (id: string) => fireEvent.click(screen.getByTestId(`cancel-approve-proposal-${id}`));
+  const approve = (id: string) => { arm(id); confirm(id); };
+
+  // Runs a generated pipeline whose run summary carries ``heal``, leaving its result card up.
+  async function showRunWithHeal(heal: Record<string, unknown>, status = 'degraded') {
+    vi.mocked(pipelineService.generate).mockResolvedValue({
+      status: 'success',
+      pipeline: {
+        name: 'p', source: { type: 'file', file_name: 'a.csv' }, steps: [], sink: { type: 'file', format: 'csv' },
+      },
+    });
+    vi.mocked(pipelineService.executeAsync).mockResolvedValue({ status: 'success', run_id: 'run_1', topic: 't' });
+    monitor.result = {
+      run_id: 'run_1', pipeline_id: 'pipe_1', status, rows_read: 10, rows_written: 10,
+      columns_in: ['amount'], columns_out: ['amount'], steps_executed: 0, steps_skipped: 0, duration_ms: 5, heal,
+    };
+    renderPanel();
+    fireEvent.change(await screen.findByPlaceholderText(/Read products\.csv/), { target: { value: 'x' } });
+    fireEvent.click(screen.getByText('Generate Pipeline'));
+    fireEvent.click(await screen.findByText('Execute Pipeline'));
+  }
+
+  const onePending = () => healFor([source('orders', [proposal('ab12cd34')])], { proposals: 1 });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    monitor.result = null;
+    vi.mocked(uploadService.getUploadedFiles).mockResolvedValue([]);
+    approveMock().mockReset();
+  });
+
+  it('lists each pending proposal once, with a button that approves it by id', async () => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    // No quarantined rows and no alerts: the proposals alone raise the notice. 'ab12cd34' is
+    // reported by both sources and must be listed once.
+    await showRunWithHeal(healFor([
+      source('orders', [proposal('ab12cd34')]),
+      source('refunds', [proposal('ab12cd34'), proposal('ef56ab78', { column: 'tax', proof: { factor: 1000 } })]),
+    ], { proposals: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('Column amount changed units by a factor of 100: restoring it is proposed, not applied.');
+    expect(notice).toHaveTextContent('Column tax changed units by a factor of 1000: restoring it is proposed, not applied.');
+    expect(notice).not.toHaveTextContent('quarantine');
+    expect(notice).not.toHaveTextContent('data-quality alert');
+    expect(within(notice).getAllByRole('button')).toHaveLength(2);
+    expect(screen.getByTestId('approve-proposal-ef56ab78')).toHaveAccessibleName('Approve the repair for column tax');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve the repair for column amount' }));
+    confirm('ab12cd34');
+
+    expect(approveMock()).toHaveBeenCalledExactlyOnceWith('ab12cd34', 90);
+    expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
+    // Approving one proposal leaves the other waiting.
+    expect(screen.getByTestId('approve-proposal-ef56ab78')).toBeEnabled();
+  });
+
+  it('arms on the first click and sends nothing until Confirm approve', async () => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+
+    arm('ab12cd34');
+
+    const group = within(notice).getByRole('group', { name: 'Confirm approval of the repair for column amount' });
+    expect(group).toHaveTextContent(VOUCH);
+    expect(within(group).getAllByRole('button').map(b => b.textContent)).toEqual(['Confirm approve', 'Cancel']);
+    expect(screen.getByTestId('confirm-approve-proposal-ab12cd34')).toHaveFocus();
+    // The Approve button is not shown a second time while the confirmation is up.
+    expect(screen.queryByTestId('approve-proposal-ab12cd34')).not.toBeInTheDocument();
+    expect(approveMock()).not.toHaveBeenCalled();
+
+    confirm('ab12cd34');
+
+    expect(approveMock()).toHaveBeenCalledExactlyOnceWith('ab12cd34', 90);
+    expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
+  });
+
+  it('sends nothing when the confirmation is cancelled, and restores the Approve button', async () => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+
+    arm('ab12cd34');
+    cancel('ab12cd34');
+
+    expect(within(notice).queryByRole('group')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('confirm-approve-proposal-ab12cd34')).not.toBeInTheDocument();
+    expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
+    expect(approveMock()).not.toHaveBeenCalled();
+
+    // Cancelling leaves the row working: it can be armed and confirmed afterwards.
+    approve('ab12cd34');
+    expect(approveMock()).toHaveBeenCalledExactlyOnceWith('ab12cd34', 90);
+    expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
+  });
+
+  it('names each confirmation after its own column, and arming one leaves the others alone', async () => {
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('ab12cd34'),
+      proposal('ef56ab78', { column: 'tax', proof: { factor: 1000 } }),
+    ])], { proposals: 2 }));
+    const notice = await screen.findByTestId('heal-notice');
+
+    arm('ef56ab78');
+
+    expect(within(notice).getByRole('group', { name: 'Confirm approval of the repair for column tax' })).toBeInTheDocument();
+    expect(within(notice).queryByRole('group', { name: 'Confirm approval of the repair for column amount' })).not.toBeInTheDocument();
+    expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
+
+    arm('ab12cd34');
+
+    expect(within(notice).getAllByRole('group').map(g => g.getAttribute('aria-label'))).toEqual([
+      'Confirm approval of the repair for column amount',
+      'Confirm approval of the repair for column tax',
+    ]);
+    expect(approveMock()).not.toHaveBeenCalled();
+  });
+
+  it('replaces the button with a confirmation once the approval is recorded', async () => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+
+    approve('ab12cd34');
+
+    expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
+    expect(screen.queryByTestId('approve-proposal-ab12cd34')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('confirm-approve-proposal-ab12cd34')).not.toBeInTheDocument();
+    expect(within(notice).queryByRole('group')).not.toBeInTheDocument();
+    expect(within(notice).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('disables the confirmation while the approval is in flight, so it cannot be sent twice', async () => {
+    let settle: (answer: { status: string; proposal: Record<string, unknown> }) => void = () => {};
+    approveMock().mockImplementation(() => new Promise(resolve => { settle = resolve; }));
+    await showRunWithHeal(onePending());
+    await screen.findByTestId('heal-notice');
+    arm('ab12cd34');
+    const button = screen.getByTestId('confirm-approve-proposal-ab12cd34');
+
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(button).toHaveTextContent('Approving…');
+    expect(screen.getByTestId('cancel-approve-proposal-ab12cd34')).toBeDisabled();
+    expect(screen.queryByTestId('approve-proposal-ab12cd34')).not.toBeInTheDocument();
+    fireEvent.click(button);
+    expect(approveMock()).toHaveBeenCalledTimes(1);
+
+    settle({ status: 'approved', proposal: {} });
+    expect(await screen.findByText(APPROVED)).toBeInTheDocument();
+  });
+
+  it.each([
+    [409, 'already decided'],
+    [503, 'could not be recorded'],
+    [500, 'Could not approve the repair'],
+  ])('explains a %i, keeps the button, and does not claim an approval', async (status, wording) => {
+    approveMock().mockRejectedValue(httpError(status));
+    await showRunWithHeal(onePending());
+    await screen.findByTestId('heal-notice');
+
+    approve('ab12cd34');
+
+    const alert = await within(screen.getByTestId('heal-notice')).findByRole('alert');
+    expect(alert).toHaveTextContent(wording);
+    // The server's own wording can carry internals; the notice says it in its own words.
+    expect(alert).not.toHaveTextContent('raw upstream detail');
+    // Back to the Approve button, disarmed: a retry is a fresh, deliberate two-click approval.
+    expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
+    expect(screen.queryByTestId('confirm-approve-proposal-ab12cd34')).not.toBeInTheDocument();
+    expect(screen.queryByText(APPROVED)).not.toBeInTheDocument();
+  });
+
+  it('gives the generic message when the failure carries no HTTP status', async () => {
+    approveMock().mockRejectedValue(new Error('Network error - backend may be offline'));
+    await showRunWithHeal(onePending());
+    await screen.findByTestId('heal-notice');
+
+    approve('ab12cd34');
+
+    const alert = await within(screen.getByTestId('heal-notice')).findByRole('alert');
+    expect(alert).toHaveTextContent('Could not approve the repair');
+    expect(alert).not.toHaveTextContent('backend may be offline');
+  });
+
+  it('lets the person retry after a failure, and clears the error on success', async () => {
+    approveMock()
+      .mockRejectedValueOnce(httpError(503))
+      .mockResolvedValueOnce({ status: 'approved', proposal: {} });
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+
+    approve('ab12cd34');
+    await within(notice).findByRole('alert');
+    arm('ab12cd34');
+    // A new attempt clears the old error as soon as it starts.
+    expect(within(notice).queryByRole('alert')).not.toBeInTheDocument();
+    confirm('ab12cd34');
+
+    expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
+    expect(within(notice).queryByRole('alert')).not.toBeInTheDocument();
+    expect(approveMock()).toHaveBeenCalledTimes(2);
+  });
+
+  it('adds nothing when the run proposed no repairs', async () => {
+    await showRunWithHeal(healFor([source('orders', [])], { rows_quarantined: 3 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('3 rows could not be verified');
+    expect(notice).not.toHaveTextContent('proposed');
+    expect(within(notice).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('copes with a heal summary that predates proposals', async () => {
+    await showRunWithHeal({
+      sources: [{ source: 'orders', mode: 'healed', rows_in: 10, rows_out: 7, rows_quarantined: 3, alerts: [] }],
+      rows_quarantined: 3, repairs: 0, alerts: 0,
+    });
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('3 rows could not be verified');
+    expect(within(notice).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('shows no notice when nothing was held, flagged or proposed', async () => {
+    await showRunWithHeal(healFor([source('orders', [])]), 'success');
+
+    expect(await screen.findByText('Pipeline Complete')).toBeInTheDocument();
+    expect(screen.queryByTestId('heal-notice')).not.toBeInTheDocument();
+  });
+
+  it('lists only pending proposals: decided or lapsed ones get no button', async () => {
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('aaaa1111'),
+      proposal('bbbb2222', { status: 'approved', decided_by: 'sam', decided_at: '2026-12-01T10:00:00Z' }),
+      proposal('cccc3333', { status: 'rejected' }),
+      proposal('dddd4444', { status: 'revoked' }),
+      proposal('eeee5555', { status: 'expired' }),
+    ])], { proposals: 1 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(within(notice).getAllByRole('button')).toHaveLength(1);
+    expect(screen.getByTestId('approve-proposal-aaaa1111')).toBeInTheDocument();
+    for (const id of ['bbbb2222', 'cccc3333', 'dddd4444', 'eeee5555']) {
+      expect(screen.queryByTestId(`approve-proposal-${id}`)).not.toBeInTheDocument();
+    }
+    expect(notice.textContent?.match(/proposed, not applied/g)).toHaveLength(1);
+  });
+
+  it('offers no button when every proposal is already decided', async () => {
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('bbbb2222', { status: 'approved' }),
+      proposal('cccc3333', { status: 'rejected' }),
+    ])], { rows_quarantined: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('2 rows could not be verified');
+    expect(notice).not.toHaveTextContent('proposed');
+    expect(within(notice).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('offers an approval that lapsed again, and says it lapsed', async () => {
+    // UASR puts a lapsed approval back to pending when a batch needs it.
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('aaaa1111'),
+      proposal('eeee5555', { column: 'tax', decided_by: 'sam', decided_at: '2026-06-03T10:00:00', expires_at: '2026-09-01T10:00:00' }),
+    ])], { proposals: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice.textContent?.match(/An earlier approval lapsed\./g)).toHaveLength(1);
+    expect(notice).toHaveTextContent('Column tax changed units by a factor of 100: restoring it is proposed, not applied. An earlier approval lapsed.');
+
+    approve('eeee5555');
+    await waitFor(() => expect(notice).toHaveTextContent(APPROVED));
+    expect(approveMock()).toHaveBeenCalledExactlyOnceWith('eeee5555', 90);
+  });
+
+  it('words a repair of another type, or without a factor, without inventing detail', async () => {
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('aaaa1111', { proof: {} }),
+      proposal('bbbb2222', { type: 'trim', column: 'sku', proof: undefined }),
+    ])], { proposals: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('Column amount changed units: restoring it is proposed, not applied.');
+    expect(notice).toHaveTextContent('A trim repair for column sku is proposed, not applied.');
+    expect(notice).not.toHaveTextContent('factor');
+  });
+
+  it('words what the person vouches for to fit the repair', async () => {
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('aaaa1111'),
+      proposal('bbbb2222', { type: 'trim', column: 'sku', proof: undefined }),
+    ])], { proposals: 2 }));
+    const notice = await screen.findByTestId('heal-notice');
+
+    arm('aaaa1111');
+    arm('bbbb2222');
+
+    expect(within(notice).getByRole('group', { name: 'Confirm approval of the repair for column amount' })).toHaveTextContent(VOUCH);
+    const other = within(notice).getByRole('group', { name: 'Confirm approval of the repair for column sku' });
+    expect(other).toHaveTextContent('Confirm that this repair is right for this feed. The approval lasts 90 days.');
+    expect(other).not.toHaveTextContent('integer');
+  });
+
+  it('still says so when a pending proposal has no id to approve it by', async () => {
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('aaaa1111'),
+      { type: 'rescale', column: 'tax', proof: { factor: 10 }, status: 'pending' },
+    ])], { proposals: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(within(notice).getAllByRole('button')).toHaveLength(1);
+    expect(notice).toHaveTextContent('1 repair is proposed, not applied, and needs a person\'s decision.');
+  });
+
+  it('never leaves the notice empty when proposals are counted but none can be listed', async () => {
+    await showRunWithHeal(healFor([source('orders', [])], { proposals: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('2 repairs are proposed, not applied, and need a person\'s decision.');
+    expect(within(notice).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('also lists proposals from a visual-builder run', async () => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    (uploadService.getUploadedFiles as ReturnType<typeof vi.fn>).mockResolvedValue([{ filename: 'a.csv' }]);
+    (etlService.previewSource as ReturnType<typeof vi.fn>).mockResolvedValue({
+      table_name: 'a', columns: [{ name: 'amount', type: 'INT' }], row_count: 10, preview: [],
+    });
+    (etlService.execute as ReturnType<typeof vi.fn>).mockResolvedValue({
+      status: 'success', pipeline_name: 'p',
+      source: { file: 'a.csv', row_count: 10, columns: [{ name: 'amount', type: 'INT' }] },
+      output: { row_count: 10, columns: [{ name: 'amount', type: 'INT' }], file: 'a.parquet', format: 'parquet' },
+      transform_sql: 'SELECT 1', transforms_applied: 0, preview: [], execution_time_ms: 5,
+      preview_only: false, heal: onePending(),
+    });
+
+    renderPanel();
+    fireEvent.click(screen.getByText('Visual Builder'));
+    const select = await screen.findByDisplayValue('Select an uploaded file…');
+    await screen.findByRole('option', { name: 'a.csv' });
+    fireEvent.change(select, { target: { value: 'a.csv' } });
+    fireEvent.click(await screen.findByText('Execute Pipeline'));
+    await screen.findByTestId('approve-proposal-ab12cd34');
+
+    approve('ab12cd34');
+
+    expect(approveMock()).toHaveBeenCalledExactlyOnceWith('ab12cd34', 90);
+    expect(await screen.findByText(APPROVED)).toBeInTheDocument();
   });
 });

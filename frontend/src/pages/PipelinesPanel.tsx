@@ -14,6 +14,7 @@ import {
   type PipelineRunResult,
   type PipelineListItem,
   type PipelineHealSummary,
+  type HealProposal,
 } from '../services/api';
 import PipelineMonitor, { type PipelineRunSummary } from '../components/PipelineMonitor';
 import { Button } from '@/components/ui-kit/button';
@@ -1248,23 +1249,159 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
    blocks were near-identical ~70-line JSX structures).
    ================================================================ */
 
-const HealNotice: React.FC<{ heal: PipelineHealSummary }> = ({ heal }) => (
-  <div role="status" data-testid="heal-notice" className="m-4 flex flex-col gap-1 rounded-none border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
-    {heal.rows_quarantined > 0 && (
-      <span>
-        {heal.rows_quarantined.toLocaleString()} row{heal.rows_quarantined !== 1 ? 's' : ''} could not be verified
-        and {heal.rows_quarantined !== 1 ? 'were' : 'was'} held in quarantine, not written to the output
-        {heal.quarantine_table ? <> (table <code className="font-mono">{heal.quarantine_table}</code>)</> : null}.
-      </span>
-    )}
-    {heal.alerts > 0 && (
-      <span>
-        {heal.alerts} data-quality alert{heal.alerts !== 1 ? 's' : ''} raised on this load; the output was written
-        and should be reviewed.
-      </span>
-    )}
-  </div>
-);
+type ApprovableProposal = HealProposal & { proposal_id: string };
+
+/** How long an approval given here holds before the person is asked again. It is sent with the
+ *  approval, so the length the person was told before they vouched is the length they grant. */
+const APPROVAL_DAYS = 90;
+
+// Only a pending proposal is approved from this notice: a decided one needs no button. One whose
+// approval lapsed is pending again (UASR puts it back when a batch needs it).
+function isApprovable(p: HealProposal): p is ApprovableProposal {
+  return p.status === 'pending' && !!p.proposal_id;
+}
+
+/** The proposals a person can still approve, once each: every source that raised a
+ *  proposal reports it, so the same id comes back from several sources. */
+function pendingProposals(heal: PipelineHealSummary): ApprovableProposal[] {
+  const byId = new Map<string, ApprovableProposal>();
+  // The summary reaches the panel from an SSE payload that is cast, not parsed.
+  for (const source of heal.sources ?? []) {
+    for (const p of source.proposed_repairs ?? []) {
+      if (isApprovable(p) && !byId.has(p.proposal_id)) byId.set(p.proposal_id, p);
+    }
+  }
+  return [...byId.values()];
+}
+
+function approveFailureMessage(e: unknown): string {
+  const status = (e as { status?: number } | null)?.status;
+  if (status === 409) return 'This repair proposal was already decided.';
+  // 503: the ledger could not record the decision, or UASR was unreachable. Either way none was made.
+  if (status === 503) return 'The decision could not be recorded, so nothing was approved. Try again.';
+  return 'Could not approve the repair. Try again.';
+}
+
+const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal }) => {
+  // An approval lets UASR rewrite this column on every later batch, and it is ledger-logged, so
+  // as for a recovery (BUG-143) the first click only arms it and a second, explicit click commits.
+  const [phase, setPhase] = useState<'idle' | 'armed' | 'approving' | 'approved'>('idle');
+  const [failure, setFailure] = useState<string | null>(null);
+  const factor = proposal.proof?.factor;
+  const id = proposal.proposal_id;
+  // No batch can tell a unit change from a currency conversion near the factor, so the person
+  // vouches for the feed; the wording of what they vouch for depends on the repair.
+  const vouch = proposal.type === 'rescale'
+    ? 'Confirm that this feed is in plain integer units and one currency.'
+    : 'Confirm that this repair is right for this feed.';
+
+  const arm = () => {
+    setFailure(null);
+    setPhase('armed');
+  };
+  const approve = async () => {
+    setPhase('approving');
+    try {
+      await pipelineService.approveRepairProposal(id, APPROVAL_DAYS);
+      setPhase('approved');
+    } catch (e) {
+      setFailure(approveFailureMessage(e));
+      setPhase('idle');
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <span>
+          {proposal.type === 'rescale' ? (
+            <>Column <code className="font-mono">{proposal.column}</code> changed units{typeof factor === 'number' ? ` by a factor of ${factor}` : ''}: restoring it is proposed, not applied.</>
+          ) : (
+            <>A {proposal.type} repair for column <code className="font-mono">{proposal.column}</code> is proposed, not applied.</>
+          )}
+          {proposal.expires_at ? ' An earlier approval lapsed.' : null}
+        </span>
+        {phase === 'idle' && (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="text-card-foreground"
+            data-testid={`approve-proposal-${id}`}
+            aria-label={`Approve the repair for column ${proposal.column}`}
+            onClick={arm}
+          >
+            Approve
+          </Button>
+        )}
+        {phase === 'approved' && (
+          <span className="font-semibold text-signal">{`Approved for ${APPROVAL_DAYS} days. The next run applies it.`}</span>
+        )}
+      </div>
+      {(phase === 'armed' || phase === 'approving') && (
+        <div
+          role="group"
+          aria-label={`Confirm approval of the repair for column ${proposal.column}`}
+          className="flex flex-wrap items-center gap-2"
+        >
+          <span>{`${vouch} The approval lasts ${APPROVAL_DAYS} days.`}</span>
+          <Button
+            type="button"
+            size="xs"
+            autoFocus
+            data-testid={`confirm-approve-proposal-${id}`}
+            onClick={approve}
+            disabled={phase === 'approving'}
+          >
+            {phase === 'approving' ? 'Approving…' : 'Confirm approve'}
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="text-card-foreground"
+            data-testid={`cancel-approve-proposal-${id}`}
+            onClick={() => setPhase('idle')}
+            disabled={phase === 'approving'}
+          >
+            Cancel
+          </Button>
+        </div>
+      )}
+      {failure && <span role="alert" className="text-danger">{failure}</span>}
+    </div>
+  );
+};
+
+const HealNotice: React.FC<{ heal: PipelineHealSummary }> = ({ heal }) => {
+  const proposals = pendingProposals(heal);
+  // `heal.proposals` also counts a proposal that arrived without an id to approve it by: it still
+  // needs a person, so say so.
+  const unlisted = Math.max(0, (heal.proposals ?? 0) - proposals.length);
+  return (
+    <div role="status" data-testid="heal-notice" className="m-4 flex flex-col gap-1 rounded-none border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
+      {heal.rows_quarantined > 0 && (
+        <span>
+          {heal.rows_quarantined.toLocaleString()} row{heal.rows_quarantined !== 1 ? 's' : ''} could not be verified
+          and {heal.rows_quarantined !== 1 ? 'were' : 'was'} held in quarantine, not written to the output
+          {heal.quarantine_table ? <> (table <code className="font-mono">{heal.quarantine_table}</code>)</> : null}.
+        </span>
+      )}
+      {heal.alerts > 0 && (
+        <span>
+          {heal.alerts} data-quality alert{heal.alerts !== 1 ? 's' : ''} raised on this load; the output was written
+          and should be reviewed.
+        </span>
+      )}
+      {proposals.map(p => <HealProposalRow key={p.proposal_id} proposal={p} />)}
+      {unlisted > 0 && (
+        <span>
+          {unlisted} repair{unlisted !== 1 ? 's are' : ' is'} proposed, not applied, and {unlisted !== 1 ? 'need' : 'needs'} a person's decision.
+        </span>
+      )}
+    </div>
+  );
+};
 
 interface PipelineResultColumn {
   name: string;
@@ -1317,7 +1454,7 @@ const PipelineResultCard: React.FC<PipelineResultCardProps> = ({
       <div className={cn(ERROR_BANNER, 'm-4')}>{error}</div>
     )}
 
-    {heal && (heal.rows_quarantined > 0 || heal.alerts > 0) && <HealNotice heal={heal} />}
+    {heal && (heal.rows_quarantined > 0 || heal.alerts > 0 || (heal.proposals ?? 0) > 0) && <HealNotice heal={heal} />}
 
     {/* Output columns */}
     {columns.length > 0 && (

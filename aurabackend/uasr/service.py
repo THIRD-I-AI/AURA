@@ -651,6 +651,13 @@ class ApprovalRequest(BaseModel):
     note: Optional[str] = None
 
 
+class ProposalApprovalRequest(ApprovalRequest):
+    """A person approving a proposed repair. The approval lapses: it vouches that the feed is in this unit and this
+    currency, which no batch can check (BUG-622), so the person confirms again after ``expires_in_days``."""
+    expires_in_days: int = Field(
+        default=repair_proposals.DEFAULT_EXPIRY_DAYS, ge=1, le=repair_proposals.MAX_EXPIRY_DAYS)
+
+
 class RejectionRequest(BaseModel):
     """S41: a human rejecting a held recovery (escalates it)."""
     approver: str
@@ -783,6 +790,16 @@ async def _file_proposals(db: AsyncSession, batch: BatchPayload, plan: ProvenHea
     return [repair_proposals.as_repair(p) for p in filed]
 
 
+def _alert_reason(plan: ProvenHealPlan) -> str:
+    """Why a heal with alerts and nothing held is not ``healed``. A detection-only fault repairs nothing; the warning
+    an approval raises (``approval_mean_shift``) comes with a repair that WAS applied, and the reason must not say it
+    was not."""
+    details = "; ".join(a["details"] for a in plan.alerts)
+    if any(a.get("type") == "approval_mean_shift" for a in plan.alerts):
+        return "repairs applied, with a warning: " + details
+    return "detection-only fault(s), nothing to repair: " + details
+
+
 def _approved_as_proposed(held: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """``quarantine_only`` held an approved repair as sent: say whose approval it would have run under."""
     out = []
@@ -790,7 +807,8 @@ def _approved_as_proposed(held: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         approval = (repair.get("proof") or {}).get("approval")
         if approval:
             repair = {**repair, "proposal_id": approval.get("proposal_id"), "status": repair_proposals.APPROVED,
-                      "decided_by": approval.get("decided_by"), "decided_at": approval.get("decided_at")}
+                      "decided_by": approval.get("decided_by"), "decided_at": approval.get("decided_at"),
+                      "expires_at": approval.get("expires_at")}
         out.append(repair)
     return out
 
@@ -1228,8 +1246,7 @@ async def _heal_locked(
             None if healed
             else standing_reason if standing_failed
             else "; ".join(plan.unproven) if plan.unproven
-            else "detection-only fault(s), nothing to repair: "
-            + "; ".join(a["details"] for a in plan.alerts) if plan.alerts
+            else _alert_reason(plan) if plan.alerts
             else "quarantine_only: the proven repairs are proposed, none was applied (see proposed_repairs)"
             if proposed
             else "every row was quarantined"
@@ -1593,7 +1610,7 @@ async def list_proposals(
 
 async def _decide_proposal(
     db: AsyncSession, request: Request, proposal_id: str, *, to: str, allowed_from: Tuple[str, ...],
-    who: str, note: Optional[str],
+    who: str, note: Optional[str], expires_at: Optional[datetime] = None,
 ) -> RepairProposal:
     """Move a proposal to ``to`` exactly once and chain the decision into the audit ledger, or raise 404 / 409 / 503.
 
@@ -1605,10 +1622,10 @@ async def _decide_proposal(
     if before is None or not _visible(request, before.source_id):
         raise HTTPException(status_code=404, detail=f"Proposal '{proposal_id}' not found")
     prior = {"status": before.status, "decided_by": before.decided_by, "decision_note": before.decision_note,
-             "decided_at": before.decided_at}
+             "decided_at": before.decided_at, "expires_at": before.expires_at}
     won = await repair_proposals.claim(
         db, proposal_id, to=to, allowed_from=allowed_from, who=who, note=note,
-        owned=_owned(request, RepairProposal.source_id))
+        owned=_owned(request, RepairProposal.source_id), expires_at=expires_at)
     current = await repair_proposals.get(db, proposal_id)
     if not won:
         raise HTTPException(
@@ -1636,13 +1653,15 @@ async def proposal_detail(proposal_id: str, request: Request, db: AsyncSession =
 
 @app.post("/uasr/proposals/{proposal_id}/approve")
 async def approve_proposal(
-    proposal_id: str, req: ApprovalRequest, request: Request, db: AsyncSession = Depends(get_db),
+    proposal_id: str, req: ProposalApprovalRequest, request: Request, db: AsyncSession = Depends(get_db),
 ):
     """Approve a proposed repair for its source: from the next batch on, UASR applies it whenever the batch still
-    proves it. A rejected or revoked proposal can be approved again."""
+    proves it, until the approval lapses (``expires_in_days``, 90 by default) or is revoked. A rejected, revoked or
+    lapsed proposal can be approved again. The approver vouches that the feed is in this unit and this currency."""
     decided = await _decide_proposal(
         db, request, proposal_id, to=repair_proposals.APPROVED, allowed_from=repair_proposals.APPROVE_FROM,
-        who=_decision_maker(request, req.approver), note=req.note)
+        who=_decision_maker(request, req.approver), note=req.note,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=req.expires_in_days))
     return {"status": "approved", "proposal": repair_proposals.serialize(decided)}
 
 
@@ -1661,7 +1680,8 @@ async def reject_proposal(
 async def revoke_proposal(
     proposal_id: str, req: RejectionRequest, request: Request, db: AsyncSession = Depends(get_db),
 ):
-    """End an approval: the next batch that needs the repair is held and proposed again."""
+    """End an approval: the next batch that needs the repair is held. The proposal stays revoked, which is a person's
+    decision, until someone approves it again."""
     decided = await _decide_proposal(
         db, request, proposal_id, to=repair_proposals.REVOKED, allowed_from=repair_proposals.REVOKE_FROM,
         who=_decision_maker(request, req.approver), note=req.reason)

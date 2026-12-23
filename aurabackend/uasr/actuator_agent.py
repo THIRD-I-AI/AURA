@@ -1070,13 +1070,12 @@ def prove_scale(
             f"factor {10.0 ** n:g} fits, but so do {[10.0 ** n * m for m in near]}; "
             "the values do not pin the scale down")}
     approved_here = whole_units and repr(10.0 ** n) in approved
-    if whole_units and not approved_here:
-        z = _mean_z(list(nums / 10.0 ** n), dist)
-        if z > _WHOLE_UNITS_MEAN_Z:
-            return None, {"reason": (
-                f"factor {10.0 ** n:g} fits only loosely (the batch's mean is {z:.1f} standard errors from the "
-                "baseline's) and the values arrive as whole units, which a conversion rate near that factor "
-                "would also produce; the values do not pin the scale down")}
+    z = _mean_z(list(nums / 10.0 ** n), dist) if whole_units else 0.0
+    if whole_units and not approved_here and z > _WHOLE_UNITS_MEAN_Z:
+        return None, {"reason": (
+            f"factor {10.0 ** n:g} fits only loosely (the batch's mean is {z:.1f} standard errors from the "
+            "baseline's) and the values arrive as whole units, which a conversion rate near that factor "
+            "would also produce; the values do not pin the scale down")}
     return n, {
         "rule": "unit_scale",
         "factor": 10.0 ** n,
@@ -1084,5 +1083,8 @@ def prove_scale(
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
         **({"whole_units": True} if whole_units else {}),
-        **({"approved": True} if approved_here else {}),
+        # The mean test an approval waives is not forgotten: how far this batch's mean sits from the baseline's is
+        # on the proof, so a drift after the approval (a conversion rate near the factor replacing the unit change)
+        # is a number somebody can watch, and ``_prove_repairs`` raises it as a warning past the test's own limit.
+        **({"approved": True, "mean_z": round(z, 2)} if approved_here else {}),
     }

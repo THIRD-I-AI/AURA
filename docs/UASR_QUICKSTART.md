@@ -133,13 +133,20 @@ client.proposals()   # everything pending, newest first
 client.approve_proposal(pid, approver="you@example.com", note="the vendor moved to cents on Thursday")
 ```
 
-Approving authorizes **that one repair for that one source**. It applies nothing by itself and is not a standing
+Approving authorizes **that one repair for that one source**, and means you vouch that the feed is in this unit and
+this currency: a conversion rate near the factor looks the same in the data, so approve only after the vendor confirms
+both. It applies nothing by itself and is not a standing
 transform: every later batch is still held to the whole proof (the factor must be the one power of ten that fits, no
 neighbour fits, every value restores exactly, the rows land inside the baseline's range), the canary watches it like any
 other repair, and the receipt of each batch it applied names the approval (`repairs[].proof.approval`). A feed that goes
 back to dollars needs nothing: a batch that fits the baseline is untouched. One that moves to something else is a new
-proposal. `reject_proposal` keeps the batch held and stops it showing as pending; `revoke_proposal` ends an approval.
-Each decision is chained into your audit ledger with who made it, and is not made if the ledger cannot record it.
+proposal. `reject_proposal` keeps the batch held and stops it showing as pending; `revoke_proposal` ends an approval,
+so revoke it when anything about the feed changes. An approval **lapses** after 90 days (`expires_in_days`, at most 365):
+the next batch that needs the repair is held, and the proposal is `pending` again until someone approves once more. A
+batch that passes only because of the approval (its mean 3 or more standard errors from the baseline's, which the
+whole-unit test would have refused) is repaired with an `approval_mean_shift` alert and `proof.mean_z`, so a feed that has
+moved to a conversion rate shows up as a degraded run. Each decision is chained into your audit ledger with who made it
+and until when, and is not made if the ledger cannot record it.
 
 Where it shows: heal responses and receipts (`proposed_repairs`), pipeline and ETL runs (`heal.proposals`, and
 `proposed_repairs` per source), the gateway (`/api/v1/uasr/proposals`) and the CLI (`uasr proposals`,

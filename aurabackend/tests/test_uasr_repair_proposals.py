@@ -7,11 +7,14 @@ raise it, approved by a person, applied -- and re-proved -- on the next batch, r
 from __future__ import annotations
 
 import os
+import random
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from sqlalchemy import update
 
 _REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -21,6 +24,9 @@ sys.path.insert(0, str(_REPO / "uasr_sdk" / "examples"))
 import vendor_feed_demo as demo  # noqa: E402
 from uasr_client import UASRClient  # noqa: E402
 from uasr_client.client import UASRAPIError  # noqa: E402
+
+from uasr.db import get_session_factory  # noqa: E402
+from uasr.models import RepairProposal  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -189,3 +195,84 @@ def test_decisions_are_made_once_and_only_from_the_states_that_allow_them(svc):
     with pytest.raises(UASRAPIError) as exc:
         client.approve_proposal("does-not-exist", approver="ops@acme.test")
     assert exc.value.status_code == 404
+
+
+# ── an approval lapses ──────────────────────────────────────────────────────────────────
+
+def _lapse(svc, proposal_id: str, days: int = 1) -> None:
+    """Move an approval's expiry into the past, as ``days`` days of waiting would."""
+    async def go():
+        async with get_session_factory()() as db:
+            await db.execute(update(RepairProposal).where(RepairProposal.id == proposal_id).values(
+                expires_at=datetime.now(timezone.utc) - timedelta(days=days)))
+            await db.commit()
+    svc._run(go())
+
+
+def test_an_approval_lapses_and_the_batch_is_held_and_proposed_again_until_it_is_renewed(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    approved = client.approve_proposal(pid, approver="ops@acme.test", expires_in_days=30)
+    assert approved["status"] == "approved"
+    expires = datetime.fromisoformat(approved["expires_at"])
+    assert timedelta(days=29) < expires - datetime.now(timezone.utc).replace(tzinfo=None) < timedelta(days=31)  # the service writes naive UTC
+    sent, truth = cents(7000, 12)
+    assert client.heal(source, sent).clean_rows == truth  # in force
+
+    _lapse(svc, pid)
+    held = client.heal(source, cents(9000, 13)[0])
+    assert held.clean_rows == [] and not held.healed
+    # Waiting for a person again, so it is pending: a run counts it, the list shows it, and it says whose approval lapsed.
+    again = only(held.proposals)
+    assert (again["proposal_id"], again["status"], again["decided_by"]) == (pid, "pending", "ops@acme.test")
+    assert datetime.fromisoformat(again["expires_at"]) < datetime.now(timezone.utc).replace(tzinfo=None)
+    assert [p["id"] for p in client.proposals(source_id=source)] == [pid]
+
+    renewed = client.approve_proposal(pid, approver="ops@acme.test")  # the vendor confirmed the unit and currency again
+    assert renewed["status"] == "approved"
+    sent, truth = cents(11000, 14)
+    assert client.heal(source, sent).clean_rows == truth
+
+
+def test_the_default_expiry_is_a_quarter_and_a_year_is_the_longest(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    for days in (0, 366):
+        with pytest.raises(UASRAPIError) as exc:
+            client.approve_proposal(pid, approver="ops@acme.test", expires_in_days=days)
+        assert exc.value.status_code == 422
+    approved = client.approve_proposal(pid, approver="ops@acme.test")
+    assert timedelta(days=89) < datetime.fromisoformat(approved["expires_at"]) - datetime.now(timezone.utc).replace(tzinfo=None) < timedelta(days=91)
+
+
+def test_a_revoked_proposal_has_no_expiry(svc):
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+    assert client.revoke_proposal(pid, approver="ops@acme.test", reason="the feed changed")["expires_at"] is None
+
+
+# ── the warning an approval cannot silence ───────────────────────────────────────────────
+
+def _narrow_feed(shift: float = 0.0, n: int = 2000, seed: int = 77):
+    rnd = random.Random(seed)
+    return [{"order_id": 50_000 + i, "amount": int(round(round(rnd.gauss(100 + shift, 8), 2) * 100))} for i in range(n)]
+
+
+def test_an_approved_batch_whose_mean_the_whole_unit_test_would_have_refused_is_applied_with_a_warning(svc):
+    client, source = new_client(svc), "verify_" + uuid.uuid4().hex[:8] + "_uasr"
+    rnd = random.Random(5)
+    client.baseline(source, [{"order_id": i, "amount": round(rnd.gauss(100, 8), 2)} for i in range(1000)])
+    pid = only(client.heal(source, _narrow_feed()).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    steady = client.heal(source, _narrow_feed(seed=78))  # the feed as approved: no warning
+    assert steady.healed and steady.alerts == []
+    assert steady.repairs[0]["proof"]["mean_z"] < 3.0
+
+    moved = client.heal(source, _narrow_feed(shift=1.2, seed=79))  # its mean ~4 standard errors off the baseline's
+    assert len(moved.clean_rows) == 2000 and moved.quarantined_rows == []  # the person answered the question: applied
+    assert [a["type"] for a in moved.alerts] == ["approval_mean_shift"] and moved.degraded and not moved.healed
+    assert "ops@acme.test" in moved.alerts[0]["details"] and "plain units" in moved.alerts[0]["details"]
+    assert moved.repairs[0]["proof"]["mean_z"] > 3.0 and moved.reason.startswith("repairs applied, with a warning")
+    assert moved.verify().trusted

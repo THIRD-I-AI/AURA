@@ -336,15 +336,24 @@ class UASRClient:
     # heal still proves it on its own batch (ADR-002 phase 2c).
 
     def proposals(self, *, status: str = "pending", source_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
-        """The proposed repairs, newest first. ``status`` is pending, approved, rejected, revoked or all."""
+        """The proposed repairs, newest first. ``status`` is pending, approved, rejected, revoked, expired (an approval
+        that lapsed and that no batch has needed since) or all."""
         params: Dict[str, Any] = {"status": status, "limit": limit}
         if source_id:
             params["source_id"] = source_id
         return self._request("GET", "/uasr/proposals", params=params)["proposals"]
 
-    def approve_proposal(self, proposal_id: str, *, approver: str, note: Optional[str] = None) -> Dict[str, Any]:
-        """Authorize the repair for its source: from the next batch on it is applied whenever the batch proves it."""
-        body = {"approver": approver, "note": note}
+    def approve_proposal(
+        self, proposal_id: str, *, approver: str, note: Optional[str] = None, expires_in_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Authorize the repair for its source: from the next batch on it is applied whenever the batch proves it.
+
+        You vouch that the feed is in this unit and this currency, which no batch can check, so the approval lapses:
+        after ``expires_in_days`` (1 to 365; the service's default, 90, when omitted) the repair is held and proposed
+        again until it is approved once more."""
+        body: Dict[str, Any] = {"approver": approver, "note": note}
+        if expires_in_days is not None:
+            body["expires_in_days"] = expires_in_days
         return self._request("POST", f"/uasr/proposals/{proposal_id}/approve", json=body)["proposal"]
 
     def reject_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
@@ -477,8 +486,12 @@ class AsyncUASRClient:
             params["source_id"] = source_id
         return (await self._request("GET", "/uasr/proposals", params=params))["proposals"]
 
-    async def approve_proposal(self, proposal_id: str, *, approver: str, note: Optional[str] = None) -> Dict[str, Any]:
-        body = {"approver": approver, "note": note}
+    async def approve_proposal(
+        self, proposal_id: str, *, approver: str, note: Optional[str] = None, expires_in_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"approver": approver, "note": note}
+        if expires_in_days is not None:
+            body["expires_in_days"] = expires_in_days
         return (await self._request("POST", f"/uasr/proposals/{proposal_id}/approve", json=body))["proposal"]
 
     async def reject_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:

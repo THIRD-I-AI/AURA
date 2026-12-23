@@ -1323,6 +1323,23 @@ export interface ETLSourcePreview {
   error?: string;
 }
 
+/** A repair the heal step could not prove from the data alone (a column that switched
+ *  to integer cents, say). Its batch is held and the repair is filed once for a person
+ *  to approve; after approval, later runs apply it automatically until the approval
+ *  lapses, when the proposal comes back as 'expired'. */
+export interface HealProposal {
+  type: string;
+  column: string;
+  proof?: { factor?: number };
+  proposal_id?: string;
+  status?: 'pending' | 'approved' | 'rejected' | 'revoked' | 'expired';
+  times_seen?: number;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  /** On a pending proposal: when an earlier approval of it lapsed. */
+  expires_at?: string | null;
+}
+
 /** What the heal step (ADR-002 phase 2b) did to a run's sources. A run whose heal
  *  held rows aside or raised an alert has status 'degraded': its sink was written,
  *  minus the quarantined rows. */
@@ -1334,10 +1351,14 @@ export interface PipelineHealSummary {
     rows_out: number;
     rows_quarantined: number;
     alerts: Array<Record<string, unknown>>;
+    proposed_repairs?: HealProposal[];
   }>;
   rows_quarantined: number;
   repairs: number;
   alerts: number;
+  /** Distinct proposals that still need a person's decision: pending ones, and approvals
+   *  that lapsed. */
+  proposals?: number;
   quarantine_table?: string | null;
 }
 
@@ -1563,6 +1584,22 @@ export const pipelineService = {
   /** Get download URL for pipeline output */
   getDownloadUrl(filename: string): string {
     return `${API_BASE_URL}/pipeline/download/${encodeURIComponent(filename)}`;
+  },
+
+  /** Approve a held repair for `expiresInDays` (1 to 365); later runs apply it automatically
+   *  until the approval lapses. The gateway records the signed-in user as the
+   *  decider, so `approver` is only a fallback. Rejects with
+   *  404 (unknown proposal), 409 (already decided) or 503 (no decision was made: the audit
+   *  ledger could not record it, or UASR is unreachable). The reply's `proposal` is the
+   *  stored record, not a run's `proposed_repairs` entry. */
+  async approveRepairProposal(
+    proposalId: string, expiresInDays: number, note?: string,
+  ): Promise<{ status: string; proposal: Record<string, unknown> }> {
+    return client.post(`/uasr/proposals/${encodeURIComponent(proposalId)}/approve`, {
+      approver: 'ui',
+      note: note ?? null,
+      expires_in_days: expiresInDays,
+    });
   },
 };
 

@@ -185,7 +185,7 @@ def reject(client: UASRClient, recovery_id: str, approver: str, reason: str) -> 
 
 
 @cli.command()
-@click.option("--status", default="pending", show_default=True, help="pending, approved, rejected, revoked or all.")
+@click.option("--status", default="pending", show_default=True, help="pending, approved, rejected, revoked, expired or all.")
 @click.option("--source", default=None, help="Filter by source id.")
 @click.option("--limit", default=50, show_default=True)
 @click.pass_obj
@@ -207,13 +207,16 @@ def proposals(client: UASRClient, status: str, source: str, limit: int) -> None:
 @click.argument("proposal_id")
 @click.option("--approver", required=True)
 @click.option("--note", default=None)
+@click.option("--expires-in-days", type=click.IntRange(1, 365), default=None,
+              help="How long the approval lasts, 1 to 365 (90 when omitted). You vouch for the unit and the currency.")
 @click.pass_obj
-def approve_proposal(client: UASRClient, proposal_id: str, approver: str, note: str) -> None:
+def approve_proposal(client: UASRClient, proposal_id: str, approver: str, note: str, expires_in_days: int) -> None:
     """Approve a proposed repair for its source.
 
-    From the next batch on it is applied whenever that batch still proves it.
+    From the next batch on it is applied whenever that batch still proves it, until the approval lapses.
     """
-    _echo_json(_run(lambda: client.approve_proposal(proposal_id, approver=approver, note=note)))
+    _echo_json(_run(lambda: client.approve_proposal(
+        proposal_id, approver=approver, note=note, expires_in_days=expires_in_days)))
 
 
 @cli.command("reject-proposal")

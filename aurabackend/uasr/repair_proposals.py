@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,12 +29,19 @@ from .receipts import LEDGER_TIMEOUT_SECONDS, sha256_of
 from .repair_canary import Signature, repair_signature
 from .tenancy import SEPARATOR
 
-PENDING, APPROVED, REJECTED, REVOKED = "pending", "approved", "rejected", "revoked"
-STATUSES = (PENDING, APPROVED, REJECTED, REVOKED)
+PENDING, APPROVED, REJECTED, REVOKED, EXPIRED = "pending", "approved", "rejected", "revoked", "expired"
+STATUSES = (PENDING, APPROVED, REJECTED, REVOKED, EXPIRED)
 
-# What a person may do to a proposal in each status. A rejected proposal can still be approved later (the person
-# changed their mind, or the feed did); an approved one is ended with a revoke, not a second approval.
-APPROVE_FROM = (PENDING, REJECTED, REVOKED)
+# An approval vouches that the feed is in this unit AND this currency, and nothing in a batch can tell a rate near 1 from
+# the unit change, so it lapses: a person confirms again, or the repair goes back to being proposed. The default is a
+# quarter; the longest a person may grant is a year.
+DEFAULT_EXPIRY_DAYS = 90
+MAX_EXPIRY_DAYS = 365
+
+# What a person may do to a proposal in each status. A rejected, revoked or expired proposal can be approved (the person
+# changed their mind, the feed did, or the approval lapsed); an approved one is ended with a revoke or renewed once it
+# lapses, not approved a second time.
+APPROVE_FROM = (PENDING, REJECTED, REVOKED, EXPIRED)
 REJECT_FROM = (PENDING,)
 REVOKE_FROM = (APPROVED,)
 
@@ -68,6 +75,7 @@ def serialize(p: RepairProposal) -> Dict[str, Any]:
         "decided_by": p.decided_by,
         "decision_note": p.decision_note,
         "decided_at": _iso(p.decided_at),
+        "expires_at": _iso(p.expires_at),
     }
 
 
@@ -80,7 +88,7 @@ def as_repair(p: RepairProposal) -> Dict[str, Any]:
     return {
         "type": p.repair_type, "column": p.column_name, "proof": p.proof or {},
         "proposal_id": p.id, "status": p.status, "times_seen": p.times_seen,
-        "decided_by": p.decided_by, "decided_at": _iso(p.decided_at),
+        "decided_by": p.decided_by, "decided_at": _iso(p.decided_at), "expires_at": _iso(p.expires_at),
     }
 
 
@@ -93,7 +101,9 @@ async def _find(db: AsyncSession, source_id: str, repair_type: str, column: str,
 async def record(db: AsyncSession, source_id: str, proposals: Sequence[ProvenRepair], *, rows_held: int,
                  batch_id: str, recovery_id: str) -> List[RepairProposal]:
     """File the repairs a batch proposed: a new proposal for each repair this source has not met, and for one it
-    has, a count of the batch and the batch's proof. A person's decision is never touched here."""
+    has, a count of the batch and the batch's proof. A person's decision is never touched here. An approval that
+    lapsed is no longer one, so the batch that needs it puts the proposal back to pending: that is what a run counts and
+    the list shows, and the proposal still says whose approval lapsed, and when."""
     out: List[RepairProposal] = []
     now = datetime.now(timezone.utc)
     for repair in list(proposals)[:MAX_PER_BATCH]:
@@ -121,6 +131,7 @@ async def record(db: AsyncSession, source_id: str, proposals: Sequence[ProvenRep
         # Counted in SQL, not read and written back: two heals of one source are serialised by the canary lock, but
         # a count that two processes could lose is not a count.
         await db.execute(update(RepairProposal).where(RepairProposal.id == row.id).values(
+            status=case((RepairProposal.status == EXPIRED, PENDING), else_=RepairProposal.status),
             times_seen=RepairProposal.times_seen + 1, rows_held=rows_held, proof=dict(repair.proof),
             last_batch_id=batch_id, last_recovery_id=recovery_id, last_seen_at=now))
         await db.commit()
@@ -130,22 +141,36 @@ async def record(db: AsyncSession, source_id: str, proposals: Sequence[ProvenRep
 
 
 async def approvals(db: AsyncSession, source_id: str) -> Dict[Signature, Dict[str, Any]]:
-    """The repairs a person has approved for ``source_id``, by signature, with who approved them and when."""
+    """The repairs a person has approved for ``source_id`` and that have not lapsed, by signature, with who approved
+    them, when, and until when. A lapsed approval is marked ``expired`` here, where it is read, and goes back to
+    pending when a batch needs it (``record``).
+
+    Every drifted heal calls this on a session it keeps open while it proves the repairs, so it writes only when an
+    approval has lapsed, and commits that at once: an UPDATE that matches nothing still takes SQLite's write lock,
+    and held through the heal it kept the canary from persisting a rollback (BUG-347's class)."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)  # the column reads back naive UTC (NaiveUTCDateTime)
     rows = (await db.execute(select(RepairProposal).where(
         RepairProposal.source_id == source_id, RepairProposal.status == APPROVED))).scalars().all()
+    lapsed = {r.id for r in rows if r.expires_at is not None and r.expires_at < now}
+    if lapsed:
+        await db.execute(update(RepairProposal).where(
+            RepairProposal.id.in_(lapsed), RepairProposal.status == APPROVED,
+            RepairProposal.expires_at < now).values(status=EXPIRED))
+        await db.commit()
     return {(r.repair_type, r.column_name, r.param): {
-        "proposal_id": r.id, "decided_by": r.decided_by, "decided_at": _iso(r.decided_at)} for r in rows}
+        "proposal_id": r.id, "decided_by": r.decided_by, "decided_at": _iso(r.decided_at),
+        "expires_at": _iso(r.expires_at)} for r in rows if r.id not in lapsed}
 
 
 async def claim(db: AsyncSession, proposal_id: str, *, to: str, allowed_from: Iterable[str], who: str,
-                note: Optional[str], owned: Any = None) -> bool:
+                note: Optional[str], owned: Any = None, expires_at: Optional[datetime] = None) -> bool:
     """Move a proposal to ``to`` exactly once. The status test is part of the UPDATE, so two people deciding at
     once cannot both win; ``owned`` limits it to the caller's tenant (the same rule as a recovery's decision)."""
     stmt = update(RepairProposal).where(RepairProposal.id == proposal_id, RepairProposal.status.in_(tuple(allowed_from)))
     if owned is not None:
         stmt = stmt.where(owned)
     won = await db.execute(stmt.values(
-        status=to, decided_by=who, decision_note=note, decided_at=datetime.now(timezone.utc)))
+        status=to, decided_by=who, decision_note=note, decided_at=datetime.now(timezone.utc), expires_at=expires_at))
     await db.commit()
     return won.rowcount == 1
 
@@ -173,6 +198,7 @@ async def record_decision(tenant_id: Optional[str], p: RepairProposal, decision:
         "proposal_id": p.id, "source_id": own,
         "repair": {"type": p.repair_type, "column": p.column_name, "param": p.param},
         "decision": decision, "decided_by": who, "decided_at": _iso(p.decided_at), "note_sha256": sha256_of(note or ""),
+        "expires_at": _iso(p.expires_at),
     }
     record = await asyncio.wait_for(audit_ledger.append_audit_with_retry(
         tenant_id=tenant_id or "unscoped", kind=KIND_DECISION, subject_id=own, subject_type="uasr_source",

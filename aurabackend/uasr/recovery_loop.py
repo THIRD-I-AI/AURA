@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tupl
 from agents.base import AgentContext
 
 from .actuator_agent import (
+    _WHOLE_UNITS_MEAN_Z,
     SynthesisActuatorAgent,
     canonical_type,
     cast_losslessly,
@@ -1135,6 +1136,17 @@ class RecoveryLoop:
                         # A person approved this factor for this column (ADR-002 phase 2c) and the batch still
                         # proves it: the repair is applied like any other, and its proof says who approved it.
                         proof = {**proof, "approval": approved[repair_signature("rescale", col, proof)]}
+                        if proof["mean_z"] > _WHOLE_UNITS_MEAN_Z:
+                            # The approval waived the one test that tells a unit change from a rate near the factor,
+                            # and this batch is where that test would have refused. Apply (the person answered it),
+                            # but say so: a feed that has since moved to a conversion rate looks exactly like this.
+                            alerts["approval_mean_shift"] = {
+                                "severity": "medium", "affected_columns": [col],
+                                "details": (
+                                    f"column '{col}': repaired under the approval of {proof['approval']['decided_by']}, "
+                                    f"but the batch's mean is {proof['mean_z']:.1f} standard errors from the baseline's, "
+                                    "a distance the whole-unit test would have refused; confirm the feed is still in "
+                                    "plain units and the same currency, then revoke the approval or approve it again")}
                     elif proof.get("whole_units"):
                         # BUG-622: whole units (integer cents of a two-decimal amount) restore exactly, but a
                         # conversion by an exchange rate rounded to whole units gives whole numbers too, and a

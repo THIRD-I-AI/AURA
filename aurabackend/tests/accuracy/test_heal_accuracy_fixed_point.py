@@ -37,7 +37,16 @@ from uasr.db import get_session_factory
 
 from .faults import FIXED_POINT_DECOYS, FIXED_POINT_FAULTS, NotApplicable, build_trial
 from .harness import (
-    _request, by_fault, classify, failing_classes, forget, heal_on, heal_run, metrics, register, run_isolated,
+    _request,
+    by_fault,
+    classify,
+    failing_classes,
+    forget,
+    heal_on,
+    heal_run,
+    metrics,
+    register,
+    run_isolated,
 )
 
 pytestmark = pytest.mark.heal_accuracy
@@ -148,7 +157,7 @@ async def _run_approved():
             for p in pending:
                 async with get_session_factory()() as db:
                     await service.approve_proposal(
-                        p["proposal_id"], service.ApprovalRequest(approver="bench"), _request(trial.tenant), db=db)
+                        p["proposal_id"], service.ProposalApprovalRequest(approver="bench"), _request(trial.tenant), db=db)
             second = await heal_on(raw, trial)
             scored.append((classify(trial, second), second, [p["proposal_id"] for p in pending]))
         finally:

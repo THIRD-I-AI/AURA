@@ -24,8 +24,9 @@ import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
+from pipeline.proposals import approved_ids
 from pipeline.streaming.backpressure import BackpressureManager, BackpressureStrategy
 from pipeline.streaming.heal import MicroBatchHealer, QuarantineStore, StreamHealError
 from pipeline.streaming.models import (
@@ -264,6 +265,10 @@ class StreamingEngine:
         # it has been clean for _recovery_ticks ticks in a row (_clean_ticks).
         self._consecutive_errors: Dict[str, int] = {}
         self._clean_ticks: Dict[str, int] = {}
+        # Ids of the proposed repairs (ADR-002 phase 2c) UASR last reported as pending. A
+        # proposal leaves it when UASR reports it approved or rejected, so its size is what
+        # still needs a person, not every proposal a micro-batch ever raised.
+        self._pending_proposals: Set[str] = set()
         self._max_consecutive_errors = _MAX_CONSECUTIVE_ERRORS
         self._recovery_ticks = _RECOVERY_TICKS
 
@@ -809,6 +814,7 @@ class StreamingEngine:
         self._metrics.events_in += len(batch)
         self._metrics.events_quarantined += len(outcome.quarantined)
         self._metrics.heal_repairs += len(outcome.repairs)
+        self._note_proposals(outcome)
         if outcome.quarantined or outcome.degraded:
             await self._heal_degraded(outcome, len(batch))
         else:
@@ -822,6 +828,21 @@ class StreamingEngine:
         self._metrics.events_held = 0
         return outcome.events
 
+    def _note_proposals(self, outcome) -> None:
+        """A proposal is raised again by every micro-batch that supports it, so
+        ``heal_proposals`` counts ids, not mentions: one UASR reports pending joins the set,
+        one it reports in any other status (rejected, revoked, approved) leaves it."""
+        for p in outcome.proposed_repairs:
+            proposal_id = p.get("proposal_id") if isinstance(p, dict) else None
+            if not proposal_id:
+                continue
+            if p.get("status") == "pending":
+                self._pending_proposals.add(proposal_id)
+            else:
+                self._pending_proposals.discard(proposal_id)
+        self._pending_proposals -= approved_ids(outcome.repairs)  # applied under an approval: no longer awaiting one
+        self._metrics.heal_proposals = len(self._pending_proposals)
+
     async def _heal_degraded(self, outcome, sent: int) -> None:
         """ADR-002: quarantined rows or a detection-only fault make the pipeline
         DEGRADED. The heal step answered, so this is not a failed tick: the streak
@@ -831,6 +852,8 @@ class StreamingEngine:
         detail = f"{len(outcome.quarantined)} of {sent} events quarantined"
         if alerts:
             detail += f"; alerts: {', '.join(alerts)}"
+        if self._pending_proposals:
+            detail += f"; {len(self._pending_proposals)} proposed repair(s) await approval"
         self._record_error(StreamHealError(detail), "heal")
         self._clean_ticks.pop("heal", None)
         self._consecutive_errors["heal"] = 0
