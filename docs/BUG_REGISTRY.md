@@ -5927,3 +5927,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-649: On the server, a test of a cause in a user's own file loses one of its two methods
+- **Status:** fixed (this PR); measure again after the deploy
+- **Found by:** running an own-file audit during the rehearsal of the server move, 2026-12-23. Double machine learning answered "timeout after 30.0s"; the same audit finishes in under a second per method elsewhere.
+- **Severity:** medium (the certificate is honest about it, but rests on one method instead of two; users do not see why)
+- **Root cause:** `mem_limit: 520m` for the gateway in `deploy/aws-free-tier/docker-compose.yml` was set when the machine had 1 GB. The gateway at rest fills about 480 MiB of it, and an own-file audit runs in a second process inside the same limit, which needs up to 440 MiB. Measured during the rehearsal: 519 MiB plus 48 MiB of swap while that process loaded its libraries, which used up the first method's 30 s. On the live server the limit had been hit 373 times within 40 minutes.
+- **Failure scenario:** upload a file, pick a treatment, an outcome and what else could explain it, and run. After about 40 s the certificate lists double machine learning as failed.
+- **Fix:** the limit is 1100m on the 1,840 MiB machine, and one audit process runs at a time (`AUDIT_POOL_WORKERS: "1"`), since two would not fit; the next one waits. `tests/test_deploy_compose_memory.py` fails when the limit has no room for the audits it may run at once, or when all limits together exceed the machine.
+- **Measured on the server, in a separate container with 900m:** loading the libraries 7 s, the COMPAS test 7 s, the hiring test 18 s, peak 439 MiB, every method finished.
