@@ -31,9 +31,12 @@ _PROPOSALS = [
     {"id": "p2", "source_id": "returns", "repair": {"type": "rescale", "column": "refund", "factor": 100.0},
      "status": "approved", "summary": "column 'refund' changed units by a factor of 100: restoring it is proposed",
      "times_seen": 1, "rows_held": 800, "proof": {"factor": 100.0}, "decided_by": "alice", "decision_note": "cents"},
+    {"id": "p3", "source_id": "tips", "repair": {"type": "rescale", "column": "tip", "factor": 100.0},
+     "status": "expired", "summary": "column 'tip' changed units by a factor of 100: restoring it is proposed",
+     "times_seen": 4, "rows_held": 50, "proof": {"factor": 100.0}, "decided_by": "alice", "decision_note": None},
 ]
 # What a person may do to a proposal: the status it ends in, and the statuses it may start from (as the service rules).
-_DECISIONS = {"approve": ("approved", ("pending", "rejected", "revoked")),
+_DECISIONS = {"approve": ("approved", ("pending", "rejected", "revoked", "expired")),
               "reject": ("rejected", ("pending",)),
               "revoke": ("revoked", ("approved",))}
 
@@ -249,6 +252,24 @@ def test_cli_approve_proposal_sends_the_decision_and_prints_the_proposal(uasr, s
 def test_cli_approve_proposal_does_not_need_a_note(uasr, sent) -> None:
     _ok(uasr("approve-proposal", "p1", "--approver", "alice"))
     assert json.loads(sent[-1].content) == {"approver": "alice", "note": None}
+
+
+def test_cli_approve_proposal_sends_how_long_the_approval_lasts(uasr, sent) -> None:
+    _ok(uasr("approve-proposal", "p1", "--approver", "alice", "--expires-in-days", "7"))
+    assert json.loads(sent[-1].content) == {"approver": "alice", "note": None, "expires_in_days": 7}
+
+
+@pytest.mark.parametrize("days", ["0", "366"])
+def test_cli_an_approval_lasts_from_a_day_to_a_year(uasr, sent, days) -> None:
+    result = uasr("approve-proposal", "p1", "--approver", "alice", "--expires-in-days", days)
+    assert result.exit_code == 2 and "1<=x<=365" in result.output
+    assert sent == []  # nothing was decided
+
+
+def test_cli_a_lapsed_approval_is_listed_as_expired_and_can_be_approved_again(uasr) -> None:
+    out = _ok(uasr("proposals", "--status", "expired"))
+    assert out.split() == ["p3", "tips", "rescale(tip)", "x100", "expired", "seen=4", "held=50", "by=alice"]
+    assert json.loads(_ok(uasr("approve-proposal", "p3", "--approver", "alice")))["status"] == "approved"
 
 
 @pytest.mark.parametrize("command, proposal_id, status", [

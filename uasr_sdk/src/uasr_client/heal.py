@@ -107,8 +107,9 @@ class HealResult:
     @property
     def proposals(self) -> List[Dict[str, Any]]:
         """The repairs this batch could not prove and a person may approve (``UASRClient.approve_proposal``): each
-        has a ``proposal_id``, its ``status`` (pending, approved, rejected or revoked) and ``times_seen``. The batch
-        was held as sent; once a proposal is approved the next batch that still proves it is repaired."""
+        has a ``proposal_id``, its ``status`` (pending, rejected or revoked; approved when ``quarantine_only`` held a
+        repair somebody had approved) and ``times_seen``. The batch was held as sent; once a proposal is approved the
+        next batch that still proves it is repaired."""
         return [r for r in self.repairs if not r["applied"] and r.get("proposal_id")]
 
     def _fields(self) -> tuple:

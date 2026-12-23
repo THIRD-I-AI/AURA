@@ -309,7 +309,8 @@ class StreamMetrics(BaseModel):
     events_dropped: int = 0
     # ADR-002 phase 2b heal step: events held aside in the quarantine table, events
     # waiting for UASR to answer (never emitted meanwhile), proven repairs applied, and
-    # proposed repairs still awaiting a person's approval (distinct, not per batch).
+    # proposed repairs (distinct, not per batch) that awaited a person's approval when a
+    # micro-batch last needed them: a decision on one shows here with the next such batch.
     events_quarantined: int = 0
     events_held: int = 0
     heal_repairs: int = 0

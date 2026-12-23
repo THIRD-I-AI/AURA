@@ -105,6 +105,36 @@ async def _row(proposal_id: str) -> RepairProposal:
         return await repair_proposals.get(db, proposal_id)
 
 
+async def _in_force(source: str) -> dict:
+    async with get_session_factory()() as db:
+        return (await repair_proposals.approvals(db, source)).in_force
+
+
+async def _list(user: dict | None, status: str = "all", source_id: str | None = None) -> list:
+    async with get_session_factory()() as db:
+        return (await service.list_proposals(
+            _request(user), status=status, source_id=source_id, limit=200, db=db))["proposals"]
+
+
+async def _wait_out_the_recording(proposal_id: str) -> None:
+    """Age a decision past the time any request still works on it, and the approval's own expiry with it."""
+    row = await _row(proposal_id)
+    past = repair_proposals.UNRECORDED_AFTER + timedelta(seconds=5)
+    async with get_session_factory()() as db:
+        await db.execute(update(RepairProposal).where(RepairProposal.id == proposal_id).values(
+            decided_at=row.decided_at - past))
+        await db.commit()
+
+
+async def _decisions(source: str, tenant: str = "acme") -> list:
+    """The decisions the audit ledger has for ``source``, in order."""
+    own = source.split("::", 1)[1] if "::" in source else source
+    return [r for r in await L.subject_history(tenant, own) if r.kind == repair_proposals.KIND_DECISION]
+
+
+RESCALE = ("rescale", "amount", "100.0")
+
+
 # ── filing ──────────────────────────────────────────────────────────────────────────────
 
 async def test_a_repair_is_filed_once_and_each_later_batch_counts_it():
@@ -128,9 +158,7 @@ async def test_two_heals_filing_the_same_repair_at_once_leave_one_proposal():
 
     results = await asyncio.gather(one("b1"), one("b2"), one("b3"))
     assert len({r[0].id for r in results}) == 1
-    async with get_session_factory()() as db:
-        row = (await repair_proposals.approvals(db, source), await repair_proposals.get(db, results[0][0].id))[1]
-    assert row.times_seen == 3
+    assert (await _row(results[0][0].id)).times_seen == 3
 
 
 async def test_filing_never_touches_a_decision():
@@ -144,17 +172,13 @@ async def test_filing_never_touches_a_decision():
 
 async def test_only_approved_repairs_are_authorizations():
     pid, source = await _file()
-    async with get_session_factory()() as db:
-        assert await repair_proposals.approvals(db, source) == {}
+    assert await _in_force(source) == {}
     await _decide("approve", pid, ACME)
-    async with get_session_factory()() as db:
-        auth = await repair_proposals.approvals(db, source)
-    assert list(auth) == [("rescale", "amount", "100.0")]
-    assert auth[("rescale", "amount", "100.0")]["proposal_id"] == pid
-    assert auth[("rescale", "amount", "100.0")]["decided_by"] == "ops@acme.test"
+    auth = await _in_force(source)
+    assert list(auth) == [RESCALE]
+    assert auth[RESCALE]["proposal_id"] == pid and auth[RESCALE]["decided_by"] == "ops@acme.test"
     await _decide("revoke", pid, ACME)
-    async with get_session_factory()() as db:
-        assert await repair_proposals.approvals(db, source) == {}
+    assert await _in_force(source) == {}
 
 
 @pytest.mark.parametrize("state", ["no proposal", "pending", "approved", "lapsed"])
@@ -217,8 +241,7 @@ async def test_concurrent_approvals_have_one_winner_and_one_ledger_record():
     wins = [r for r in results if isinstance(r, dict)]
     conflicts = [r for r in results if isinstance(r, HTTPException) and r.status_code == 409]
     assert len(wins) == 1 and len(conflicts) == 4, results
-    history = [r for r in await L.subject_history("acme", source.split("::", 1)[1]) if r.kind == repair_proposals.KIND_DECISION]
-    assert len(history) == 1
+    assert len(await _decisions(source)) == 1
 
 
 async def test_unknown_id_is_404_and_only_the_states_that_allow_a_decision_accept_it():
@@ -255,21 +278,45 @@ async def test_an_approval_has_an_expiry_and_a_lapsed_one_authorizes_nothing_unt
     out = await _decide("approve", pid, ACME)
     expires = datetime.fromisoformat(out["proposal"]["expires_at"])
     assert timedelta(days=89) < expires - datetime.now(timezone.utc).replace(tzinfo=None) < timedelta(days=91)  # a quarter by default
-    async with get_session_factory()() as db:
-        assert list(await repair_proposals.approvals(db, source)) == [("rescale", "amount", "100.0")]
+    assert list(await _in_force(source)) == [RESCALE]
 
     await _lapse(pid)
-    async with get_session_factory()() as db:
-        assert await repair_proposals.approvals(db, source) == {}
-    assert (await _row(pid)).status == "expired"
+    assert await _in_force(source) == {}
     with pytest.raises(HTTPException) as exc:  # a lapsed approval cannot be revoked: there is nothing to end
         await _decide("revoke", pid, ACME)
-    assert exc.value.status_code == 409
+    assert exc.value.status_code == 409 and "'expired'" in exc.value.detail
 
     renewed = await _decide("approve", pid, ACME)
     assert renewed["proposal"]["status"] == "approved"
-    async with get_session_factory()() as db:
-        assert list(await repair_proposals.approvals(db, source)) == [("rescale", "amount", "100.0")]
+    assert list(await _in_force(source)) == [RESCALE]
+
+
+async def test_a_lapsed_approval_shows_as_lapsed_and_can_be_renewed_before_any_batch_needs_it():
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    await _lapse(pid)
+    own = source.split("::", 1)[1]
+    assert await _list(ACME, "approved", own) == []
+    [listed] = await _list(ACME, "expired", own)
+    assert listed["id"] == pid
+    assert (await _decide("approve", pid, ACME))["status"] == "approved"
+
+
+async def test_a_repair_counts_as_lapsed_until_somebody_decides_on_it_again():
+    async def lapsed():
+        async with get_session_factory()() as db:
+            return (await repair_proposals.approvals(db, source)).lapsed
+
+    pid, source = await _file()
+    assert await lapsed() == frozenset()  # never approved
+    await _decide("approve", pid, ACME)
+    assert await lapsed() == frozenset()
+    await _lapse(pid)
+    assert await lapsed() == {RESCALE}
+    await _raise_again(source)
+    assert (await _row(pid)).status == "pending" and await lapsed() == {RESCALE}
+    await _decide("reject", pid, ACME)
+    assert await lapsed() == frozenset()
 
 
 async def test_a_batch_that_needs_a_lapsed_approval_puts_the_proposal_back_to_pending():
@@ -277,8 +324,8 @@ async def test_a_batch_that_needs_a_lapsed_approval_puts_the_proposal_back_to_pe
     await _decide("approve", pid, ACME)
     await _lapse(pid)
     async with get_session_factory()() as db:
-        await repair_proposals.approvals(db, source)
-    assert (await _row(pid)).status == "expired"  # no batch has needed it since, so nobody is asked anything
+        detail = await service.proposal_detail(pid, _request(ACME), db=db)
+    assert detail["proposal"]["status"] == "expired"  # no batch has needed it since, so nobody is asked anything
 
     await _raise_again(source)
     row = await _row(pid)
@@ -312,9 +359,44 @@ async def test_the_expiry_is_bounded_and_a_rejection_or_a_revocation_clears_it()
 async def test_the_expiry_is_in_the_audit_ledger_record():
     pid, source = await _file()
     await _decide("approve", pid, ACME)
-    own = source.split("::", 1)[1]
-    [record] = [r for r in await L.subject_history("acme", own) if r.kind == repair_proposals.KIND_DECISION]
+    [record] = await _decisions(source)
     assert record.payload["expires_at"] is not None
+
+
+# ── a new baseline ends the approvals ────────────────────────────────────────────────────
+
+async def _new_baseline(source: str, **fields) -> dict:
+    rows = [{"order_id": i, "amount": 10.25 + i} for i in range(50)]
+    return await service.register_baseline(
+        service.BaselineRequest(source_id=source.split("::", 1)[1], rows=rows, **fields), _request(ACME))
+
+
+async def test_a_new_baseline_ends_the_sources_approvals_and_says_how_many():
+    pid, source = await _file()
+    other, other_source = await _file()
+    rejected, _ = await _file()
+    await _decide("approve", pid, ACME)
+    await _decide("approve", other, ACME)
+    await _decide("reject", rejected, ACME)
+
+    assert (await _new_baseline(source))["approvals_ended"] == 1
+    assert await _in_force(source) == {}
+    row = await _row(pid)
+    assert row.status == "expired" and row.expires_at <= datetime.now(timezone.utc).replace(tzinfo=None)
+    assert row.decided_by == "ops@acme.test" and row.ledger_hash  # it still says whose approval it was
+    assert list(await _in_force(other_source)) == [RESCALE] and (await _row(rejected)).status == "rejected"
+
+    await _raise_again(source)  # the next batch that needs the repair asks a person again
+    assert (await _row(pid)).status == "pending"
+    assert (await _new_baseline(source))["approvals_ended"] == 0
+
+
+async def test_a_baseline_that_is_kept_ends_nothing():
+    pid, source = await _file()
+    await _new_baseline(source)
+    await _decide("approve", pid, ACME)
+    out = await _new_baseline(source, only_if_absent=True)  # what every pipeline run sends
+    assert out["status"] == "exists" and list(await _in_force(source)) == [RESCALE]
 
 
 # ── the audit ledger ────────────────────────────────────────────────────────────────────
@@ -322,30 +404,137 @@ async def test_the_expiry_is_in_the_audit_ledger_record():
 async def test_a_decision_is_chained_into_the_tenants_audit_ledger():
     pid, source = await _file()
     await _decide("approve", pid, ACME)
-    own = source.split("::", 1)[1]
-    [record] = [r for r in await L.subject_history("acme", own) if r.kind == repair_proposals.KIND_DECISION]
-    assert record.preparer_id == "ops@acme.test" and record.subject_id == own
+    [record] = await _decisions(source)
+    assert record.preparer_id == "ops@acme.test" and record.subject_id == source.split("::", 1)[1]
     assert record.payload["decision"] == "approved" and record.payload["proposal_id"] == pid
     assert record.payload["repair"] == {"type": "rescale", "column": "amount", "param": "100.0"}
     assert record.payload["note_sha256"].startswith("sha256:") and "note" not in record.payload  # a digest, never the text
     assert (await L.verify_chain("acme"))["ok"] is True
 
 
-async def test_a_decision_the_ledger_cannot_record_is_not_made(monkeypatch):
-    pid, _ = await _file()
-
+def _ledger_refuses(monkeypatch) -> None:
+    """Every write fails at once; reads still work, so it is certain that nothing was recorded."""
     async def refuse(**kwargs):
         raise RuntimeError("the ledger is down")
-
     monkeypatch.setattr(L, "append_audit_with_retry", refuse)
+
+
+def _ledger_hangs(monkeypatch) -> None:
+    """Neither writes nor reads answer, so nobody can tell whether a decision was recorded."""
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(repair_proposals, "LEDGER_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(L, "append_audit_with_retry", hang)
+    monkeypatch.setattr(L, "record_for_cert", hang)
+
+
+def _ledger_answers_too_late(monkeypatch, *, commits: bool = True) -> list:
+    """A write commits (or, with ``commits`` False, has not committed yet) when the caller stops waiting for it. Returns
+    the writes that never reached the ledger."""
+    append, lost = L.append_audit_with_retry, []
+
+    async def slow(**kwargs):
+        if commits:
+            await append(**kwargs)
+        else:
+            lost.append(kwargs)
+        await asyncio.sleep(60)
+    monkeypatch.setattr(repair_proposals, "LEDGER_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(L, "append_audit_with_retry", slow)
+    return lost
+
+
+async def test_an_approval_the_ledger_cannot_record_is_not_made(monkeypatch):
+    pid, source = await _file()
+    await _decide("reject", pid, ACME)
+    before = await _row(pid)
+
+    _ledger_refuses(monkeypatch)
     with pytest.raises(HTTPException) as exc:
-        await _decide("approve", pid, ACME)
-    assert exc.value.status_code == 503
-    row = await _row(pid)
-    assert row.status == "pending" and row.decided_by is None and row.decided_at is None
+        await _decide("approve", pid, {"sub": "u-9", "org_id": "acme"})
+    assert exc.value.status_code == 503 and "was not made" in exc.value.detail
+    after = await _row(pid)
+    assert {c: getattr(after, c) for c in repair_proposals._DECISION} == {
+        c: getattr(before, c) for c in repair_proposals._DECISION}  # the rejection it was, and whose
 
     monkeypatch.undo()  # the ledger is back: the same decision goes through
     assert (await _decide("approve", pid, ACME))["status"] == "approved"
+
+
+async def test_an_approval_the_ledger_took_although_its_answer_came_too_late_is_made(monkeypatch):
+    pid, source = await _file()
+    _ledger_answers_too_late(monkeypatch)
+    out = await _decide("approve", pid, ACME)
+    assert out["status"] == "approved" and list(await _in_force(source)) == [RESCALE]
+    [record] = await _decisions(source)
+    assert out["proposal"]["ledger_hash"] == record.record_hash
+
+
+async def test_a_revoke_the_ledger_took_although_its_answer_came_too_late_ends_the_approval(monkeypatch):
+    # The ledger used to say 'revoked' while the approval was put back in force.
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    _ledger_answers_too_late(monkeypatch)
+    out = await _decide("revoke", pid, ACME)
+    assert out["status"] == "revoked" and await _in_force(source) == {}
+    records = await _decisions(source)
+    assert [r.payload["decision"] for r in records] == ["approved", "revoked"]
+    assert out["proposal"]["ledger_hash"] == records[-1].record_hash
+
+
+async def test_an_approval_the_ledger_may_still_take_counts_only_if_it_did(monkeypatch):
+    for arrives in (True, False):
+        pid, source = await _file()
+        lost = _ledger_answers_too_late(monkeypatch, commits=False)
+        with pytest.raises(HTTPException) as exc:
+            await _decide("approve", pid, ACME)
+        assert exc.value.status_code == 503 and "not in force" in exc.value.detail
+        assert await _in_force(source) == {} and (await _row(pid)).status == "pending"
+        monkeypatch.undo()
+        with pytest.raises(HTTPException) as exc:  # nobody can decide over it while it may still arrive
+            await _decide("reject", pid, ACME)
+        assert exc.value.status_code == 409 and "still being recorded" in exc.value.detail
+
+        if arrives:
+            await L.append_audit_with_retry(**lost[0])
+        else:
+            await _wait_out_the_recording(pid)
+        async with get_session_factory()() as db:  # the time runs out: what the ledger has decides
+            monkeypatch.setattr(repair_proposals, "UNRECORDED_AFTER", timedelta(0))
+            await repair_proposals.settle(db, RepairProposal.id == pid)
+            monkeypatch.undo()
+        row = await _row(pid)
+        if arrives:
+            assert row.status == "approved" and row.ledger_hash and list(await _in_force(source)) == [RESCALE]
+        else:
+            assert row.status == "pending" and await _in_force(source) == {}
+            assert (row.decided_by, row.decided_at, row.expires_at) == (None, None, None)
+            assert (await _decide("approve", pid, ACME))["status"] == "approved"
+
+
+@pytest.mark.parametrize("broken", [_ledger_refuses, _ledger_hangs])
+async def test_a_revoke_holds_without_the_ledger_and_is_chained_once_the_ledger_answers(monkeypatch, broken):
+    # It only stops a repair, so it must not wait for the audit trail; the trail gets it with the time it was made.
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    broken(monkeypatch)
+    out = await _decide("revoke", pid, ACME)
+    assert out["status"] == "revoked" and out["proposal"]["ledger_hash"] is None
+    assert await _in_force(source) == {}
+
+    await _wait_out_the_recording(pid)
+    made = (await _row(pid)).decided_at
+    assert [p["ledger_hash"] for p in await _list(ACME, "revoked", source.split("::", 1)[1])] == [None]  # still down
+    monkeypatch.undo()
+    await _raise_again(source)  # any batch, list or decision that touches it finishes the record
+    records = await _decisions(source)
+    assert [r.payload["decision"] for r in records] == ["approved", "revoked"]
+    assert records[-1].decided_at == made.isoformat() and records[-1].preparer_id == "ops@acme.test"
+    row = await _row(pid)
+    assert row.status == "revoked" and row.ledger_hash == records[-1].record_hash
+    await _list(ACME)
+    assert len(await _decisions(source)) == 2  # and only once
+    assert (await L.verify_chain("acme"))["ok"] is True
 
 
 async def _during_the_ledger_write(monkeypatch, step) -> None:
@@ -364,15 +553,14 @@ async def test_a_heal_sees_an_approval_only_once_the_ledger_has_it(monkeypatch):
     pid, source = await _file()
     seen = []
 
-    async def heal():
-        async with get_session_factory()() as db:
-            seen.append(await repair_proposals.approvals(db, source))
+    async def look():
+        seen.append((await _in_force(source), [p["status"] for p in await _list(ACME, source_id=source.split("::", 1)[1])]))
 
-    await _during_the_ledger_write(monkeypatch, heal)
+    await _during_the_ledger_write(monkeypatch, look)
     out = await _decide("approve", pid, ACME)
-    await heal()
-    assert seen[0] == {} and list(seen[1]) == [("rescale", "amount", "100.0")]
-    [record] = [r for r in await L.subject_history("acme", source.split("::", 1)[1]) if r.kind == repair_proposals.KIND_DECISION]
+    await look()
+    assert seen[0] == ({}, ["pending"]) and list(seen[1][0]) == [RESCALE] and seen[1][1] == ["approved"]
+    [record] = await _decisions(source)
     assert out["proposal"]["ledger_hash"] == record.record_hash
 
 
@@ -390,29 +578,93 @@ async def test_a_second_decision_waits_until_the_first_is_recorded(monkeypatch):
     [(code, detail)] = refused
     assert code == 409 and "still being recorded" in detail
     assert (await _row(pid)).status == "approved"
+    refused.clear()
+    await _during_the_ledger_write(monkeypatch, revoke)  # a second revoke is not told that the first one is final
     await _decide("revoke", pid, ACME)
-    history = [r.payload["decision"] for r in await L.subject_history("acme", source.split("::", 1)[1])
-               if r.kind == repair_proposals.KIND_DECISION]
-    assert sorted(history) == ["approved", "revoked"]
+    [(code, detail)] = refused
+    assert code == 409 and "still being recorded" in detail
+    assert [r.payload["decision"] for r in await _decisions(source)] == ["approved", "revoked"]
 
 
-async def test_an_approval_that_never_reached_the_ledger_authorizes_nothing_and_goes_back_to_pending():
-    # The process died between the claim and the ledger write.
+async def _die_during_the_ledger_write(monkeypatch, action: str, proposal_id: str) -> None:
+    """Make a decision in a process that stops after the claim and before the ledger has it."""
+    reached = asyncio.Event()
+
+    async def never(**kwargs):
+        reached.set()
+        await asyncio.sleep(60)
+    with monkeypatch.context() as patch:
+        patch.setattr(L, "append_audit_with_retry", never)
+        request = asyncio.create_task(_decide(action, proposal_id, ACME))
+        await asyncio.wait_for(reached.wait(), 5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+
+async def test_an_approval_whose_process_died_authorizes_nothing_and_can_be_made_again(monkeypatch):
     pid, source = await _file()
-    async with get_session_factory()() as db:
-        assert await repair_proposals.claim(
-            db, pid, to="approved", allowed_from=("pending",), who="ops@acme.test", note=None,
-            expires_at=datetime.now(timezone.utc) + timedelta(days=90))
-        assert await repair_proposals.approvals(db, source) == {}
+    await _die_during_the_ledger_write(monkeypatch, "approve", pid)
+    assert await _in_force(source) == {}
     await _raise_again(source)
-    assert (await _row(pid)).status == "approved"  # it may still be on its way
-    async with get_session_factory()() as db:
-        await db.execute(update(RepairProposal).where(RepairProposal.id == pid).values(
-            decided_at=datetime.now(timezone.utc) - 2 * repair_proposals.UNRECORDED_AFTER))
-        await db.commit()
-    await _raise_again(source)
-    assert (await _row(pid)).status == "pending"
+    assert (await _row(pid)).status == "pending" and (await _row(pid)).decided_by  # it may still be on its way
+    await _wait_out_the_recording(pid)
+    [listed] = await _list(ACME, "pending", source.split("::", 1)[1])  # no batch has to come first
+    assert (listed["decided_by"], listed["decided_at"], listed["expires_at"]) == (None, None, None)
     assert (await _decide("approve", pid, ACME))["status"] == "approved"
+    assert len(await _decisions(source)) == 1
+
+
+async def test_a_revoke_whose_process_died_holds_and_reaches_the_ledger(monkeypatch):
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    await _die_during_the_ledger_write(monkeypatch, "revoke", pid)
+    assert await _in_force(source) == {}
+    await _wait_out_the_recording(pid)
+    assert (await _decide("approve", pid, ACME))["status"] == "approved"  # the revoke is chained first, then this
+    assert [r.payload["decision"] for r in await _decisions(source)] == ["approved", "revoked", "approved"]
+
+
+async def test_a_request_that_stalled_past_the_limit_is_not_told_its_approval_is_in_force(monkeypatch):
+    pid, source = await _file()
+
+    async def a_batch_much_later():
+        await _wait_out_the_recording(pid)
+        await _raise_again(source)
+
+    await _during_the_ledger_write(monkeypatch, a_batch_much_later)
+    with pytest.raises(HTTPException) as exc:
+        await _decide("approve", pid, ACME)
+    assert exc.value.status_code == 409 and "changed while" in exc.value.detail
+    assert (await _row(pid)).status == "pending" and await _in_force(source) == {}
+
+
+async def test_an_approval_being_recorded_while_the_baseline_changes_is_not_in_force(monkeypatch):
+    pid, source = await _file()
+    await _during_the_ledger_write(monkeypatch, lambda: _new_baseline(source))
+    with pytest.raises(HTTPException) as exc:
+        await _decide("approve", pid, ACME)
+    assert exc.value.status_code == 409 and "changed while" in exc.value.detail
+    assert await _in_force(source) == {}
+
+
+async def test_a_decision_on_a_source_no_tenant_owns_is_not_in_the_admins_own_chain():
+    # Its receipts are in the chain "unscoped" too, and in the admin's chain it read as a decision on their own source.
+    admin = {**ACME, "role": "admin"}
+    pid, source = await _file(None)
+    assert [p["id"] for p in await _list(admin, "pending", source)] == [pid]  # and an admin can filter to it
+    assert await _list(ACME, "pending", source) == []
+    await _decide("approve", pid, admin)
+    assert await _decisions(source) == [] and len(await _decisions(source, "unscoped")) == 1
+
+
+async def test_a_decision_needs_a_name():
+    pid, _ = await _file(None)
+    for action in ("approve", "reject"):
+        with pytest.raises(HTTPException) as exc:
+            await _decide(action, pid, None, who="  ")
+        assert exc.value.status_code == 422
+    assert (await _row(pid)).status == "pending"
 
 
 # ── listing ─────────────────────────────────────────────────────────────────────────────

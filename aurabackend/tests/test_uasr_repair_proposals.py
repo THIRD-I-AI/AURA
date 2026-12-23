@@ -67,6 +67,7 @@ def test_a_cents_batch_files_one_proposal_and_each_later_batch_counts_it(svc):
     proposal = only(first.proposals)
     assert proposal["type"] == "rescale" and proposal["column"] == "amount" and proposal["proof"]["factor"] == 100.0
     assert proposal["status"] == "pending" and proposal["times_seen"] == 1 and proposal["applied"] is False
+    assert "warning" not in proposal
 
     second = client.heal(source, cents(7000, 12)[0])
     again = only(second.proposals)
@@ -104,6 +105,7 @@ def test_an_approved_proposal_is_applied_to_the_next_batch_and_proved_on_it(svc)
     assert repair["proof"]["approved"] is True and repair["proof"]["approval"]["proposal_id"] == pid
     assert repair["proof"]["approval"]["decided_by"] == "ops@acme.test"
     assert result.proposals == [] and result.verify().trusted
+    assert result.receipt["body"]["repairs"][0]["approval_id"] == pid  # and the signed receipt says so too
 
 
 def test_an_approval_covers_one_source_and_one_repair(svc):
@@ -136,6 +138,18 @@ def test_an_approved_repair_is_not_applied_to_a_conversion_the_neighbours_rule_o
     result = client.heal(source, sent)
     assert result.clean_rows == [] and not result.healed and not [r for r in result.repairs if r["applied"]]
     assert all(q["row"] == sent[q["index"]] for q in result.quarantined_rows)
+
+
+def test_a_feed_that_moved_to_a_rate_near_one_is_still_repaired_and_nothing_warns(svc):
+    # The limit the quickstart and ADR-002 state, kept here so that they stay true: a batch cannot show it, and only
+    # the person who approved knows the currency.
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    euros = [{**r, "amount": round(r["amount"] * 0.97, 2)} for r in demo.vendor_orders(n=2000, start=9000, seed=14)]
+    result = client.heal(source, [{**r, "amount": int(round(r["amount"] * 100))} for r in euros])
+    assert result.healed and result.alerts == [] and result.clean_rows == euros  # given back as if they were dollars
 
 
 def test_quarantine_only_never_applies_an_approved_repair(svc):
@@ -252,19 +266,46 @@ def test_a_revoked_proposal_has_no_expiry(svc):
     assert client.revoke_proposal(pid, approver="ops@acme.test", reason="the feed changed")["expires_at"] is None
 
 
+def test_a_new_baseline_ends_the_approvals_given_for_the_old_one(svc):
+    # The approval was for bringing the feed back to the old baseline. Against another one the same factor can restore
+    # another currency, and nobody would have been asked.
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+    assert client.baseline(source, demo.BASELINE())["status"] == "exists"  # kept, and so is the approval
+    sent, truth = cents(7000, 12)
+    assert client.heal(source, sent).clean_rows == truth
+
+    assert client.baseline(source, demo.BASELINE(), replace=True)["approvals_ended"] == 1
+    held = client.heal(source, cents(9000, 13)[0])
+    again = only(held.proposals)
+    assert held.clean_rows == [] and (again["proposal_id"], again["status"]) == (pid, "pending")
+
+
 # ── the warning an approval cannot silence ───────────────────────────────────────────────
 
-def _narrow_feed(shift: float = 0.0, n: int = 2000, seed: int = 77):
+def _narrow_feed(shift: float = 0.0, seed: int = 77, columns=("amount",)):
+    """A batch in cents whose amounts, in dollars, sit ``shift`` above the baseline's 100, the same in every column."""
     rnd = random.Random(seed)
-    return [{"order_id": 50_000 + i, "amount": int(round(round(rnd.gauss(100 + shift, 8), 2) * 100))} for i in range(n)]
+    return [{"order_id": 50_000 + i, **dict.fromkeys(columns, int(round(round(rnd.gauss(100 + shift, 8), 2) * 100)))}
+            for i in range(2000)]
+
+
+def _narrow_source(svc, *columns, approve=("amount",)):
+    """A source whose baseline is in dollars and whose first batch came in cents: its client, its id, and the ids of
+    the proposals that batch raised, of which ``approve`` are approved."""
+    client, source = new_client(svc), "verify_" + uuid.uuid4().hex[:8] + "_uasr"
+    rnd = random.Random(5)
+    client.baseline(source, [{"order_id": i, **dict.fromkeys(columns, round(rnd.gauss(100, 8), 2))} for i in range(1000)])
+    raised = {p["column"]: p["proposal_id"] for p in client.heal(source, _narrow_feed(columns=columns)).proposals}
+    assert set(raised) == set(columns)
+    for column in approve:
+        client.approve_proposal(raised[column], approver="ops@acme.test")
+    return client, source, raised
 
 
 def test_an_approved_batch_whose_mean_the_whole_unit_test_would_have_refused_is_applied_with_a_warning(svc):
-    client, source = new_client(svc), "verify_" + uuid.uuid4().hex[:8] + "_uasr"
-    rnd = random.Random(5)
-    client.baseline(source, [{"order_id": i, "amount": round(rnd.gauss(100, 8), 2)} for i in range(1000)])
-    pid = only(client.heal(source, _narrow_feed()).proposals)["proposal_id"]
-    client.approve_proposal(pid, approver="ops@acme.test")
+    client, source, _ = _narrow_source(svc, "amount")
 
     steady = client.heal(source, _narrow_feed(seed=78))  # the feed as approved: no warning
     assert steady.healed and steady.alerts == []
@@ -273,6 +314,39 @@ def test_an_approved_batch_whose_mean_the_whole_unit_test_would_have_refused_is_
     moved = client.heal(source, _narrow_feed(shift=1.2, seed=79))  # its mean ~4 standard errors off the baseline's
     assert len(moved.clean_rows) == 2000 and moved.quarantined_rows == []  # the person answered the question: applied
     assert [a["type"] for a in moved.alerts] == ["approval_mean_shift"] and moved.degraded and not moved.healed
-    assert "ops@acme.test" in moved.alerts[0]["details"] and "plain units" in moved.alerts[0]["details"]
+    assert "ops@acme.test" in moved.alerts[0]["details"] and "revoke the approval" in moved.alerts[0]["details"]
     assert moved.repairs[0]["proof"]["mean_z"] > 3.0 and moved.reason.startswith("repairs applied, with a warning")
     assert moved.verify().trusted
+
+
+def test_the_warning_names_every_column_it_is_about(svc):
+    both = ("amount", "fee")
+    client, source, _ = _narrow_source(svc, *both, approve=both)
+    moved = client.heal(source, _narrow_feed(shift=1.2, seed=79, columns=both))
+    assert len(moved.clean_rows) == 2000
+    warning = only(moved.alerts)
+    assert warning["type"] == "approval_mean_shift" and warning["affected_columns"] == ["amount", "fee"]
+    assert "column 'amount'" in warning["details"] and "column 'fee'" in warning["details"]
+
+
+def test_the_warning_comes_only_with_a_repair_that_was_applied(svc):
+    client, source, _ = _narrow_source(svc, "amount", "fee")  # nobody decided on fee, so amount is not repaired either
+    held = client.heal(source, [{**moved, "fee": steady["amount"]} for moved, steady in zip(
+        _narrow_feed(shift=1.2, seed=79), _narrow_feed(seed=78))])
+    assert held.clean_rows == [] and held.alerts == [] and only(held.proposals)["column"] == "fee"
+
+    client, source, _ = _narrow_source(svc, "amount")
+    held = client.heal(source, _narrow_feed(shift=1.2, seed=79), mode="quarantine_only")
+    assert held.clean_rows == [] and held.alerts == [] and only(held.proposals)["status"] == "approved"
+
+
+def test_a_lapsed_approval_is_asked_for_again_on_a_batch_only_the_approval_let_through(svc):
+    # It used to be held with nothing proposed, so nobody was asked and the feed stayed stopped.
+    client, source, raised = _narrow_source(svc, "amount")
+    moved = _narrow_feed(shift=1.2, seed=79)
+    assert len(client.heal(source, moved).clean_rows) == 2000
+    _lapse(svc, raised["amount"])
+    again = only(client.heal(source, moved).proposals)
+    assert (again["proposal_id"], again["status"]) == (raised["amount"], "pending") and again["proof"]["mean_z"] > 3.0
+    assert "check the currency" in again["warning"]
+    assert only(client.proposals(source_id=source))["summary"].endswith(again["warning"])

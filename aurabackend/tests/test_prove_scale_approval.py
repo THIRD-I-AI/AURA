@@ -41,6 +41,14 @@ def test_a_mean_a_few_standard_errors_off_is_refused_unless_the_factor_is_approv
     assert proof["whole_units"] is True and proof["approved"] is True
 
 
+def test_a_lapsed_approval_lets_the_batch_be_proposed_and_never_marks_it_approved():
+    dist, values = _dist(), _cents(1.2)
+    power, proof = prove_scale(values, dist, (), {"100.0"})
+    assert power == 2 and proof["mean_z"] > 3.0 and "approved" not in proof
+    power, proof = prove_scale(values, dist, (), {"10.0"})
+    assert power is None and "fits only loosely" in proof["reason"]
+
+
 def test_an_approval_of_another_factor_waives_nothing():
     dist, values = _dist(), _cents(1.2)
     for other in ({"10.0"}, {"1000.0"}, {"0.01"}):

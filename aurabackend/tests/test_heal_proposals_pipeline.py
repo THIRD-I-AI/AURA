@@ -244,7 +244,7 @@ async def test_a_source_keeps_fifty_proposals_and_the_kept_ones_stay_current(mon
     kept = {p["proposal_id"]: p["status"] for p in source.proposed_repairs}
     assert len(source.proposed_repairs) == len(kept) == 50
     assert kept["id00"] == "approved" and kept["id49"] == "pending" and "id50" not in kept and "id59" not in kept
-    assert summary.proposals == 49
+    assert summary.proposals == 58  # all 60 that were raised, kept or not, less the two that were approved
 
 
 async def test_proposals_are_counted_once_each_across_sources(monkeypatch, con):
@@ -534,6 +534,21 @@ async def test_a_degraded_micro_batch_names_the_proposed_repairs_that_await_appr
     ]
     assert engine.pipeline.status == StreamPipelineStatus.DEGRADED
     assert engine.metrics.heal_proposals == 1
+
+
+async def test_a_micro_batch_held_for_another_reason_does_not_say_an_earlier_repair_awaits_approval(stream):
+    # Somebody may have decided on p1 since: only an answer that raises it says where it stands.
+    uasr = _StreamUasr([
+        lambda rows: _held(rows, proposed_repairs=[_proposal("p1")]),
+        lambda rows: _held(rows),
+    ])
+    engine = await stream(uasr, _events(2))
+    await _until(lambda: engine.metrics.events_in == 2)
+
+    assert [e for e in engine.metrics.errors if e.startswith("heal:")] == [
+        "heal: 1 of 1 events quarantined; 1 proposed repair(s) await approval",
+        "heal: 1 of 1 events quarantined",
+    ]
 
 
 async def test_a_proposal_the_stream_then_ran_under_is_no_longer_counted_as_awaiting_approval(stream):

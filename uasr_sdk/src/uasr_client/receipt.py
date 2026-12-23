@@ -57,8 +57,19 @@ def _digest(obj: Any, salt: str = "") -> str:
 
 
 def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [{"type": r.get("type"), "column": r.get("column"),
-             "proof_sha256": _digest(r.get("proof") or {})} for r in items or []]
+    """Each repair with the digest of its proof and, where a person comes into it, the proposal: the approval it ran
+    under (``approval_id``), or the ``proposal_id`` it is held for and what that proposal's ``status`` was."""
+    out = []
+    for r in items or []:
+        proof = r.get("proof") or {}
+        entry = {"type": r.get("type"), "column": r.get("column"), "proof_sha256": _digest(proof)}
+        approval = proof.get("approval") if isinstance(proof, dict) else None
+        if isinstance(approval, dict) and approval.get("proposal_id"):
+            entry["approval_id"] = approval["proposal_id"]
+        if r.get("proposal_id"):
+            entry.update(proposal_id=r["proposal_id"], status=r.get("status"))
+        out.append(entry)
+    return out
 
 
 def _alerts(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:

@@ -192,7 +192,8 @@ class UASRClient:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Register ``batch`` (a list of dicts or a DataFrame) as the reference for ``source_id``. An
-        existing baseline is kept unless ``replace=True``: replacing it makes today's drift the new normal."""
+        existing baseline is kept unless ``replace=True``: replacing it makes today's drift the new normal, and
+        ends the approvals people gave for the source (``approvals_ended``), which were for the baseline it had."""
         rows = to_rows(batch)
         out = self._request("POST", "/uasr/baseline", json={
             "source_id": source_id, "columns": columns_of(rows), "rows": rows, "only_if_absent": not replace,
@@ -350,7 +351,11 @@ class UASRClient:
 
         You vouch that the feed is in this unit and this currency, which no batch can check, so the approval lapses:
         after ``expires_in_days`` (1 to 365; the service's default, 90, when omitted) the repair is held and proposed
-        again until it is approved once more."""
+        again until it is approved once more. One that is in force is not approved a second time: to change how long
+        it lasts, revoke it and approve it again.
+
+        A 503 means the service's audit ledger did not confirm the approval, so it is not in force; the error says
+        whether it may still take effect."""
         body: Dict[str, Any] = {"approver": approver, "note": note}
         if expires_in_days is not None:
             body["expires_in_days"] = expires_in_days
@@ -361,7 +366,7 @@ class UASRClient:
         return self._request("POST", f"/uasr/proposals/{proposal_id}/reject", json=body)["proposal"]
 
     def revoke_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
-        """End an approval: the next batch that needs the repair is held and proposed again."""
+        """End an approval: from the next batch on the repair is held, and stays held until someone approves it again."""
         body = {"approver": approver, "reason": reason}
         return self._request("POST", f"/uasr/proposals/{proposal_id}/revoke", json=body)["proposal"]
 

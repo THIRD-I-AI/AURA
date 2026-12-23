@@ -40,7 +40,7 @@ from shared.service_factory import create_service
 
 from . import repair_proposals
 from .cross_source_heal import attempt_cross_source_heal
-from .db import get_session, init_uasr_db
+from .db import get_session, get_session_factory, init_uasr_db
 from .drift_detector import DriftDetector
 from .mapek_worker import MAPEKConfig, MAPEKWorker, QueueItem, _numeric_column_samples
 from .metrics import HealingMetricTracker
@@ -59,7 +59,7 @@ from .models import (
     set_transformed_rows,
 )
 from .receipts import issue_receipt, rows_sha256_async
-from .recovery_loop import RecoveryLoop, RecoveryLoopConfig
+from .recovery_loop import MEAN_SHIFT_ALERT, RecoveryLoop, RecoveryLoopConfig
 from .recovery_persistence import load_deployed_shims, mark_shim_rolled_back, standing_shim_filter
 from .repair_canary import RepairCanary, RollbackNotPersisted
 from .runtime_config import (
@@ -752,8 +752,9 @@ async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession)
     (a unit change in whole units, BUG-622) is applied only when a person approved it for this source
     (``repair_proposals``), and then only if this batch still proves it.
     """
-    approved = await repair_proposals.approvals(db, batch.source_id)
-    plan = await _loop.prove_repairs(drift_result, batch, _canary.blocked(batch.source_id), approved)
+    approvals = await repair_proposals.approvals(db, batch.source_id)
+    plan = await _loop.prove_repairs(
+        drift_result, batch, _canary.blocked(batch.source_id), approvals.in_force, approvals.lapsed)
     if plan.unproven:
         return plan, await _loop.run(drift_result, batch)
     return plan, RecoveryLoopResult(
@@ -791,13 +792,11 @@ async def _file_proposals(db: AsyncSession, batch: BatchPayload, plan: ProvenHea
 
 
 def _alert_reason(plan: ProvenHealPlan) -> str:
-    """Why a heal with alerts and nothing held is not ``healed``. A detection-only fault repairs nothing; the warning
-    an approval raises (``approval_mean_shift``) comes with a repair that WAS applied, and the reason must not say it
-    was not."""
-    details = "; ".join(a["details"] for a in plan.alerts)
-    if any(a.get("type") == "approval_mean_shift" for a in plan.alerts):
-        return "repairs applied, with a warning: " + details
-    return "detection-only fault(s), nothing to repair: " + details
+    """Why a heal with alerts and nothing held is not ``healed``. The alert may be all there is, or come with a repair
+    that was applied, and the reason must not say it was not."""
+    applied = any(r.type in _VALUE_REPAIRS for r in plan.repairs)
+    return ("repairs applied, with a warning: " if applied else "detection-only fault(s), nothing to repair: ") + "; ".join(
+        a["details"] for a in plan.alerts)
 
 
 def _approved_as_proposed(held: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1088,7 +1087,10 @@ def _hold_proven_repairs(plan: ProvenHealPlan, rows: List[Dict[str, Any]]) -> Tu
                    *(QuarantinedRow(index=i, row=row, reason=reason) for i, row in enumerate(rows) if i not in already)],
                   key=lambda q: q.index)
     kept = [r for r in plan.repairs if r.type not in _VALUE_REPAIRS]
-    return plan.model_copy(update={"rows": [], "quarantined_rows": held, "repairs": kept}), [r.model_dump() for r in changing]
+    # That warning is about a repair an approval applied, and here none was (its proof carries the same number).
+    alerts = [a for a in plan.alerts if a["type"] != MEAN_SHIFT_ALERT]
+    return (plan.model_copy(update={"rows": [], "quarantined_rows": held, "repairs": kept, "alerts": alerts}),
+            [r.model_dump() for r in changing])
 
 
 def _page_id(req: IngestRequest) -> str:
@@ -1265,8 +1267,14 @@ async def _heal_locked(
 
 @app.post("/uasr/baseline")
 async def register_baseline(req: BaselineRequest, request: Request):
-    """Register a reference baseline for a data source."""
+    """Register a reference baseline for a data source. The repairs people approved for the source were approved
+    against the baseline it had, so those approvals end here (``approvals_ended``)."""
     req.source_id = scoped_source(caller_tenant(request), req.source_id)
+    async with _canary.lock(req.source_id):  # no heal of the source sees the new baseline with the old approvals
+        return await _register_baseline_locked(req)
+
+
+async def _register_baseline_locked(req: BaselineRequest) -> Dict[str, Any]:
     batch = BatchPayload(
         source_id=req.source_id,
         batch_id=f"baseline_{req.source_id}",
@@ -1291,6 +1299,10 @@ async def register_baseline(req: BaselineRequest, request: Request):
                 "columns": batch.columns,
             }
         existing_schema = await asyncio.to_thread(_detector.schema_baseline, batch.source_id)
+
+    # First, so that a failure in between leaves the source with fewer approvals, never with a stale one.
+    async with get_session_factory()() as db:
+        approvals_ended = await repair_proposals.end_approvals(db, batch.source_id)
 
     # register_baseline() may hit a blocking Redis round-trip under the
     # distributed/redis UASR backends -- offload it (backend.md).
@@ -1319,6 +1331,7 @@ async def register_baseline(req: BaselineRequest, request: Request):
         "reference_version": version_id,
         "row_count": len(req.rows),
         "columns": batch.columns,
+        "approvals_ended": approvals_ended,
     }
 
 
@@ -1596,62 +1609,51 @@ async def list_proposals(
     if status != "all" and status not in repair_proposals.STATUSES:
         raise HTTPException(
             status_code=422, detail=f"status must be one of {', '.join(repair_proposals.STATUSES)}, or all")
-    stmt = select(RepairProposal)
+    owned = _owned(request, RepairProposal.source_id)
+    scope = [] if owned is None else [owned]
+    if source_id:
+        names = {scoped_source(caller_tenant(request), source_id)}
+        if _is_admin(request):  # who also decides on the sources no tenant owns, whose ids have no prefix to add
+            names.add(source_id)
+        scope.append(RepairProposal.source_id.in_(names))
+    await repair_proposals.settle(db, *scope)
+    stmt = select(RepairProposal).where(*scope)
     if status != "all":
         stmt = stmt.where(RepairProposal.status == status)
-    if source_id:
-        stmt = stmt.where(RepairProposal.source_id == scoped_source(caller_tenant(request), source_id))
-    owned = _owned(request, RepairProposal.source_id)
-    if owned is not None:
-        stmt = stmt.where(owned)
     rows = (await db.execute(stmt.order_by(RepairProposal.last_seen_at.desc()).limit(limit))).scalars().all()
     return {"proposals": [repair_proposals.serialize(p) for p in rows], "count": len(rows)}
 
 
-async def _decide_proposal(
-    db: AsyncSession, request: Request, proposal_id: str, *, to: str, allowed_from: Tuple[str, ...],
-    who: str, note: Optional[str], expires_at: Optional[datetime] = None,
-) -> RepairProposal:
-    """Move a proposal to ``to`` exactly once and chain the decision into the audit ledger, or raise 404 / 409 / 503.
-
-    The status test and the caller's tenant are part of the UPDATE, so two people deciding at once cannot both win and
-    another tenant's call changes nothing (BUG-262, BUG-272, as for a recovery). The decision is not made unless the
-    ledger records it: an approval changes what UASR does to the next batch on its own, so one nobody can find in the
-    audit trail is worse than none. A heal that runs in between does not see the approval (``repair_proposals.approvals``)."""
-    before = await repair_proposals.get(db, proposal_id)
-    if before is None or not _visible(request, before.source_id):
+async def _own_proposal(db: AsyncSession, request: Request, proposal_id: str) -> RepairProposal:
+    """The proposal, or 404: another tenant's answers exactly like a missing one (BUG-262)."""
+    found = await repair_proposals.get(db, proposal_id)
+    if found is None or not _visible(request, found.source_id):
         raise HTTPException(status_code=404, detail=f"Proposal '{proposal_id}' not found")
-    prior = {"status": before.status, "decided_by": before.decided_by, "decision_note": before.decision_note,
-             "decided_at": before.decided_at, "expires_at": before.expires_at, "ledger_hash": before.ledger_hash}
-    # From the status read above and no other: ``prior`` is what a failed ledger write puts back.
-    won = before.status in allowed_from and await repair_proposals.claim(
-        db, proposal_id, to=to, allowed_from=(before.status,), who=who, note=note,
-        owned=_owned(request, RepairProposal.source_id), expires_at=expires_at)
-    current = await repair_proposals.get(db, proposal_id)
-    if not won:
-        why = ("has a decision that is still being recorded; try again in a few seconds" if current.status in allowed_from
-               else f"is '{current.status}', so it cannot be {to}")
-        raise HTTPException(status_code=409, detail=f"Proposal '{proposal_id}' {why}")
-    await db.refresh(current)
+    return found
+
+
+async def _decide_proposal(
+    db: AsyncSession, request: Request, proposal_id: str, *, claimed_by: str, **decision: Any,
+) -> Dict[str, Any]:
+    """Make the caller's decision on a proposal (``repair_proposals.decide``), or raise 404 / 409 / 422 / 503."""
+    found = await _own_proposal(db, request, proposal_id)
+    who = _decision_maker(request, claimed_by).strip()
+    if not who:
+        raise HTTPException(status_code=422, detail="approver is empty: a decision is recorded under a name")
     try:
-        recorded = await repair_proposals.record_decision(caller_tenant(request), current, to, who, note)
-    except Exception:
-        logger.exception("could not chain the %s decision on proposal %s into the audit ledger", to, proposal_id)
-        await repair_proposals.revert(db, proposal_id, was=prior)
-        raise HTTPException(
-            status_code=503,
-            detail="The audit ledger could not record the decision in time, so the decision was not made") from None
-    await repair_proposals.confirm(db, proposal_id, recorded["record_hash"])
-    await db.refresh(current)
-    return current
+        await repair_proposals.decide(db, found, who=who, **decision)
+    except repair_proposals.DecisionRefused as exc:
+        raise HTTPException(status_code=409, detail=f"Proposal '{proposal_id}' {exc}") from None
+    except repair_proposals.DecisionNotRecorded as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"status": found.status, "proposal": repair_proposals.serialize(found)}
 
 
 @app.get("/uasr/proposals/{proposal_id}")
 async def proposal_detail(proposal_id: str, request: Request, db: AsyncSession = Depends(get_db)):
     """One proposal. Another tenant's answers exactly like a missing one."""
-    found = await repair_proposals.get(db, proposal_id)
-    if found is None or not _visible(request, found.source_id):
-        raise HTTPException(status_code=404, detail=f"Proposal '{proposal_id}' not found")
+    found = await _own_proposal(db, request, proposal_id)
+    await repair_proposals.settle(db, RepairProposal.id == proposal_id)
     return {"proposal": repair_proposals.serialize(found)}
 
 
@@ -1662,11 +1664,10 @@ async def approve_proposal(
     """Approve a proposed repair for its source: from the next batch on, UASR applies it whenever the batch still
     proves it, until the approval lapses (``expires_in_days``, 90 by default) or is revoked. A rejected, revoked or
     lapsed proposal can be approved again. The approver vouches that the feed is in this unit and this currency."""
-    decided = await _decide_proposal(
+    return await _decide_proposal(
         db, request, proposal_id, to=repair_proposals.APPROVED, allowed_from=repair_proposals.APPROVE_FROM,
-        who=_decision_maker(request, req.approver), note=req.note,
+        claimed_by=req.approver, note=req.note,
         expires_at=datetime.now(timezone.utc) + timedelta(days=req.expires_in_days))
-    return {"status": "approved", "proposal": repair_proposals.serialize(decided)}
 
 
 @app.post("/uasr/proposals/{proposal_id}/reject")
@@ -1674,10 +1675,9 @@ async def reject_proposal(
     proposal_id: str, req: RejectionRequest, request: Request, db: AsyncSession = Depends(get_db),
 ):
     """Reject a pending proposal: its batches keep being held, and it stops showing as pending."""
-    decided = await _decide_proposal(
+    return await _decide_proposal(
         db, request, proposal_id, to=repair_proposals.REJECTED, allowed_from=repair_proposals.REJECT_FROM,
-        who=_decision_maker(request, req.approver), note=req.reason)
-    return {"status": "rejected", "proposal": repair_proposals.serialize(decided)}
+        claimed_by=req.approver, note=req.reason)
 
 
 @app.post("/uasr/proposals/{proposal_id}/revoke")
@@ -1686,10 +1686,9 @@ async def revoke_proposal(
 ):
     """End an approval: the next batch that needs the repair is held. The proposal stays revoked, which is a person's
     decision, until someone approves it again."""
-    decided = await _decide_proposal(
+    return await _decide_proposal(
         db, request, proposal_id, to=repair_proposals.REVOKED, allowed_from=repair_proposals.REVOKE_FROM,
-        who=_decision_maker(request, req.approver), note=req.reason)
-    return {"status": "revoked", "proposal": repair_proposals.serialize(decided)}
+        claimed_by=req.approver, note=req.reason)
 
 
 @app.get("/uasr/metrics")

@@ -175,7 +175,7 @@ class RepairProposal(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex[:16])
     source_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     repair_type: Mapped[str] = mapped_column(String(16), nullable=False)
-    column_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    column_name: Mapped[str] = mapped_column(Text, nullable=False)
     # What pins the repair down beyond its column: the factor, as ``repair_canary.repair_signature`` writes it.
     param: Mapped[str] = mapped_column(String(64), nullable=False)
     proof: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
@@ -184,16 +184,16 @@ class RepairProposal(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     times_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rows_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    last_batch_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    last_batch_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # the caller's, of any length
     last_recovery_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     first_seen_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     last_seen_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
-    decided_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    # The last decision, which can be one the audit ledger does not have yet (``ledger_hash`` null): a rejection or a
+    # revoke is in ``status`` all the same, an approval only once its record is there (``repair_proposals.decide``).
+    decided_by: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     decision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
-    expires_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
-    # The audit ledger's record of the decision. Null while it is being written, and an approval authorizes nothing
-    # until it is there.
+    expires_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)  # only an approval has one
     ledger_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 

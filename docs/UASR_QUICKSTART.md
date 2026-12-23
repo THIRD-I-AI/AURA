@@ -135,18 +135,32 @@ client.approve_proposal(pid, approver="you@example.com", note="the vendor moved 
 
 Approving authorizes **that one repair for that one source**, and means you vouch that the feed is in this unit and
 this currency: a conversion rate near the factor looks the same in the data, so approve only after the vendor confirms
-both. It applies nothing by itself and is not a standing
-transform: every later batch is still held to the whole proof (the factor must be the one power of ten that fits, no
-neighbour fits, every value restores exactly, the rows land inside the baseline's range), the canary watches it like any
-other repair, and the receipt of each batch it applied names the approval (`repairs[].proof.approval`). A feed that goes
-back to dollars needs nothing: a batch that fits the baseline is untouched. One that moves to something else is a new
-proposal. `reject_proposal` keeps the batch held and stops it showing as pending; `revoke_proposal` ends an approval,
-so revoke it when anything about the feed changes. An approval **lapses** after 90 days (`expires_in_days`, at most 365):
-the next batch that needs the repair is held, and the proposal is `pending` again until someone approves once more. A
-batch that passes only because of the approval (its mean 3 or more standard errors from the baseline's, which the
-whole-unit test would have refused) is repaired with an `approval_mean_shift` alert and `proof.mean_z`, so a feed that has
-moved to a conversion rate shows up as a degraded run. Each decision is chained into your audit ledger with who made it
-and until when, and is not made if the ledger cannot record it.
+both. It applies nothing by itself and is not a standing transform: every later batch is still held to the whole proof
+(the factor must be the one power of ten that fits, no neighbour fits, every value restores exactly, the rows land inside
+the baseline's range), and the canary watches it like any other repair. The signed receipt of each batch it was applied
+to names the approval (`repairs[].approval_id`); the heal response also says whose it is and until when
+(`repairs[].proof.approval`).
+
+When the feed changes again:
+
+- **Back to dollars** needs nothing: a batch that fits the baseline is untouched.
+- **To another power of ten** is judged on its own: repaired if the batch proves it, otherwise a new proposal.
+- **To a conversion rate near 1** is still repaired under the approval, and the amounts are wrong. No batch can show it,
+  so revoke the approval before the currency changes. A batch whose mean is more than 3 standard errors from the
+  baseline's comes back with an `approval_mean_shift` alert, but do not rely on it. Of 100 batches of 2,000 rows of the
+  demo feed per rate, 92 or more were repaired at every rate from x0.9 to x1.03 and 61 at x1.05; the alert came with 23
+  of them at x0.9, none at x0.95 to x0.99, 4 at x1.02, 12 at x1.03 and 21 at x1.05.
+- **To a rate further away** is held with the reason, and nothing is proposed.
+
+An approval **ends** when it lapses, after 90 days (`expires_in_days`, at most 365); when the source gets a new baseline
+(`client.baseline(..., replace=True)`), because it was given for bringing the feed back to the old one; and when someone
+revokes it (`revoke_proposal`). After the first two the next batch that needs the repair is held and the proposal is
+`pending` again. A revoked one stays held until someone approves it again, and so does a rejected one (`reject_proposal`),
+which also stops showing as pending.
+
+Each decision is chained into your audit ledger with who made it and until when. An approval counts only once the ledger
+has it, and is answered with a 503 otherwise. A rejection or a revoke holds at once; if the ledger does not answer, its
+record follows when it does, and `ledger_hash` is null until then.
 
 Where it shows: heal responses and receipts (`proposed_repairs`), pipeline and ETL runs (`heal.proposals`, and
 `proposed_repairs` per source), the gateway (`/api/v1/uasr/proposals`) and the CLI (`uasr proposals`,
@@ -157,7 +171,8 @@ is healed.
 ## The receipt
 
 Each heal returns a receipt signed with Ed25519 and chained into a per-tenant audit ledger. It records fingerprints of
-the rows sent, returned and held, the repairs applied or proposed with a digest of their proof, a digest of each group
+the rows sent, returned and held, the repairs applied or proposed with a digest of their proof (and the id of the
+approval or proposal, where there is one), a digest of each group
 of hold reasons and of each alert, and the canary's keep and roll-back decisions. **It contains no cell value**: only
 counts, column and rule names, and SHA-256 digests. The text of a reason or an alert is in the response, and its digest
 in the receipt binds the two; those digests are salted with a value (`receipt_salt`) that comes back in the response and

@@ -1261,6 +1261,12 @@ function isApprovable(p: HealProposal): p is ApprovableProposal {
   return p.status === 'pending' && !!p.proposal_id;
 }
 
+/** Whether an approval of `p` ended. UASR writes UTC without a zone, which a browser would
+ *  read as local time; a time still to come belongs to an approval that is being recorded. */
+function approvalLapsed(p: HealProposal): boolean {
+  return !!p.expires_at && Date.parse(`${p.expires_at}Z`) < Date.now();
+}
+
 /** The proposals a person can still approve, once each: every source that raised a
  *  proposal reports it, so the same id comes back from several sources. */
 function pendingProposals(heal: PipelineHealSummary): ApprovableProposal[] {
@@ -1276,9 +1282,9 @@ function pendingProposals(heal: PipelineHealSummary): ApprovableProposal[] {
 
 function approveFailureMessage(e: unknown): string {
   const status = (e as { status?: number } | null)?.status;
-  if (status === 409) return 'This repair proposal was already decided.';
-  // 503: the ledger could not record the decision, or UASR was unreachable. Either way none was made.
-  if (status === 503) return 'The decision could not be recorded, so nothing was approved. Try again.';
+  if (status === 409) return 'Someone already decided on this repair, or their decision is still being recorded. Run the pipeline again to see where it stands.';
+  // 503: the ledger did not confirm the approval, or UASR was unreachable.
+  if (status === 503) return 'The approval could not be recorded, so it is not in force. Try again in a minute.';
   return 'Could not approve the repair. Try again.';
 }
 
@@ -1319,7 +1325,8 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
           ) : (
             <>A {proposal.type} repair for column <code className="font-mono">{proposal.column}</code> is proposed, not applied.</>
           )}
-          {proposal.expires_at ? ' An earlier approval lapsed.' : null}
+          {approvalLapsed(proposal) ? ' An earlier approval lapsed.' : null}
+          {proposal.warning ? ` ${proposal.warning}` : null}
         </span>
         {phase === 'idle' && (
           <Button

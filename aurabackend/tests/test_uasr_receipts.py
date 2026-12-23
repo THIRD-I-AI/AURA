@@ -250,6 +250,39 @@ async def test_quarantine_only_records_proposals_and_applies_nothing(env):
     assert body["counts"] == {"sent": 4, "clean": 0, "repaired": 0, "quarantined": 4}
 
 
+@pytest.mark.asyncio
+async def test_a_receipt_names_the_approval_a_repair_ran_under_and_the_proposal_one_waits_on(env):
+    approval = {"proposal_id": "ab12", "decided_by": "ops@acme.test", "decided_at": "2026-12-01T09:30:00",
+                "expires_at": "2027-03-01T09:30:00"}
+    applied = {"type": "rescale", "column": "amount", "proof": {"factor": 100.0, "approved": True, "approval": approval}}
+    waiting = {"type": "rescale", "column": "fee", "proof": {"factor": 100.0}, "proposal_id": "cd34",
+               "status": "pending", "times_seen": 2}
+    response = dict(RESPONSE, repairs=[applied], proposed_repairs=[waiting])
+    receipt = await _issue(env, response=response)
+    [repair], [proposed] = receipt["body"]["repairs"], receipt["body"]["proposed_repairs"]
+    assert repair["approval_id"] == "ab12"
+    assert (proposed["proposal_id"], proposed["status"]) == ("cd34", "pending")
+    assert "ops@acme.test" not in json.dumps(receipt)  # who decided is in the ledger, in the decision's own record
+    record = await L.record_for_cert("acme", receipt["ledger"]["cert_hash"])
+    assert record.payload["approvals"] == ["ab12"]
+
+    keys = env.public_keys()
+    assert R.verify_receipt(receipt, keys, response=response).trusted
+    another = {**applied, "proof": {**applied["proof"], "approval": {**approval, "proposal_id": "ef56"}}}
+    for edited in (dict(response, repairs=[another]),
+                   dict(response, proposed_repairs=[dict(waiting, status="approved")]),
+                   dict(response, proposed_repairs=[dict(waiting, proposal_id="ef56")])):
+        assert not R.verify_receipt(receipt, keys, response=edited).valid
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_without_approvals_says_nothing_about_them(env):
+    receipt = await _issue(env)
+    assert set(receipt["body"]["repairs"][0]) == {"type", "column", "proof_sha256"}
+    record = await L.record_for_cert("acme", receipt["ledger"]["cert_hash"])
+    assert "approvals" not in record.payload
+
+
 def test_non_finite_numbers_in_a_batch_do_not_break_the_fingerprint():
     rows = [{"a": float("nan")}, {"a": float("inf")}, {"a": 1.5}]
     assert R.rows_sha256(rows) == R.rows_sha256([{"a": "NaN"}, {"a": "Infinity"}, {"a": 1.5}])

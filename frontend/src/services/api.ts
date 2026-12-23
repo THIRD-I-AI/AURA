@@ -1326,7 +1326,7 @@ export interface ETLSourcePreview {
 /** A repair the heal step could not prove from the data alone (a column that switched
  *  to integer cents, say). Its batch is held and the repair is filed once for a person
  *  to approve; after approval, later runs apply it automatically until the approval
- *  lapses, when the proposal comes back as 'expired'. */
+ *  lapses, when the next run that needs it reports the proposal as 'pending' again. */
 export interface HealProposal {
   type: string;
   column: string;
@@ -1336,8 +1336,11 @@ export interface HealProposal {
   times_seen?: number;
   decided_by?: string | null;
   decided_at?: string | null;
-  /** On a pending proposal: when an earlier approval of it lapsed. */
+  /** Until when an approval holds, in UTC without a zone. On a pending proposal: when an
+   *  earlier approval lapsed, or, while it is in the future, that one is being recorded. */
   expires_at?: string | null;
+  /** What to check before approving, when the last batch looks as if the currency changed. */
+  warning?: string;
 }
 
 /** What the heal step (ADR-002 phase 2b) did to a run's sources. A run whose heal
@@ -1356,8 +1359,8 @@ export interface PipelineHealSummary {
   rows_quarantined: number;
   repairs: number;
   alerts: number;
-  /** Distinct proposals that still need a person's decision: pending ones, and approvals
-   *  that lapsed. */
+  /** Distinct pending proposals: the repairs that still need a person's decision. It can be
+   *  more than `sources` lists, which keeps 50 per source. */
   proposals?: number;
   quarantine_table?: string | null;
 }
@@ -1589,9 +1592,10 @@ export const pipelineService = {
   /** Approve a held repair for `expiresInDays` (1 to 365); later runs apply it automatically
    *  until the approval lapses. The gateway records the signed-in user as the
    *  decider, so `approver` is only a fallback. Rejects with
-   *  404 (unknown proposal), 409 (already decided) or 503 (no decision was made: the audit
-   *  ledger could not record it, or UASR is unreachable). The reply's `proposal` is the
-   *  stored record, not a run's `proposed_repairs` entry. */
+   *  404 (unknown proposal), 409 (already decided, or a decision is still being recorded) or
+   *  503 (the approval is not in force: the audit ledger did not confirm it, or UASR is
+   *  unreachable). The reply's `proposal` is the stored record, not a run's
+   *  `proposed_repairs` entry. */
   async approveRepairProposal(
     proposalId: string, expiresInDays: number, note?: string,
   ): Promise<{ status: string; proposal: Record<string, unknown> }> {

@@ -266,8 +266,8 @@ class StreamingEngine:
         self._consecutive_errors: Dict[str, int] = {}
         self._clean_ticks: Dict[str, int] = {}
         # Ids of the proposed repairs (ADR-002 phase 2c) UASR last reported as pending. A
-        # proposal leaves it when UASR reports it approved or rejected, so its size is what
-        # still needs a person, not every proposal a micro-batch ever raised.
+        # proposal leaves it when UASR reports it approved or rejected, which is with the next
+        # micro-batch that needs it: a feed that went back to its old units never says.
         self._pending_proposals: Set[str] = set()
         self._max_consecutive_errors = _MAX_CONSECUTIVE_ERRORS
         self._recovery_ticks = _RECOVERY_TICKS
@@ -852,8 +852,9 @@ class StreamingEngine:
         detail = f"{len(outcome.quarantined)} of {sent} events quarantined"
         if alerts:
             detail += f"; alerts: {', '.join(alerts)}"
-        if self._pending_proposals:
-            detail += f"; {len(self._pending_proposals)} proposed repair(s) await approval"
+        awaiting = sum(isinstance(p, dict) and p.get("status") == "pending" for p in outcome.proposed_repairs)
+        if awaiting:
+            detail += f"; {awaiting} proposed repair(s) await approval"
         self._record_error(StreamHealError(detail), "heal")
         self._clean_ticks.pop("heal", None)
         self._consecutive_errors["heal"] = 0

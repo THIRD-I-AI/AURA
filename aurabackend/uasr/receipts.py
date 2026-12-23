@@ -5,8 +5,10 @@ A receipt binds, with an Ed25519 signature and a record in the tenant's hash-cha
 
 - fingerprints of the rows exactly as SENT, the rows RETURNED and the rows QUARANTINED, so anyone
   holding the data can check that the receipt describes it and nothing else;
-- the repairs that were applied (or, in ``quarantine_only`` mode, only proposed), each with the
-  digest of the proof the batch itself supplied;
+- the repairs that were applied, and the ones that were only proposed, each with the digest of the proof
+  the batch itself supplied and, for a repair no batch can prove (``repair_proposals``), the id of the
+  approval it ran under or of the proposal that waits for one: the decision itself, and who made it, is a
+  record of its own in the same ledger, under that id;
 - a digest of why each group of held rows was held, and of each alert (``claims_of``);
 - the canary's decisions: repairs it opened a watch on, kept, or rolled back.
 
@@ -103,8 +105,19 @@ def _digest(obj: Any, salt: str = "") -> str:
 
 
 def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [{"type": r.get("type"), "column": r.get("column"),
-             "proof_sha256": _digest(r.get("proof") or {})} for r in items or []]
+    """Each repair with the digest of its proof and, where a person comes into it, the proposal: the approval it ran
+    under (``approval_id``), or the ``proposal_id`` it is held for and what that proposal's ``status`` was."""
+    out = []
+    for r in items or []:
+        proof = r.get("proof") or {}
+        entry = {"type": r.get("type"), "column": r.get("column"), "proof_sha256": _digest(proof)}
+        approval = proof.get("approval") if isinstance(proof, dict) else None
+        if isinstance(approval, dict) and approval.get("proposal_id"):
+            entry["approval_id"] = approval["proposal_id"]
+        if r.get("proposal_id"):
+            entry.update(proposal_id=r["proposal_id"], status=r.get("status"))
+        out.append(entry)
+    return out
 
 
 def _alerts(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:
@@ -209,11 +222,12 @@ async def issue_receipt(*, tenant_id: str, source_id: str, batch_id: str, mode: 
                       response=response)
     kid, _ = ring.current()
     body_hash = sha256_of(body)
+    approvals = sorted({r["approval_id"] for r in body["repairs"] if "approval_id" in r})
     record = await asyncio.wait_for(audit_ledger.append_audit_with_retry(
         tenant_id=tenant_id, kind=KIND, subject_id=source_id, subject_type="uasr_source",
         preparer_id="uasr", cert_hash=body_hash, input_fingerprint=body["input_sha256"],
         payload={"receipt_id": body["receipt_id"], "batch_id": batch_id, "mode": mode,
-                 "counts": body["counts"], "kid": kid},
+                 "counts": body["counts"], "kid": kid, **({"approvals": approvals} if approvals else {})},
     ), LEDGER_TIMEOUT_SECONDS)
     ledger = {"seq": record.seq, "ts": record.ts, "prev_hash": record.prev_hash,
               "record_hash": record.record_hash, "cert_hash": body_hash}

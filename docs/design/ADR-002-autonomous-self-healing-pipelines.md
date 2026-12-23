@@ -236,32 +236,50 @@ adds what to do next, because a held batch that nobody is told about heals nothi
   proposal and counts the batches (`times_seen`), not one per batch.
 - **A person answers the one question the data cannot.** `POST /uasr/proposals/{id}/approve` authorizes exactly that
   repair for exactly that source. `reject` keeps it held and stops it showing as pending; `revoke` ends an approval; a
-  rejected or revoked proposal can be approved again. The deciding principal is the authenticated caller, never the
-  request body, and another tenant's proposal answers like a missing one.
+  rejected, revoked or lapsed proposal can be approved again. An approval in force is not renewed in place: revoke it,
+  then approve again. The deciding principal is the authenticated caller, never the request body, and another tenant's
+  proposal answers like a missing one.
 - **Authorization is not a transform.** It applies nothing by itself and it is not a standing shim (a shim applies last
   week's proof to today's data). `prove_repairs` re-proves the repair on every batch: the factor must be the one power
   of ten that fits, no neighbour (x0.5, x0.8, x1.25, x2) may fit, every value restores exactly, the rows land inside
   the baseline's range, and the sandbox passes. Only the whole-unit mean test is waived, because that test exists to
   guess what the person has now said. The canary watches the repair like any other, and one it rolled back stays
-  blocked until an operator clears it, approval or not. A feed that returns to dollars needs nothing (a batch that
-  fits the baseline is untouched); one that moves to something else is a new proposal.
-- **It lapses, and it warns.** An approval vouches that the feed is in this unit and this currency, which no batch
+  blocked for 1 hour, then 6, then 24, approval or not. After that the approval still authorizes it, so a person who
+  wants it to stay off revokes the approval. A feed that returns to dollars needs nothing (a batch that fits the
+  baseline is untouched), and one that moves to another power of ten is judged on its own. One that moves to a
+  conversion rate near 1 is still repaired under the approval (next point); one further away is held with the reason
+  and no proposal.
+- **It ends, and it warns.** An approval vouches that the feed is in this unit and this currency, which no batch
   can check: a conversion rate near the factor looks the same, and nothing in a batch notices when a feed switches
-  to one. So the approval expires (90 days unless the person grants 1 to 365; the next batch that needs a lapsed one is
-  held and puts the proposal back to `pending`, so runs count it and the list shows it like a new one, and a person
-  approves once more) and revoking is one call. The mean test the
-  approval waives is not forgotten: every batch applied under it records `proof.mean_z`, and one past the test's own
-  limit (3 standard errors from the baseline's mean, the batches only the approval lets through) is applied with an
-  `approval_mean_shift` alert, which leaves the run DEGRADED and says to confirm the feed and renew or revoke.
-  Nothing statistical can promise more: at small batch sizes a rate near 1 stays invisible, which is why a person
-  approves only after the vendor confirms the unit and currency.
+  to one. So the approval expires (90 days unless the person grants 1 to 365), revoking is one call, and a new baseline
+  for the source ends it, because against another baseline the same factor can restore another currency. (That end is
+  not a decision and has no ledger record; the approval's own record stays.) The next batch that needs a lapsed one is
+  held and puts the proposal back to `pending`, so runs count it and the list shows it like a new one. That includes a
+  batch only the approval would have let through, which would otherwise be held with nobody asked: its proposal carries
+  a `warning` to check the currency. The mean test the approval waives is not forgotten: every batch applied under it
+  records `proof.mean_z`, and one past the test's own limit (3 standard errors from the baseline's mean) is applied with
+  an `approval_mean_shift` alert, which leaves the run DEGRADED and says to revoke if the feed is no longer in plain
+  units of the same currency. The alert is no safeguard against a rate near 1. On the demo feed, of 100 batches of 2,000
+  rows per rate (the largest page a pipeline run sends), 92 or more were repaired at every rate from x0.9 to x1.03 and
+  61 at x1.05, and the alert came with 23 at x0.9, none at x0.95 to x0.99, 4 at x1.02, 12 at x1.03 and 21 at x1.05.
+  That is why a person approves only after the vendor confirms the unit and the currency.
 - **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, until when,
-  the repair, a digest of the note) and the decision is not made if the ledger cannot record it in time; an approval
-  authorizes nothing until its record is there. The receipt of every batch the approval applied names it in
-  `repairs[].proof.approval`.
+  the repair, a digest of the note). The proposal and the ledger are two databases, so one write can land without the
+  other. An approval changes what UASR does to the next batch, so it is in force only once the ledger has it: until then
+  the proposal keeps the status it had, and if the ledger cannot record it the caller gets a 503. A rejection or a revoke
+  only stops a repair, so it holds at once. What a dead process or a slow ledger leaves without its record
+  (`ledger_hash` is null) is finished by the next batch, list or decision that touches it, a minute later at the
+  earliest: a decision the ledger turns out to have is confirmed, an approval it does not have goes back to a person, and
+  a rejection or a revoke is chained with the time it was made. Until then no other decision is taken on the proposal, so
+  the ledger has them in the order they were made. A source no tenant owns has its decisions in the chain `unscoped`,
+  where its receipts are, not in the chain of the admin who made them. The signed receipt of every batch an approval was
+  applied to names it (`repairs[].approval_id`, and `approvals` in the receipt's ledger record), so the ledger alone
+  answers which batches ran under which decision.
 - **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
-  (`heal.proposals`, and `proposed_repairs` per source), in the stream's metrics, through the gateway
-  (`/api/v1/uasr/proposals`), the SDK and its CLI. `quarantine_only` never applies an approved repair: the batch is held
+  (`heal.proposals`, and `proposed_repairs` per source, at most 50 of them), in the stream's metrics (a count: the
+  proposals that were pending when a micro-batch last needed them), through the gateway (`/api/v1/uasr/proposals`), the
+  SDK and its CLI. The Pipelines page shows a run's pending proposals and can approve one; rejecting, revoking and the
+  full list are in the API, the SDK and the CLI. `quarantine_only` never applies an approved repair: the batch is held
   as sent and the proposal comes back marked approved. Rows already held are not released by an approval; the next run,
   or a re-send, is healed.
 - **Measured.** The fixed-point lane's approval part (`tests/accuracy/test_heal_accuracy_fixed_point.py`) approves

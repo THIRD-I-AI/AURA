@@ -235,7 +235,7 @@ def reject_proposal(client: UASRClient, proposal_id: str, approver: str, reason:
 @click.option("--reason", required=True)
 @click.pass_obj
 def revoke_proposal(client: UASRClient, proposal_id: str, approver: str, reason: str) -> None:
-    """End an approval (the next batch is held and proposed again)."""
+    """End an approval (batches that need the repair stay held until someone approves it again)."""
     _echo_json(_run(lambda: client.revoke_proposal(proposal_id, approver=approver, reason=reason)))
 
 

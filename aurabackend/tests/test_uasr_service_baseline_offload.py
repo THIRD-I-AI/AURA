@@ -32,7 +32,7 @@ class _FakeWorker:
 
 
 @pytest.mark.asyncio
-async def test_baseline_endpoint_offloads_martingale_rebaseline(monkeypatch):
+async def test_baseline_endpoint_offloads_martingale_rebaseline(uasr_db, monkeypatch):
     martingale = _SlowMartingale()
     monkeypatch.setattr(service, "_mapek_worker", _FakeWorker(martingale))
 

@@ -23,7 +23,7 @@ import time
 import types
 import uuid
 from collections import Counter
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
 from agents.base import AgentContext
 
@@ -104,6 +104,28 @@ def _alert(drift_type: str, vector: Dict[str, Any]) -> Dict[str, Any]:
         "severity": getattr(severity, "value", severity),
         "affected_columns": list(vector.get("affected_columns") or []),
         "details": vector.get("details", ""),
+    }
+
+
+def _factors(repairs: Iterable[Signature], column: str) -> Set[str]:
+    """The unit factors among ``repairs`` that are for ``column``."""
+    return {param for kind, col, param in repairs if kind == "rescale" and col == column}
+
+
+MEAN_SHIFT_ALERT = "approval_mean_shift"
+
+
+def _mean_shift(shifted: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The warning on a batch that was repaired only because of an approval. The approval waived the one test that tells
+    a unit change from a rate near the factor, and this batch is where that test would have refused: a feed that has
+    moved to a conversion rate looks exactly like this. The person answered the question, so the repair is applied."""
+    return {
+        "severity": "medium", "affected_columns": list(shifted),
+        "details": "; ".join(
+            f"column '{col}' was repaired under the approval of {proof['approval']['decided_by']}, but the batch's mean is "
+            f"{proof['mean_z']:.1f} standard errors from the baseline's" for col, proof in shifted.items()) + (
+            f". Without an approval more than {_WHOLE_UNITS_MEAN_Z:g} is refused, because a conversion rate does this too: "
+            "revoke the approval if the feed is no longer in plain units of the same currency"),
     }
 
 
@@ -478,6 +500,7 @@ class RecoveryLoop:
         self, drift_result: DriftDetectionResult, batch: BatchPayload,
         blocked: FrozenSet[Signature] = frozenset(),
         approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
+        lapsed: FrozenSet[Signature] = frozenset(),
     ) -> ProvenHealPlan:
         """Repair what the data proves, quarantine the rest, change nothing else.
 
@@ -498,11 +521,12 @@ class RecoveryLoop:
 
         ``approved`` maps the repairs a person approved for this source (``repair_proposals``) to who approved
         them and when. It authorizes, it does not apply: a whole-unit repair no batch can prove (BUG-622) is
-        applied only when its signature is here, and then only if this batch still proves it.
+        applied only when its signature is here, and then only if this batch still proves it. ``lapsed`` holds the
+        repairs whose approval ended: they are proposed again, never applied.
         """
         # detect() can block on Redis under the fleet state backend, and the rules
         # are a few passes over every row: keep both off the event loop.
-        return await asyncio.to_thread(self._prove_repairs, drift_result, batch, blocked, approved or {})
+        return await asyncio.to_thread(self._prove_repairs, drift_result, batch, blocked, approved or {}, lapsed)
 
     @staticmethod
     def _findings(drift: DriftDetectionResult) -> Dict[str, Dict[str, Any]]:
@@ -938,8 +962,10 @@ class RecoveryLoop:
         self, drift: DriftDetectionResult, batch: BatchPayload,
         blocked: FrozenSet[Signature] = frozenset(),
         approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
+        lapsed: FrozenSet[Signature] = frozenset(),
     ) -> ProvenHealPlan:
         approved = approved or {}
+        shifted: Dict[str, Dict[str, Any]] = {}  # the columns only an approval let through, with their proofs
         source = batch.source_id
         schema = self._detector.schema_baseline(source) or {}
         baseline = self._detector.baseline_distributions(source)
@@ -1108,8 +1134,7 @@ class RecoveryLoop:
                 for col in scale_seen:
                     dist = baseline.get(col)
                     values = [rows[i][col] for i in alive if rows[i].get(col) is not None]
-                    power, proof = prove_scale(
-                        values, dist, {sig[2] for sig in approved if sig[0] == "rescale" and sig[1] == col})
+                    power, proof = prove_scale(values, dist, _factors(approved, col), _factors(lapsed, col))
                     if power is not None and refuse_blocked(repair_signature("rescale", col, proof)):
                         continue
                     if power is None or dist is None:
@@ -1137,16 +1162,7 @@ class RecoveryLoop:
                         # proves it: the repair is applied like any other, and its proof says who approved it.
                         proof = {**proof, "approval": approved[repair_signature("rescale", col, proof)]}
                         if proof["mean_z"] > _WHOLE_UNITS_MEAN_Z:
-                            # The approval waived the one test that tells a unit change from a rate near the factor,
-                            # and this batch is where that test would have refused. Apply (the person answered it),
-                            # but say so: a feed that has since moved to a conversion rate looks exactly like this.
-                            alerts["approval_mean_shift"] = {
-                                "severity": "medium", "affected_columns": [col],
-                                "details": (
-                                    f"column '{col}': repaired under the approval of {proof['approval']['decided_by']}, "
-                                    f"but the batch's mean is {proof['mean_z']:.1f} standard errors from the baseline's, "
-                                    "a distance the whole-unit test would have refused; confirm the feed is still in "
-                                    "plain units and the same currency, then revoke the approval or approve it again")}
+                            shifted[col] = proof
                     elif proof.get("whole_units"):
                         # BUG-622: whole units (integer cents of a two-decimal amount) restore exactly, but a
                         # conversion by an exchange rate rounded to whole units gives whole numbers too, and a
@@ -1217,6 +1233,8 @@ class RecoveryLoop:
             for i in alive:
                 held[i] = reason
             alive, repairs = [], []
+        elif shifted:
+            alerts[MEAN_SHIFT_ALERT] = _mean_shift(shifted)
         return ProvenHealPlan(
             canary_evidence=evidence,
             rows=[rows[i] for i in alive],

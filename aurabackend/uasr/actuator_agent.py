@@ -971,7 +971,7 @@ def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> 
 
 
 def prove_scale(
-    values: List[Any], dist: Optional[ColumnDistribution], approved: Collection[str] = (),
+    values: List[Any], dist: Optional[ColumnDistribution], approved: Collection[str] = (), lapsed: Collection[str] = (),
 ) -> Tuple[Optional[int], Dict[str, Any]]:
     """Find the one power of ten that explains a drifted numeric column (ADR-002).
 
@@ -984,6 +984,9 @@ def prove_scale(
     column (ADR-002 phase 2c). A batch in whole units is held to a mean test that guesses whether the factor is a
     unit change or an exchange rate near it (``_WHOLE_UNITS_MEAN_Z``); a person has answered that, so the test
     is waived for an approved factor and the ordinary proof still decides. The proof then says ``approved``.
+    ``lapsed`` holds the factors whose approval ended with nobody having decided since. The test is waived for them
+    too, but the proof does not say ``approved``: the repair is proposed, so that a person is asked again instead of
+    the batch being held in silence.
     """
     if dist is None or _baseline_range(dist) is None:
         return None, {"reason": "the baseline column is not numeric, so no unit factor applies"}
@@ -1019,9 +1022,9 @@ def prove_scale(
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits, but so do {[10.0 ** n * m for m in near]}; "
             "the values do not pin the scale down")}
-    approved_here = whole_units and repr(10.0 ** n) in approved
+    param = repr(10.0 ** n)
     z = _mean_z(list(nums / 10.0 ** n), dist) if whole_units else 0.0
-    if whole_units and not approved_here and z > _WHOLE_UNITS_MEAN_Z:
+    if z > _WHOLE_UNITS_MEAN_Z and param not in approved and param not in lapsed:
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits only loosely (the batch's mean is {z:.1f} standard errors from the "
             "baseline's) and the values arrive as whole units, which a conversion rate near that factor "
@@ -1032,9 +1035,9 @@ def prove_scale(
         "inside_ratio": round(results[n][0], 6),
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
-        **({"whole_units": True} if whole_units else {}),
         # The mean test an approval waives is not forgotten: how far this batch's mean sits from the baseline's is
         # on the proof, so a drift after the approval (a conversion rate near the factor replacing the unit change)
         # is a number somebody can watch, and ``_prove_repairs`` raises it as a warning past the test's own limit.
-        **({"approved": True, "mean_z": round(z, 2)} if approved_here else {}),
+        **({"whole_units": True, "mean_z": round(z, 2)} if whole_units else {}),
+        **({"approved": True} if whole_units and param in approved else {}),
     }

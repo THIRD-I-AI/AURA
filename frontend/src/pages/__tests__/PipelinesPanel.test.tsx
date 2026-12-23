@@ -426,8 +426,8 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
   });
 
   it.each([
-    [409, 'already decided'],
-    [503, 'could not be recorded'],
+    [409, 'already decided on this repair, or their decision is still being recorded'],
+    [503, 'could not be recorded, so it is not in force'],
     [500, 'Could not approve the repair'],
   ])('explains a %i, keeps the button, and does not claim an approval', async (status, wording) => {
     approveMock().mockRejectedValue(httpError(status));
@@ -549,6 +549,28 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
     approve('eeee5555');
     await waitFor(() => expect(notice).toHaveTextContent(APPROVED));
     expect(approveMock()).toHaveBeenCalledExactlyOnceWith('eeee5555', 90);
+  });
+
+  it('does not call an approval that is still being recorded lapsed', async () => {
+    // Its expiry is already on the proposal, a quarter ahead. UASR's times are UTC without a zone: an hour from
+    // now must not read as the past in a zone east of Greenwich.
+    const inAnHour = new Date(Date.now() + 3_600_000).toISOString().slice(0, 19);
+    const anHourAgo = new Date(Date.now() - 3_600_000).toISOString().slice(0, 19);
+    await showRunWithHeal(healFor([source('orders', [
+      proposal('aaaa1111', { decided_by: 'sam', expires_at: inAnHour }),
+      proposal('bbbb2222', { column: 'tax', decided_by: 'sam', expires_at: anHourAgo }),
+    ])], { proposals: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('Column tax changed units by a factor of 100: restoring it is proposed, not applied. An earlier approval lapsed.');
+    expect(notice.textContent?.match(/An earlier approval lapsed\./g)).toHaveLength(1);
+  });
+
+  it('passes on what UASR says to check before approving', async () => {
+    const warning = "The last batch's mean is 4.1 standard errors from the baseline's, as after a currency conversion: check the currency before you approve this.";
+    await showRunWithHeal(healFor([source('orders', [proposal('aaaa1111', { warning })])], { proposals: 1 }));
+
+    expect(await screen.findByTestId('heal-notice')).toHaveTextContent(warning);
   });
 
   it('words a repair of another type, or without a factor, without inventing detail', async () => {
