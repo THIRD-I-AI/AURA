@@ -1,19 +1,19 @@
-# AURA on AWS free tier — $0/month deploy
+# AURA on one small AWS server — about $6/month
 
-One `t3.micro` running the gateway, the React frontend, and Caddy for TLS.
+One `t4g.small` (ARM, 2 GB) running the gateway, UASR, the React frontend, and Caddy for TLS.
 No RDS, no Redis, no load balancer, no NAT gateway. Those four are what
 normally turn a "small" AWS deploy into $50–100/month.
 
-**Read the cost section before you start.** AWS is the free part; the LLM
-provider is not.
+**Read the cost section before you start.** The server itself is free until
+31 December 2027; its disk, its address and the LLM provider are not.
 
 ---
 
 ## What actually runs, and what doesn't
 
-The prod stack is eleven services plus Postgres plus Redis and needs ~2 GB.
-A free-tier instance has **1 GB**. So this deploys a deliberately reduced
-topology — and the reduction is honest about what it costs.
+The prod stack is eleven services plus Postgres plus Redis and needs more than
+2 GB. So this deploys a deliberately reduced topology, sized to fit even a 1 GB
+`t3.micro` — and the reduction is honest about what it costs.
 
 | Works | Why it survives the cut |
 |---|---|
@@ -22,17 +22,18 @@ topology — and the reduction is honest about what it costs.
 | File upload → profile → query | Gateway-native, `/data/uploads` volume |
 | Dashboards, saved queries, query history | Gateway-native, SQLite-backed |
 | Financial audit + signed certificates | Runs **in-process inside the gateway** (see `CLAUDE.md`) |
+| Counterfactual estimators (TMLE, DR-learner, IV-2SLS) | In the gateway too: both backend services run the `causal-runtime` image |
+| UASR self-healing | Its own container, 220 MB |
 | External verification: `/jwks`, signed tree head, Merkle proofs | Gateway-native |
 
 | Won't work | Why |
 |---|---|
-| Counterfactual estimators (TMLE, DR-learner, IV-2SLS) | `base-runtime` image excludes dowhy/econml. Switch to `causal-runtime` **only** if you upsize the instance — the causal tier will not fit in 1 GB. |
 | External-DB connectors | Already broken end-to-end before deploy — see the connectors gap in `STATUS.md`. Not a deploy regression. |
 | Kafka streaming | Needs the `streaming-runtime` tier and a broker. |
 | Distributed scheduler | Gateway now proxies it (`/api/v1/scheduler/*`), but scheduler_service isn't in this profile's docker-compose — the routes have nothing to talk to here. Live only on the full stack (`docker-compose.yml`). |
 
-This table is the point of the file. A deploy that silently 500s on
-Counterfactuals is worse than one that tells you up front it isn't included.
+This table is the point of the file. A deploy that silently 500s on a feature is
+worse than one that tells you up front it isn't included.
 
 ---
 
@@ -42,9 +43,10 @@ Counterfactuals is worse than one that tells you up front it isn't included.
    certificate for a bare IP, and `shared/config.py` rejects an `http://` CORS
    origin in production — so there is no "just use the IP" shortcut. Free
    option: [DuckDNS](https://duckdns.org) gives you `yourname.duckdns.org`.
-2. **Images published to GHCR.** `.github/workflows/cd.yml` builds and pushes
-   `base-runtime` on a tag. The instance only ever *pulls* — never build on a
-   t3.micro, it cannot compile pandas wheels in 1 GB.
+2. **Images published to GHCR.** `.github/workflows/cd.yml` builds every image for
+   ARM and x86 and pushes them on a merge to `main` or a tag; one tag serves both
+   processors. The instance only ever *pulls* — it is too small to compile the
+   scientific packages.
 3. AWS CLI authenticated (`aws sts get-caller-identity` returns your account).
 
 ---
@@ -56,8 +58,11 @@ git tag v0.1.0 && git push origin v0.1.0     # triggers cd.yml
 ```
 
 This publishes four images for the release — `<version>-base`, `-causal`,
-`-streaming`, and `-frontend`. The free-tier deploy uses `-base` and
-`-frontend`.
+`-streaming`, and `-frontend`. This deploy uses `-causal` and `-frontend`.
+
+To try a change on a server before it is merged, run the workflow on its branch
+(`gh workflow run cd.yml --ref <branch>`): the images appear under the branch's
+name with `/` written as `-`, which is then the server's `AURA_TAG`.
 
 **Leave the package private.** The backend image contains the full application
 source, so flipping the package to public publishes the codebase to anyone who
@@ -74,7 +79,7 @@ the package is private) while an authenticated one returns 200:
 ```sh
 curl -s -o /dev/null -w "%{http_code}\n" -u "$GHCR_USER:$GHCR_TOKEN" \
   -H "Accept: application/vnd.oci.image.index.v1+json" \
-  https://ghcr.io/v2/<owner>/aura/manifests/0.1.1-base
+  https://ghcr.io/v2/<owner>/aura/manifests/0.1.1-causal
 ```
 
 ## Step 2 — launch the instance
@@ -97,16 +102,18 @@ aws ec2 create-key-pair --key-name aura --query KeyMaterial \
   --output text > ~/.ssh/aura.pem && chmod 400 ~/.ssh/aura.pem
 
 aws ec2 run-instances \
-  --image-id resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
-  --instance-type t3.micro \
+  --image-id resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \
+  --instance-type t4g.small \
   --key-name aura --security-group-ids sg-xxxx \
-  --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=30,VolumeType=gp3}' \
+  --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3,Encrypted=true}' \
+  --metadata-options HttpTokens=required,HttpPutResponseHopLimit=2 \
   --user-data file://bootstrap.sh \
   --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=aura}]'
 ```
 
-30 GB gp3 is the free-tier storage allowance — take all of it, the ML image
-layers are large.
+20 GB holds two releases of the images (a deploy keeps the previous one for a
+day), a week of local backups and room to spare. A volume can be grown while the
+server runs, never shrunk.
 
 Point your DuckDNS record at the public IP now, **before** first boot, so
 Caddy's certificate request succeeds on the first try. Let's Encrypt applies
@@ -135,23 +142,29 @@ Then open `https://yourname.duckdns.org`.
 
 ## Cost — the honest version
 
+us-east-1 list prices, December 2026, for an account past its first year:
+
 | Item | Cost |
 |---|---|
-| t3.micro, 750 h/month | $0 while free-tier hours last |
-| 30 GB gp3 EBS | $0 within the free-tier allowance |
+| t4g.small, 750 h/month | $0 until 31 December 2027 (the T4g free trial, open to every account), then about $12 |
+| 20 GB gp3 EBS | $1.60 |
+| Public IPv4 address | $3.65 |
+| Backups in S3 | cents |
 | Data transfer at zero users | $0 |
 | RDS / Redis / ALB / NAT | $0 — **not used, by design** |
 | **LLM API calls** | **Not $0.** The real bill. |
 
 Two things that will surprise you if nobody says them out loud:
 
-- **Free-tier EC2 hours expire.** After the account's free-tier window closes,
-  this instance becomes roughly $7–8/month. Set a billing alarm today:
-  `aws budgets create-budget` or the console's Billing → Budgets. A $1 alert
-  threshold is the cheapest insurance available.
+- **The trial ends, and sustained load is billed even during it.** From January
+  2028 the instance costs its full price. Until then, processor use above the
+  instance's baseline is charged unless its credit mode is `standard`
+  (`aws ec2 modify-instance-credit-specification`), which slows it down instead.
+  Set a billing alarm today: `aws budgets create-budget` or the console's
+  Billing → Budgets.
 - **One instance means one point of failure.** No autoscaling, no multi-AZ,
   and a stop/start changes the public IP unless you attach an Elastic IP
-  (free *while attached to a running instance*, billed when idle). This is the
+  (the same price as any public IPv4 address, attached or idle). This is the
   correct trade for a zero-user demo and the wrong one for a customer.
 
 ## Operating it
@@ -193,13 +206,10 @@ crontab -l   # confirm what's actually scheduled -- don't trust this README
 */15 * * * * flock -n /tmp/aura-redeploy.lock /opt/aura/deploy/aws-free-tier/redeploy.sh >> /opt/aura/deploy/aws-free-tier/redeploy.log 2>&1
 ```
 
-`crontab` was not installed on this box as of 2026-09-02 (see BUG-015) — if
-setting this up fresh, `sudo dnf install -y cronie && sudo systemctl enable
---now crond` first, same as the backup job above.
+`bootstrap.sh` installs cron but neither job: they need `.env` and a first start.
 
-If the gateway OOM-loops, check `docker stats` first. The usual causes are a
-`--workers` value above 1, or swapping to the `causal-runtime` image. Both
-exceed 1 GB on their own.
+If the gateway OOM-loops, check `docker stats` first. The usual cause is a
+`--workers` value above 1.
 
 ### Backups
 
@@ -214,12 +224,8 @@ AURA_S3_BACKUP_BUCKET=my-bucket ./backup.sh    # also syncs off the box
 ```
 
 Install it as a daily cron entry — a backup nobody runs is not a backup.
-**Confirm `crontab` is even installed first** (`which crontab` — it was
-missing entirely on the live box as of 2026-09-02, so this job had silently
-never run despite being documented here; install via
-`sudo dnf install -y cronie && sudo systemctl enable --now crond` on Amazon
-Linux 2023). The path below must match wherever this repo is actually
-checked out on the box (confirm with `pwd`, not this example):
+The path below must match wherever this repo is actually checked out on the box
+(confirm with `pwd`, not this example):
 
 ```sh
 15 3 * * * cd /opt/aura/deploy/aws-free-tier && AURA_S3_BACKUP_BUCKET=my-bucket ./backup.sh >> backup.log 2>&1
@@ -259,7 +265,7 @@ command. Run it from a workstation with an admin AWS session (`aws sts get-calle
 sent to it. The report is saved to `./restore-drill-<stamp>.log` (git-ignored). Exit status: `0` passed,
 `1` failed or could not complete, `2` bad usage, `3` teardown left something behind (named in the output).
 
-**What it proves.** On a fresh t3.small it clones the repo, pulls `.env` from SSM (`/aura/prod/env`) and
+**What it proves.** On a fresh t4g.small it clones the repo, pulls `.env` from SSM (`/aura/prod/env`) and
 the backup from S3, restores with the documented `./backup.sh --restore`, starts the gateway and UASR,
 and requires all of these to pass:
 
@@ -291,8 +297,8 @@ provider), `webhooks` (its test delivery posts to an external URL) and `backup_f
 They are reported and do not fail the drill; any *other* failing live check does. The list is
 `EXPECTED_OFFLINE` in `restore-drill-checks.py`.
 
-**Cost.** About 2–5 cents a run (a t3.small, 30 GB of gp3 and a public IPv4 address, billed per second
-while the drill runs).
+**Cost.** One or two cents a run (30 GB of gp3 and a public IPv4 address, billed per second while the drill
+runs; the t4g.small counts against the free trial's hours).
 
 ### Rolling back a bad deploy
 
