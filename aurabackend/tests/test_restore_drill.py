@@ -166,7 +166,9 @@ def test_the_instance_is_launched_locked_down():
     assert "--key-name" not in code, "no SSH key: the only way in is SSM"
     assert "authorize-security-group-ingress" not in code, "the security group must have no inbound rules"
     assert re.search(r"^PURPOSE=temporary-restore-drill$", _code(ORCHESTRATOR), re.M)
-    assert re.search(r"^INSTANCE_TYPE=t3\.small$", _code(ORCHESTRATOR), re.M)
+    # The processor of the instance and of its system image must agree, or the launch is refused.
+    assert re.search(r"^INSTANCE_TYPE=t4g\.small\b", _code(ORCHESTRATOR), re.M)
+    assert re.search(r"^AMI_PARAM=\S+-arm64$", _code(ORCHESTRATOR), re.M)
 
 
 def test_the_orchestrator_never_sends_anything_to_the_production_instance():
@@ -690,7 +692,7 @@ def test_the_drill_instance_is_the_only_target_and_production_is_only_described(
 def test_the_launch_carries_the_dead_man_switch_and_the_lockdown_flags(tmp_path, aws_shim):
     run = _run_with_fake_aws(tmp_path, aws_shim, DRILL, report=_onbox_report())
     (launch,) = [call for call in run.calls if call.startswith("ec2 run-instances")]
-    for flag in ("--instance-type t3.small", "--instance-initiated-shutdown-behavior terminate", "HttpTokens=required",
+    for flag in ("--instance-type t4g.small", "--instance-initiated-shutdown-behavior terminate", "HttpTokens=required",
                  "Encrypted=true", "DeleteOnTermination=true", "Value=temporary-restore-drill", "--associate-public-ip-address"):
         assert flag in launch, flag
     sent = (run.state / "userdata.txt").read_text(encoding="utf-8")

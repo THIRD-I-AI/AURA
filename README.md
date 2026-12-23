@@ -36,7 +36,7 @@ ED25519-signed and appended to a hash-chained ledger; and a MAPE-K worker watche
 | Drift **repair** (UASR auto-heal) | ✅ Working | Demonstrated end-to-end on live production (2026-09-09/10): a Kafka bootstrap that permanently disabled itself after one failure, and failed heals silently reported as successful, were both root-caused and fixed. **Auto-deploy is unconditional by default** (`UASR_RISK_TIERED=false`) — the human-approval gate is opt-in, not the default. See [Self-healing](#self-healing-what-is-and-is-not-automatic). |
 | Multi-tenant isolation | 🟡 Partial | Enforced on uploads, files, query history, workspaces, semantic models, synthetic jobs, collab rooms, streaming topics, HITL decisions. **Not** on several metadata tables, and JWT/tenant enforcement itself is off by default outside a recognized production environment — see [Tenancy](#tenancy-exactly-what-is-scoped). |
 | Human-in-the-loop approval queues | ✅ Working | Exception queue and Healing Queue; approve/reject decisions are themselves signed. A separate, older job-approval REST pair (`/jobs/{id}/approve|cancel`) always 404s — kept only so the published OpenAPI contract stays valid, and approves nothing. |
-| Deployment | 🟡 Single-node | Runs live on one t3.micro via `deploy/aws-free-tier/`. No HA, no autoscaling, single uvicorn worker. |
+| Deployment | 🟡 Single-node | Runs live on one small EC2 instance via `deploy/aws-free-tier/`. No HA, no autoscaling, single uvicorn worker. |
 | Backups | 🟡 Script only | `deploy/aws-free-tier/backup.sh` exists; no scheduled off-box retention is configured for you. |
 
 <details>
