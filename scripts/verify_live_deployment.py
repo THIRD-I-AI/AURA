@@ -177,6 +177,27 @@ def check_financial_audit_demo(v: Verifier) -> str:
     return "signed demo audit returned"
 
 
+def check_example_audit(v: Verifier) -> str:
+    """The front page's main button, pressed as a signed-in visitor, down to the public
+    check of the certificate it ends on. BUG-645: all five examples answered 503 on the
+    live site while this script reported every feature working, because nothing here ran one."""
+    r = v.client.post(f"{V1}/counterfactual/demo/compas_recidivism", headers=v._auth_headers())
+    r.raise_for_status()
+    job_url = f"{V1}/counterfactual/jobs/{r.json()['job_id']}"
+    deadline = time.monotonic() + 180  # the first run after a deploy is live; later ones are instant
+    while (job := v.client.get(job_url, headers=v._auth_headers()).json()).get("state") in ("queued", "running"):
+        if time.monotonic() > deadline:
+            raise AssertionError("the example audit is still running after 180 s")
+        time.sleep(2)
+    if job.get("state") != "succeeded":
+        raise AssertionError(f"the example audit failed: {job.get('error') or job}")
+    record_hash = job["artifact"]["audit_record_hash"]
+    check = v.client.get(f"{V1}/counterfactual/artifacts/{record_hash}/verify").json()
+    if check.get("verified") is not True:
+        raise AssertionError(f"its certificate does not verify without an account: {check}")
+    return "COMPAS example ran; its certificate verifies without an account"
+
+
 def check_query_history(v: Verifier) -> str:
     r = v.client.get(f"{V1}/query-history", headers=v._auth_headers())
     r.raise_for_status()
@@ -645,6 +666,7 @@ CHECKS: List[tuple[str, Callable[[Verifier], Optional[str]]]] = [
     ("login", check_login),
     ("jwks", check_jwks),
     ("financial_audit_demo", check_financial_audit_demo),
+    ("example_audit", check_example_audit),
     ("file_upload_profile", check_file_upload_profile),
     ("ledger_proof", check_ledger_proof),
     ("query_history", check_query_history),

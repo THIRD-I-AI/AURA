@@ -5887,6 +5887,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** an operator's approval queue fills with one duplicate proposal per batch.
 - **Fix:** pending. Skip the proposal when an approved shim already covers the drift, or deduplicate proposals per source and drift.
 
+## BUG-645: Every example audit on the front page fails on the live site
+- **Status:** fixed (PR #844)
+- **Found by:** pressing the front page's own buttons on the live site after the owner asked why the website is so untrue, 2026-12-23. All five had answered 503 there since the first deployment.
+- **Severity:** high (the page's main button, "Run the COMPAS audit", and all five rows of its table end in "The audit could not be started. Try again.")
+- **Root cause:** `run_demo` in `aurabackend/counterfactual_service/main.py` served an example only from a result computed ahead of time by `python -m counterfactual_service.warm_demos`, and answered 503 without one. No deploy script, compose file or image ever ran that command. It refused to compute the example itself because an audit would hold up the gateway's event loop, a reason that ended when audits of a user's own file moved to a process pool. `scripts/verify_live_deployment.py` never pressed the button, so 21 of 21 live checks passed.
+- **Failure scenario:** a visitor signs up, presses the page's main button and gets an error, every time.
+- **Fix:** PR #844. An example with no result yet runs in that same process pool, and the result, which has no tenant, is kept for the next visitor until the gateway restarts. The live checks now run the COMPAS example and check its certificate without signing in. All five examples were run with the real engine: signed, both or all three estimators, 18 to 53 s on a developer machine.
+
 ## BUG-639: The landing page's `.grid` class breaks every grid of the signed-in app
 - **Status:** fixed (PR #838)
 - **Found by:** looking at every screen after the owner asked whether the frontend looks good, 2026-12-23. Live since 2026-10-28 (d536d19).
