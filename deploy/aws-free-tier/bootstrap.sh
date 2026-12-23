@@ -9,7 +9,7 @@
 set -euxo pipefail
 
 # ── Swap ────────────────────────────────────────────────────────────────────
-# 2 GB of swap on a 1 GB instance. This is not belt-and-braces: importing
+# 2 GB of swap on a 1-2 GB instance. This is not belt-and-braces: importing
 # pandas + numpy + duckdb + langgraph briefly spikes well past steady-state
 # RSS, and without swap the gateway is OOM-killed mid-import and restart-loops
 # forever with no obvious error. Swap converts a hard failure into a slow
@@ -26,9 +26,15 @@ fi
 sysctl -w vm.swappiness=10
 grep -q '^vm.swappiness' /etc/sysctl.conf || echo 'vm.swappiness=10' >> /etc/sysctl.conf
 
-# ── Docker + compose v2 ─────────────────────────────────────────────────────
-dnf install -y docker git
-systemctl enable --now docker
+# ── System journal ──────────────────────────────────────────────────────────
+# By default it may take a tenth of the disk; on the first server it held 1.7 GB.
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=200M\n' > /etc/systemd/journald.conf.d/aura.conf
+systemctl restart systemd-journald
+
+# ── Docker + compose v2, and cron for the redeploy and backup jobs ──────────
+dnf install -y docker git cronie
+systemctl enable --now docker crond
 usermod -aG docker ec2-user
 
 if [ ! -x /usr/libexec/docker/cli-plugins/docker-compose ]; then
