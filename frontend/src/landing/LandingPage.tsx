@@ -205,7 +205,7 @@ export function LandingPage() {
 
       <main id="main">
         {/* ── Showcase: one audit row, three states ──────────────── */}
-        <section className="showcase grid" aria-labelledby="showcase-h">
+        <section className="showcase landing__grid" aria-labelledby="showcase-h">
           <h2 id="showcase-h" className="section-title showcase__title" data-reveal>From records to a seal</h2>
           <p className="showcase__state" data-reveal>Arrives</p>
           <div data-ui className="row row--queued" data-reveal>
@@ -232,7 +232,7 @@ export function LandingPage() {
         </section>
 
         {/* ── How it works: pinned fragment ──────────────────────── */}
-        <section id="how" className="how grid" aria-labelledby="how-h">
+        <section id="how" className="how landing__grid" aria-labelledby="how-h">
           <div className="how__steps">
             <h2 id="how-h" className="section-title">How an audit runs</h2>
             {STEPS.map((s, i) => (
@@ -282,7 +282,7 @@ export function LandingPage() {
         </div>
 
         {/* ── Proof: methods you can look up ─────────────────────── */}
-        <section className="proof grid" aria-labelledby="proof-h">
+        <section className="proof landing__grid" aria-labelledby="proof-h">
           <h2 id="proof-h" className="section-title proof__title" data-reveal>Methods you can look up</h2>
           <div className="proof__cols" data-reveal>
             {METHODS.map((m) => (
@@ -295,7 +295,7 @@ export function LandingPage() {
         </section>
 
         {/* ── List: the five scenarios ───────────────────────────── */}
-        <section className="scenarios grid" aria-labelledby="scen-h">
+        <section className="scenarios landing__grid" aria-labelledby="scen-h">
           <h2 id="scen-h" className="scenarios__title" data-reveal>
             <span className="scenarios__indent">Five decisions,</span> ready to audit
           </h2>
