@@ -1,6 +1,8 @@
 # Supervised Self-Healing — Risk-Tiered Human-in-the-Loop Shim Approval
 
-> **Status:** design / proposed (sprint S41). Not yet implemented.
+> **Status:** built in sprint S41, then replaced for data repairs by
+> [ADR-002](design/ADR-002-autonomous-self-healing-pipelines.md): only a repair the batch proves is applied,
+> and a generated one always waits for a person. Kept as the record of the design.
 > **Goal in one line:** turn UASR from *auto-deploy-only* into a **supervised
 > first responder** — it detects, diagnoses, generates, and sandbox-validates
 > a fix, then holds anything riskier than a proven template fix in an
