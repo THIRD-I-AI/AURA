@@ -11,7 +11,8 @@ The engine now builds those components from a config rewritten here:
 * the file watcher reads only the pipeline tenant's own upload directory, with a
   plain filename pattern (no separators, no ``..``, no ``**``);
 * the file sink and the DuckDB sink write only under
-  ``data/streaming_output/<tenant>/<pipeline>/``.
+  ``data/streaming_output/<tenant>/<pipeline>/`` (``AURA_STREAMING_OUTPUT_ROOT``
+  replaces ``data/streaming_output``).
 
 Any ``watch_dir`` / ``output_dir`` in the request is ignored rather than rejected, so
 a definition saved before this existed keeps running -- inside its own tenant.
@@ -26,7 +27,9 @@ from shared.storage import get_storage_backend
 from shared.storage.base import tenant_slug
 from shared.storage.local import LocalBackend
 
-STREAMING_OUTPUT_ROOT = os.path.join("data", "streaming_output")
+# A deployment must put this on its data volume: it also holds the rows UASR held from a stream, and the default is
+# relative, so in a container the next image update deletes it (BUG-637).
+STREAMING_OUTPUT_ROOT = os.getenv("AURA_STREAMING_OUTPUT_ROOT") or os.path.join("data", "streaming_output")
 
 _PLAIN_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 

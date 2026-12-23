@@ -3,6 +3,7 @@ sink used the paths in the request body as given, so a tenant could watch the pa
 every tenant's uploads (or any absolute path) and write output anywhere on the server."""
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 
@@ -90,3 +91,13 @@ def test_in_memory_duckdb_sink_is_left_alone():
     pipeline = _pipeline({"type": "simulated", "config": {}}, sinks=[{"type": "database", "config": {}}])
     sink = engine._create_sink(pipeline.sinks[0], pipeline)
     assert sink.config.get("path", ":memory:") == ":memory:"
+
+
+def test_a_deployment_can_put_the_output_on_its_data_volume(monkeypatch):
+    """BUG-637: the root was a fixed relative path, inside the container on a server."""
+    monkeypatch.setenv("AURA_STREAMING_OUTPUT_ROOT", os.path.join(os.sep, "data", "streaming_output"))
+    spec = importlib.util.find_spec("pipeline.streaming.path_confinement")
+    fresh = importlib.util.module_from_spec(spec)  # the root is read when the module loads
+    spec.loader.exec_module(fresh)
+    assert fresh.tenant_output_dir("acme", "spipe_1") == os.path.join(
+        os.sep, "data", "streaming_output", tenant_slug("acme"), "spipe_1")

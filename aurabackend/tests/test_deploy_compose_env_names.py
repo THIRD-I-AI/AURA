@@ -152,3 +152,34 @@ def test_state_paths_point_at_the_mounted_volume(service_name):
             f"/data volume, so whatever it points at is destroyed when the "
             f"container is replaced."
         )
+
+
+def test_streaming_output_held_rows_and_checkpoints_are_on_the_volume():
+    """BUG-637: the streaming output folder also holds the rows UASR held from a stream. Its default is relative, so
+    it was /app/data/streaming_output, inside the container, and every deploy deleted it."""
+    env = _compose()["services"]["api_gateway"]["environment"]
+    for name in ("AURA_STREAMING_OUTPUT_ROOT", "AURA_CHECKPOINT_DIR"):
+        assert str(env.get(name, "")).startswith("/data/"), f"{name} must be set to a folder on the /data volume"
+
+
+def test_the_nightly_backup_covers_every_folder_and_database_on_the_volume():
+    """BUG-636: backup.sh names what it copies, and a name it lacks is not an error: the webhook subscriptions were in
+    no backup, and a restore would have come up healthy without them."""
+    script = (_COMPOSE.parent / "backup.sh").read_text(encoding="utf-8")
+    folders = set(re.search(r'^FILE_DIRS="([^"]+)"', script, re.M).group(1).split())
+    databases = set(re.search(r'^SQLITE_DBS="([^"]+)"', script, re.M).group(1).split()) | {"uasr.duckdb"}
+    assert "cp /data/state/uasr.duckdb" in script
+    seen, missing = set(), []
+    for service_name in _PYTHON_SERVICES:
+        for name, value in _compose()["services"][service_name]["environment"].items():
+            match = re.search(r"/data/([^/\s]+)(?:/(\S+))?$", str(value))
+            if not match:
+                continue
+            top, rest = match.groups()
+            seen.add(top)
+            if top == "logs":  # rotated diagnostics, not data
+                continue
+            if (rest not in databases) if top == "state" else (top not in folders):
+                missing.append(f"{service_name}: {name}={value}")
+    assert {"state", "uploads", "keys", "logs"} <= seen, "the compose file changed shape; this test sees nothing"
+    assert not missing, f"not in the nightly backup: {missing}"
