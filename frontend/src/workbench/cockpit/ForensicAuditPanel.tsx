@@ -18,7 +18,7 @@ export function ForensicAuditPanel({ cf, runCf, selectNav }: Props) {
 
   return (
     <div className="aw-panel" data-testid="wb-cf">
-      <div className="aw-panel-head" style={{ padding: '14px 18px' }}>
+      <div className="aw-panel-head flex-wrap" style={{ padding: '14px 18px' }}>
         <div className="text-[14px] font-semibold">Forensic audit</div>
         <div className="aw-mono text-[10px] font-medium text-[var(--text3)]">{cf.status === 'done' && cf.hash ? cf.hash.slice(0, 12) + '…' : 'AS-2401 · AS-2201 · AS-2305'}</div>
         <div className="flex-1" />

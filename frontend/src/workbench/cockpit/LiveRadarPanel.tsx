@@ -12,8 +12,8 @@ type Props = {
 
 export function LiveRadarPanel({ radarModel, gatewayUp, onServiceClick }: Props) {
   return (
-    <div className="aw-panel grid grid-cols-[minmax(0,340px)_1fr] gap-0" data-testid="wb-radar">
-      <div className="flex items-center justify-center py-[18px] px-2 border-r border-[var(--hair)]">
+    <div className="aw-panel grid grid-cols-1 gap-0 sm:grid-cols-[minmax(0,340px)_1fr]" data-testid="wb-radar">
+      <div className="flex items-center justify-center border-b border-[var(--hair)] px-2 py-[18px] sm:border-r sm:border-b-0">
         <SystemRadar model={radarModel} size={320} onServiceClick={onServiceClick} />
       </div>
       <div className="flex flex-col min-w-0">

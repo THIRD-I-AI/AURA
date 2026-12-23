@@ -49,10 +49,11 @@ PULL_TIMEOUT=1200
 UP_TIMEOUT=300
 
 # Running via `sudo` (interactively or from cron) hits git's dubious-ownership
-# check whenever $REPO_ROOT isn't owned by root -- idempotent, so safe to run
-# every time rather than requiring a one-time manual `git config` step that
-# an unattended cron job can't do for itself.
-sudo git config --global --add safe.directory "$REPO_ROOT"
+# check whenever $REPO_ROOT isn't owned by root. Done here rather than as a
+# one-time manual step, which an unattended cron job can't do for itself, and
+# only when missing: `--add` appends a line on every run (BUG-638).
+sudo git config --global --get-all safe.directory | grep -qxF "$REPO_ROOT" \
+    || sudo git config --global --add safe.directory "$REPO_ROOT"
 
 echo "==> Fetching..."
 cd "$REPO_ROOT"
