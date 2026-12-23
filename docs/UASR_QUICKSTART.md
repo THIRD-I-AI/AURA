@@ -98,9 +98,14 @@ Everything else is held, not repaired, and the response says why. Known limits, 
   (`19.99 * 100` is `1998.9999999999998`) is evidence of the multiplication and is still repaired when the factor is
   proven, and so is a unit change past the column's recorded decimals (a one-decimal height sent x1000 must be a
   multiple of 100 to restore, which a conversion rounded to whole units misses 99 times in 100).
+- Those two routes prove **the multiplication, not the currency**. Amounts converted at a rate near 1 and rounded to
+  cents before they were multiplied come back as the converted amounts, marked healed. The same amounts with no unit
+  change pass as clean: no batch of ordinary size shows a rate near 1, so a change of currency has to come from the
+  vendor.
 - A unit change has to be **pinned down by the batch itself**: a few hundred rows of a wide column (a lognormal amount)
-  cannot tell x100 from x80 or x125 and are held with "the values do not pin the scale down". On the demo feed 1,000
-  rows against a 1,000-row baseline pin it; 120 rows against 400 do not (BUG-622). A column whose declared type changes
+  cannot tell x100 from x80 or x125 and are held with "the values do not pin the scale down". On the demo feed, against
+  its 1,000-row baseline, 92 of 100 batches of 1,000 rows pinned it and 100 of 100 of 2,000 rows; of batches of 120 rows
+  against a 400-row baseline, none did (BUG-622). A column whose declared type changes
   with its unit (integer cents sent with a schema snapshot that says `int`) is held without a proposal (BUG-631).
 - A unit change that makes the values **smaller** (cents to dollars, dollars to hundreds of dollars) on a column recorded
   to a fixed precision, or on whole numbers, is held with a reason that does not say why ("not exactly 0.01 times any

@@ -207,6 +207,25 @@ async def test_the_exact_restore_is_evidence_only_past_the_columns_precision(fac
         assert [r["amount"] for r in out["rows"]] == truth and out["proposed_repairs"] == []
 
 
+def _forties(n: int, seed: int) -> list:
+    """Two-decimal amounts around 40, whose float products with 100 are not all whole."""
+    rnd = random.Random(seed)
+    return [round(rnd.gauss(40, 5), 2) for _ in range(n)]
+
+
+@pytest.mark.parametrize("multiply", [lambda a: a * 100, lambda a: int(round(a * 1000))], ids=["floats x100", "mills x1000"])
+async def test_a_conversion_made_before_the_unit_change_comes_back_as_the_converted_amounts(multiply):
+    # The limit the quickstart states. Both routes prove the multiplication, and neither can know the currency: money
+    # is converted and rounded to cents first, and then every value restores exactly.
+    converted = [round(a * 0.98, 2) for a in _forties(300, 4)]
+    out = await _heal(1000, _rows([multiply(a) for a in converted], 1000), baseline=_forties(1000, 9))
+    assert out["healed"] is True and [r["amount"] for r in out["rows"]] == converted
+
+    # It is the detector's limit, not the repair's: with no unit change at all the same amounts pass as clean.
+    out = await _heal(1000, _rows(converted, 1000), baseline=_forties(1000, 9))
+    assert out["healed"] is True and out["repairs"] == [] and out["alerts"] == [] and len(out["rows"]) == 300
+
+
 async def test_a_small_cents_batch_is_held_with_the_reason_because_the_scale_is_not_pinned():
     # 120 rows of a wide lognormal column cannot tell x100 from x80 or x125: the factors fit alike.
     sent = _rows([_cents(a) for a in _amounts(120, 5)], 1000)
