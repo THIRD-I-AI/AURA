@@ -70,12 +70,7 @@ def _isolated_metadata_db():
 async def _tables(monkeypatch):
     await init_uasr_db()
     # No LLM in CI: the proposal path for an unproven fault falls back to templates.
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
     yield
-
-
-async def _no_llm(self, *a, **k):
-    return None
 
 
 def _rows(n: int, seed: int, **extra_cols):

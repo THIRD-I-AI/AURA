@@ -25,7 +25,7 @@ from starlette.requests import Request
 
 import metadata_store.db as _metadata_db
 from uasr import service
-from uasr.actuator_agent import SynthesisActuatorAgent, _restore_scaled, restore_scaled
+from uasr.actuator_agent import _restore_scaled, restore_scaled
 from uasr.db import get_session_factory, init_uasr_db
 from uasr.drift_detector import DriftDetector
 from uasr.models import BatchPayload
@@ -57,10 +57,6 @@ def _isolated_metadata_db():
         pass  # a pooled SQLite handle can still hold the file on Windows; a leftover temp file is harmless
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture(autouse=True)
 async def _uasr(monkeypatch):
     await init_uasr_db()
@@ -70,7 +66,6 @@ async def _uasr(monkeypatch):
     monkeypatch.setattr(service, "_canary", RepairCanary(3))
     monkeypatch.setattr(service, "_mapek_worker", None)
     monkeypatch.setattr(service, "_SHARED_SHIM_REGISTRY", False)
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
     yield
 
 
