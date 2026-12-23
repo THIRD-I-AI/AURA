@@ -15,7 +15,7 @@
 #
 # WHAT IT DOES: reads the production instance's subnet and VPC (read-only; nothing is ever sent to
 # it); creates a temporary IAM role + instance profile (read the backup bucket and one SSM
-# parameter) and a security group with no inbound rules; launches a t3.small from
+# parameter) and a security group with no inbound rules; launches a t4g.small from
 # restore-drill-userdata.sh; waits for SSM; runs restore-drill-onbox.sh on it; saves the report to
 # ./restore-drill-<stamp>.log; then ALWAYS terminates the instance, waits for it to die, and deletes
 # the profile, role and security group (trap ... EXIT, also on Ctrl-C).
@@ -26,9 +26,9 @@
 # Each of these must report PASS in the on-box report. restore-drill-onbox.sh holds the same list;
 # a test keeps them equal.
 REQUIRED_CHECKS="network_internal restore health db_integrity ledger_chains live_checks"
-INSTANCE_TYPE=t3.small
+INSTANCE_TYPE=t4g.small   # what production runs on: a restore onto another processor proves less
 VOLUME_GB=30
-AMI_PARAM=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+AMI_PARAM=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
 PURPOSE=temporary-restore-drill
 SSM_ONLINE_WAIT=900   # seconds for the new instance to register with SSM (its setup runs meanwhile)
 DRILL_WAIT=3900       # seconds for the on-box drill; its SSM executionTimeout is 3600

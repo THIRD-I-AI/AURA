@@ -39,11 +39,12 @@ RUN useradd --create-home --shell /bin/bash aura && mkdir -p /data && chown -R a
 
 # ── Base Runtime ─────────────────────────────────────────────────────────
 FROM base-os AS base-runtime
-COPY --from=base-builder /build/wheels /tmp/wheels
 COPY requirements.txt constraints.txt ./
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels -r requirements.txt -c constraints.txt \
-    && rm -rf /tmp/wheels
+# The wheels are mounted, not copied: a COPY is a layer of its own, and deleting the files in a later step leaves
+# them in the image (457 MB of the causal one).
+RUN --mount=type=bind,from=base-builder,source=/build/wheels,target=/tmp/wheels \
+    pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels -r requirements.txt -c constraints.txt
 COPY . .
 RUN mkdir -p /app/data/uploads /app/data/db && chown -R aura:aura /app/data
 ENV PYTHONPATH=/app
@@ -61,11 +62,10 @@ CMD ["uvicorn", "api_gateway.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 # ── Causal Runtime ───────────────────────────────────────────────────────
 FROM base-os AS causal-runtime
-COPY --from=causal-builder /build/wheels /tmp/wheels
 COPY requirements.txt requirements-causal.txt constraints.txt ./
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels -r requirements.txt -r requirements-causal.txt -c constraints.txt \
-    && rm -rf /tmp/wheels
+RUN --mount=type=bind,from=causal-builder,source=/build/wheels,target=/tmp/wheels \
+    pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels -r requirements.txt -r requirements-causal.txt -c constraints.txt
 COPY . .
 RUN mkdir -p /app/data/uploads /app/data/db && chown -R aura:aura /app/data
 ENV PYTHONPATH=/app
@@ -81,11 +81,10 @@ CMD ["uvicorn", "counterfactual_service.main:app", "--host", "0.0.0.0", "--port"
 
 # ── Streaming Runtime ────────────────────────────────────────────────────
 FROM base-os AS streaming-runtime
-COPY --from=streaming-builder /build/wheels /tmp/wheels
 COPY requirements.txt requirements-streaming.txt constraints.txt ./
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels -r requirements.txt -r requirements-streaming.txt -c constraints.txt \
-    && rm -rf /tmp/wheels
+RUN --mount=type=bind,from=streaming-builder,source=/build/wheels,target=/tmp/wheels \
+    pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir --no-index --find-links=/tmp/wheels -r requirements.txt -r requirements-streaming.txt -c constraints.txt
 COPY . .
 RUN mkdir -p /app/data/uploads /app/data/db && chown -R aura:aura /app/data
 ENV PYTHONPATH=/app

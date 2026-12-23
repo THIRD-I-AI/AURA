@@ -21,7 +21,7 @@ shutdown -h +150 "aura restore drill dead-man switch"
   curl -fsSL -o /usr/libexec/docker/cli-plugins/docker-compose \
     "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-$(uname -m)"
   chmod +x /usr/libexec/docker/cli-plugins/docker-compose
-  # Importing pandas + numpy + duckdb + langgraph spikes past the 2 GB of RAM a t3.small has.
+  # Importing pandas + numpy + duckdb + langgraph spikes past the 2 GB of RAM a t4g.small has.
   dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
   chmod 600 /swapfile
   mkswap /swapfile
