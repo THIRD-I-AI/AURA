@@ -130,6 +130,18 @@ async def test_org_fallback_requires_verified_email(oidc_env, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("claims", [
+    {"org_id": "bank-example::emea"},                              # inside bank-example's namespace
+    {"tid": "::"},
+    {"email": "eve@[IPv6:2001:db8::1]", "email_verified": True},   # an address literal is a valid email domain
+])
+async def test_an_organisation_whose_name_holds_the_tenant_separator_is_refused(oidc_env, monkeypatch, claims):
+    from shared.exceptions import AuthenticationError
+    with pytest.raises(AuthenticationError, match="'::'"):
+        await _sso_roundtrip(monkeypatch, {"sub": "idp|u5", **claims})
+
+
+@pytest.mark.asyncio
 async def test_unverified_email_cannot_choose_tenant(oidc_env, monkeypatch):
     """Tenant impersonation hardening: without an org claim AND without a
     VERIFIED email, we fail closed rather than trust a self-asserted domain."""
