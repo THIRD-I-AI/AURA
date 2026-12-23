@@ -5903,3 +5903,27 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `DiagnosticReflectorAgent._llm_diagnosis` (when the rule-based diagnosis was under 0.6 confident) and `SynthesisActuatorAgent._llm_shim` (when no template matched) called `shared.llm_provider.get_llm()` with the drift event: its type, severity, statistics, affected column names, the detector's description and a root-cause text. The UASR container reads the same `.env` as the gateway, so with any provider key (groq, gemini, ollama, openai) set, it would have used it. Both agents also took a model handle from `BaseAgent` when constructed. Measured: none of eight unproven-fault scenarios with planted values (category labels, junk cells, a person's name, a renamed column, a removed column, an unpinned scale, a null spike, repeated ids) reached the provider, because the rules and templates answered; no cell value was seen in a prompt, but a description string quoting a label could not be ruled out.
 - **Failure scenario:** a drift with no rule or template (semantic drift, an unknown type) sends the names of a partner's columns and statistics about them to an AI provider.
 - **Fix:** PR #830. Both call sites and their tests are removed (the fallback pass-through shim and the proposal for review remain), `BaseAgent.uses_llm = False` for the two agents so they are given no handle, and `tests/test_uasr_no_external_ai.py` fails the build if any module of `uasr/` or the client SDK imports a model provider's package or the platform's provider layer or names a hosted AI API, if either agent holds a handle, or if any kind of drift is diagnosed and given a shim while the provider layer is rigged to fail. The rest of the platform (chat, NL-to-SQL, planner, the DAR agents) still uses providers: that is a separate decision.
+
+## BUG-636: The nightly backup leaves out the webhook subscriptions and the stream checkpoints
+- **Status:** fixed (PR #837)
+- **Found by:** reading `backup.sh` against the live volume while preparing the server move, 2026-12-23: `/data/webhooks/subscriptions.json` held 50 subscriptions and no backup contained the folder.
+- **Severity:** medium (silent loss, but only after a restore)
+- **Root cause:** `deploy/aws-free-tier/backup.sh` copies the folders named in `FILE_DIRS` (`keys uploads audit artifacts uasr_parquet`). BUG-378 moved the webhook files to `/data/webhooks` and did not add the name; the stream checkpoints in `/data/checkpoints` were never named either. Nothing compared the list with the paths the compose file sets.
+- **Failure scenario:** the server is lost and restored from the newest backup. It comes up healthy, the restore drill passes, and every customer's webhooks are gone without an error.
+- **Fix:** both names are in `FILE_DIRS` (and in the drill's copy of the list). `tests/test_deploy_compose_env_names.py` fails when the compose file puts a folder or a database on the volume that `backup.sh` does not copy.
+
+## BUG-637: A streaming pipeline's output, and the rows UASR held from it, are deleted by the next deploy
+- **Status:** fixed (PR #837) for the deployed stack; pending for `docker-compose.prod.yml` and the Helm chart
+- **Found by:** the same check, 2026-12-23, by listing where the code writes files. Nothing had been lost at that time: `docker diff` showed no such file on the live server, which runs no streaming pipeline.
+- **Severity:** medium (ADR-002 promises that a held row is never lost; for streams on the server it was, at the next image update)
+- **Root cause:** `STREAMING_OUTPUT_ROOT` in `aurabackend/pipeline/streaming/path_confinement.py` was the fixed relative path `data/streaming_output`, so `/app/data/streaming_output` inside the gateway's container. The file sink, the DuckDB sink and `_aura_quarantine.duckdb` (`pipeline/streaming/heal.py`) all live there, and a deploy replaces the container. The checkpoints were on the volume only by accident: their default climbs four folders from `state_manager.py`, which in the image is `/`.
+- **Failure scenario:** UASR holds a bad batch from a stream for review; a merge to `main` deploys within 15 minutes; the held rows no longer exist, and the run's record still says they were quarantined.
+- **Fix:** `AURA_STREAMING_OUTPUT_ROOT` sets the folder, and the deployed compose file points it and `AURA_CHECKPOINT_DIR` at `/data`; both folders are in the nightly backup. The production compose file and the Helm chart still lack a volume for it, the same gap as BUG-630.
+
+## BUG-638: Every run of redeploy.sh adds a line to root's git settings
+- **Status:** fixed (PR #837)
+- **Found by:** the same check, 2026-12-23: 10,310 identical lines (237 KB) on the live server.
+- **Severity:** low
+- **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
+- **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
+- **Fix:** the line is added only when it is missing.
