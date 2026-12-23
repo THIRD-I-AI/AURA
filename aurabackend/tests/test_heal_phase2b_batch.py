@@ -48,17 +48,11 @@ from shared.storage.base import tenant_slug
 from tests.accuracy.datasets import make_dataset, sample, strict_equal
 from tests.accuracy.faults import build_trial
 from uasr import service
-from uasr.actuator_agent import SynthesisActuatorAgent
 from uasr.db import get_session_factory, init_uasr_db
-from uasr.reflector_agent import DiagnosticReflectorAgent
 
 pytestmark = pytest.mark.pipeline_heal
 
 _REAL_CLIENT = httpx.AsyncClient
-
-
-async def _no_llm(self, *a, **k):
-    return None
 
 
 class _Uasr:
@@ -108,8 +102,6 @@ async def uasr(tmp_path, monkeypatch):
     from shared.storage import reset_storage_backend
     reset_storage_backend()
     # No LLM in CI: the proposal path an unproven fault takes would reach the network.
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
-    monkeypatch.setattr(DiagnosticReflectorAgent, "_llm_diagnosis", _no_llm)
     original = (_metadata_db.DATABASE_URL, _metadata_db._engine, _metadata_db._session_factory)
     _metadata_db.DATABASE_URL = f"sqlite+aiosqlite:///{tmp_path / 'uasr.db'}"
     _metadata_db._engine = None

@@ -70,10 +70,6 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture(autouse=True)
 async def _uasr(monkeypatch):
     """Fresh real detector, recovery loop and canary (N batches); queue input."""
@@ -88,7 +84,6 @@ async def _uasr(monkeypatch):
     monkeypatch.setenv("UASR_MAPEK_ENABLED", "true")
     monkeypatch.delenv("UASR_KAFKA_SERVERS", raising=False)
     # No LLM in CI: the proposal path for an unproven fault falls back to templates.
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
     yield
     if service._mapek_worker is not None:
         await service._mapek_worker.stop()

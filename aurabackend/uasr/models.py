@@ -335,7 +335,8 @@ class ShimResult(BaseModel):
     # S41: which generator produced the shim — drives the risk gate.
     # "template" = deterministic; the actuator's own templates are not proven on
     # the data, so it marks them requires_human_review (ADR-002 phase 2a).
-    # "llm" / "fallback" / "cross_source_borrowed" = never deployed automatically.
+    # "fallback" / "cross_source_borrowed" (and "llm", which nothing produces any more) = never deployed
+    # automatically.
     generation_method: str = "template"
     validation_passed: bool = False
     post_kl_divergence: Optional[float] = None

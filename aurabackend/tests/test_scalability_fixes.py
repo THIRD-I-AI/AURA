@@ -23,10 +23,9 @@ async handler freezes every concurrent request for every tenant. Covers:
   * FIX 6 — pipeline/generator.py's PipelineGenerator.suggest_steps calls the
     sync LLM SDK (generate_json / generate fallback) inline; it must be
     offloaded via asyncio.to_thread, same as PipelineGenerator.generate.
-  * FIX 7 — uasr/reflector_agent.py's _llm_diagnosis (the LLM-assisted
-    fallback in the MAPE-K diagnosis step) calls the sync llm.generate_json
-    inline; it must be offloaded via asyncio.to_thread, same as the other
-    LLM call sites above.
+  * FIX 7 — gone: uasr/reflector_agent.py no longer has an LLM-assisted
+    diagnosis at all (UASR depends on no external AI; see
+    tests/test_uasr_no_external_ai.py).
   * FIX 8 — uasr/mapek_worker.py's _run_forever calls
     self._analyze_detect_drift(batch) (-> DriftDetector.detect) inline on
     every consumed batch; it must be offloaded via asyncio.to_thread, same
@@ -434,63 +433,6 @@ async def test_generate_llm_fallback_does_not_block_event_loop(monkeypatch):
     assert ticks >= 20, (
         f"only {ticks} ticker iterations ran during generate() — "
         "the event loop was blocked by a synchronous generate_json()/generate() call"
-    )
-
-
-# ── FIX 7 — reflector_agent._llm_diagnosis must not block the event loop ─
-
-
-@pytest.mark.asyncio
-async def test_llm_diagnosis_does_not_block_event_loop(monkeypatch):
-    from uasr.models import DriftDetectionResult, DriftType
-    from uasr.reflector_agent import DiagnosticReflectorAgent
-
-    class _SlowJsonLLM:
-        def generate_json(self, messages, **kwargs):
-            time.sleep(0.5)
-            return {
-                "root_cause": "schema drift",
-                "hypothesis": "upstream column renamed",
-                "suggested_action": "remap column",
-                "confidence": 0.8,
-            }
-
-        def is_available(self) -> bool:
-            return True
-
-    monkeypatch.setattr("shared.llm_provider.get_llm", lambda **kwargs: _SlowJsonLLM())
-
-    agent = DiagnosticReflectorAgent()
-    drift = DriftDetectionResult(
-        source_id="src-1",
-        batch_id="batch-1",
-        drift_detected=True,
-        drift_type=DriftType.SCHEMA,
-        affected_columns=["revenue"],
-    )
-
-    ticks = 0
-    stop = False
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop:
-            ticks += 1
-            await asyncio.sleep(0.01)
-
-    ticker_task = asyncio.create_task(ticker())
-    diagnosis = await agent._llm_diagnosis(drift, error_logs=[])
-    stop = True
-    await ticker_task
-
-    assert diagnosis is not None
-    assert diagnosis.root_cause == "schema drift"
-    # ~0.5s of "LLM" time / 10ms tick period == ~50 ticks if the loop stayed
-    # live the whole time. A blocked loop services at most the handful of
-    # ticks that happened to run before the sync call started.
-    assert ticks >= 10, (
-        f"only {ticks} ticker iterations ran during _llm_diagnosis — "
-        "the event loop was blocked by a synchronous generate_json() call"
     )
 
 
