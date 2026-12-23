@@ -192,6 +192,9 @@ class RepairProposal(Base):
     decision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     decided_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
     expires_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
+    # The audit ledger's record of the decision. Null while it is being written, and an approval authorizes nothing
+    # until it is there.
+    ledger_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 
 class DistributionSnapshot(Base):

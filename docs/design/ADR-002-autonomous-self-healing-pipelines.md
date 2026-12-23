@@ -256,8 +256,9 @@ adds what to do next, because a held batch that nobody is told about heals nothi
   Nothing statistical can promise more: at small batch sizes a rate near 1 stays invisible, which is why a person
   approves only after the vendor confirms the unit and currency.
 - **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, until when,
-  the repair, a digest of the note) and the decision is not made if the ledger cannot record it in time. The receipt of every batch
-  the approval applied names it in `repairs[].proof.approval`.
+  the repair, a digest of the note) and the decision is not made if the ledger cannot record it in time; an approval
+  authorizes nothing until its record is there. The receipt of every batch the approval applied names it in
+  `repairs[].proof.approval`.
 - **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
   (`heal.proposals`, and `proposed_repairs` per source), in the stream's metrics, through the gateway
   (`/api/v1/uasr/proposals`), the SDK and its CLI. `quarantine_only` never applies an approved repair: the batch is held

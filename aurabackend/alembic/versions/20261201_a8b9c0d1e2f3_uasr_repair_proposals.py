@@ -49,6 +49,7 @@ def upgrade() -> None:
         sa.Column('decision_note', sa.Text(), nullable=True),
         sa.Column('decided_at', sa.DateTime(), nullable=True),
         sa.Column('expires_at', sa.DateTime(), nullable=True),
+        sa.Column('ledger_hash', sa.String(length=64), nullable=True),
         sa.UniqueConstraint('source_id', 'repair_type', 'column_name', 'param', name='uq_uasr_repair_proposals_repair'),
     )
     op.create_index('ix_uasr_repair_proposals_source_id', 'uasr_repair_proposals', ['source_id'], unique=False)

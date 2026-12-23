@@ -1617,28 +1617,32 @@ async def _decide_proposal(
     The status test and the caller's tenant are part of the UPDATE, so two people deciding at once cannot both win and
     another tenant's call changes nothing (BUG-262, BUG-272, as for a recovery). The decision is not made unless the
     ledger records it: an approval changes what UASR does to the next batch on its own, so one nobody can find in the
-    audit trail is worse than none."""
+    audit trail is worse than none. A heal that runs in between does not see the approval (``repair_proposals.approvals``)."""
     before = await repair_proposals.get(db, proposal_id)
     if before is None or not _visible(request, before.source_id):
         raise HTTPException(status_code=404, detail=f"Proposal '{proposal_id}' not found")
     prior = {"status": before.status, "decided_by": before.decided_by, "decision_note": before.decision_note,
-             "decided_at": before.decided_at, "expires_at": before.expires_at}
-    won = await repair_proposals.claim(
-        db, proposal_id, to=to, allowed_from=allowed_from, who=who, note=note,
+             "decided_at": before.decided_at, "expires_at": before.expires_at, "ledger_hash": before.ledger_hash}
+    # From the status read above and no other: ``prior`` is what a failed ledger write puts back.
+    won = before.status in allowed_from and await repair_proposals.claim(
+        db, proposal_id, to=to, allowed_from=(before.status,), who=who, note=note,
         owned=_owned(request, RepairProposal.source_id), expires_at=expires_at)
     current = await repair_proposals.get(db, proposal_id)
     if not won:
-        raise HTTPException(
-            status_code=409, detail=f"Proposal '{proposal_id}' is '{current.status}', so it cannot be {to}")
+        why = ("has a decision that is still being recorded; try again in a few seconds" if current.status in allowed_from
+               else f"is '{current.status}', so it cannot be {to}")
+        raise HTTPException(status_code=409, detail=f"Proposal '{proposal_id}' {why}")
     await db.refresh(current)
     try:
-        await repair_proposals.record_decision(caller_tenant(request), current, to, who, note)
+        recorded = await repair_proposals.record_decision(caller_tenant(request), current, to, who, note)
     except Exception:
         logger.exception("could not chain the %s decision on proposal %s into the audit ledger", to, proposal_id)
         await repair_proposals.revert(db, proposal_id, was=prior)
         raise HTTPException(
             status_code=503,
             detail="The audit ledger could not record the decision in time, so the decision was not made") from None
+    await repair_proposals.confirm(db, proposal_id, recorded["record_hash"])
+    await db.refresh(current)
     return current
 
 
