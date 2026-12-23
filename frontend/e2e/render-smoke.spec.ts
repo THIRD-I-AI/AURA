@@ -90,4 +90,21 @@ test.describe('workbench grids get their own columns (BUG-639)', () => {
     const text = (await page.getByTestId('wb-radar').locator('> *').last().boundingBox())!;
     expect(text.width).toBeGreaterThan(400);
   });
+
+  test('on a phone the radar sits above its text and nothing runs off the screen', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await gotoAuthed(page, '/workbench');
+
+    const parts = page.getByTestId('wb-radar').locator('> *');
+    await expect(parts.first()).toBeVisible();
+    const radar = (await parts.first().boundingBox())!;
+    const text = (await parts.last().boundingBox())!;
+    expect(text.y).toBeGreaterThan(radar.y + radar.height / 2);
+
+    // The page hides sideways overflow, so what is cut off has to be asked of each element.
+    const cutOff = await page.locator('#wb-main').evaluate((main) => [...main.querySelectorAll('*')]
+      .filter((el) => el.getBoundingClientRect().right > window.innerWidth + 1 && !el.closest('.overflow-x-auto'))
+      .map((el) => el.textContent));
+    expect(cutOff).toEqual([]);
+  });
 });

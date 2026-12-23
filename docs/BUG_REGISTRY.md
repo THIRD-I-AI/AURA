@@ -5894,6 +5894,7 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `frontend/src/landing/landing.css` styled a class named `.grid` with twelve columns and a gutter. Vite bundles every stylesheet into one file, and a plain rule beats all Tailwind utilities, which sit in `@layer utilities`, so each `grid` element of the app got twelve columns whatever its `grid-cols-*` said (one column on a phone).
 - **Failure scenario:** at 1440 px the cockpit's six tiles fill half the row, the radar's text runs down a 98 px strip, a dashboard card is 98 px wide with its name cut to "Sales …", and the initials and icons that a grid centers sit at the left edge of their box.
 - **Fix:** PR #838. The class is `.landing__grid`. `src/styles/globalClassNames.test.ts` fails when any stylesheet gives a Tailwind utility's name a plain rule, and `e2e/render-smoke.spec.ts` checks in a real browser that the tiles fill the row and the radar text has room.
+- **Also fixed there (phones):** the leak had been hiding that the radar panel keeps two columns on a 390 px screen, so it now stacks below 640 px. The query history ran off the screen (it scrolls sideways now), the audit panel's last role button was cut off, and the closed menu cast its shadow on the page's left edge. The same browser test fails when anything in the cockpit is cut off at 390 px.
 
 ## BUG-634: UASR's diagnosis step could send a summary of a drift to an external AI provider
 - **Status:** fixed (PR #830)
