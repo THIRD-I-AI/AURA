@@ -1,7 +1,7 @@
 /* Live System Radar — honest data model.
    The radar maps the *real* AURA topology, not geography:
      • a central hub  = the AURA gateway / core
-     • service nodes  = the backend services reported by /health
+     • service nodes  = the backend services reported by /api/v1/system/health
      • source rings   = streaming pipelines / data sources; each pulses when
                         its drift severity rises
      • recovery arcs  = an animated arc from a source to the core when a shim
@@ -9,9 +9,11 @@
    Every field is derived from a live endpoint. When we have no data we say so
    with an honest glyph state — we never fabricate a healthy/verified signal. */
 
+import type { SystemHealth } from '../../services/api';
+
 export type Severity = 'none' | 'low' | 'medium' | 'high' | 'critical';
 
-/** A backend service reported by /health. */
+/** A backend service reported by /api/v1/system/health. */
 export interface RadarService {
   id: string;
   /** Short display label. */
@@ -53,3 +55,12 @@ export const SEVERITY_COLOR: Record<Severity, string> = {
 export const SEVERITY_RANK: Record<Severity, number> = {
   none: 0, low: 1, medium: 2, high: 3, critical: 4,
 };
+
+/** The services in a health report, as radar nodes. The gateway's own /health lists its database and
+    data folder instead, and those are not services (BUG-642). */
+export const radarServices = (report: SystemHealth): RadarService[] =>
+  Object.entries(report.services).map(([id, { status }]) => ({
+    id,
+    label: id.replace(/[_-]?service$/i, '').slice(0, 12),
+    up: status === 'healthy',
+  }));

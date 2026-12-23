@@ -5904,6 +5904,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** in the light theme 493 of 1,379 texts on the signed-in screens are below 4.5:1 (the grey labels 2.1:1, the terminal's dataset sizes 1.5:1), and 8 of 172 on the public pages.
 - **Fix:** PR #839. Both stylesheets take every colour from `tokens.css`, the light theme's text colours are deeper, and app panels are lighter than the page, as they are in the dark theme. `e2e/render-smoke.spec.ts` opens every screen in both themes and fails on any text under 4.5:1.
 
+## BUG-642: The cockpit counts the gateway's own checks as services, so it says "all systems verified" while the healing service is down
+- **Status:** fixed (PR #841)
+- **Found by:** naming the dots on the cockpit's radar, 2026-12-23: they were `db` and `data_dir`. Live since the radar shipped (63af4d7c); the live gateway's `/health` lists the same two.
+- **Severity:** medium (a false claim of health; no data is wrong)
+- **Root cause:** the cockpit and the terminal's radar read the gateway's `/health`, whose `checks` are its database and data folder. The services are in `GET /api/v1/system/health`, which only the terminal's ops view read. The badge did not look at services at all, only at the gateway and the ledger.
+- **Failure scenario:** stop UASR: the cockpit still shows "Services healthy 2/2" and "ALL SYSTEMS VERIFIED", with two blue dots on the radar.
+- **Fix:** PR #841. Both read the service report; the tile and the badge name what is not healthy, and services count as unknown when the report cannot be read. The gateway also asked a stopped UASR two questions in turn (4.7 s, against the page's 5 s limit); it now asks them together (2.5 s).
+
 ## BUG-641: Some style classes do nothing: `text-base` sets a colour, `text-2xl` is 28 px, and form labels ignore every class
 - **Status:** fixed (PR #840)
 - **Found by:** putting the signed-in app's text on one type scale, 2026-12-23.

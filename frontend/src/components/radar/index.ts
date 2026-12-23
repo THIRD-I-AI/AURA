@@ -9,4 +9,4 @@ export type {
   RadarSource,
   Severity,
 } from './types';
-export { SEVERITY_COLOR, SEVERITY_RANK } from './types';
+export { SEVERITY_COLOR, SEVERITY_RANK, radarServices } from './types';

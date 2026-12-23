@@ -30,7 +30,7 @@ export default function TerminalRadarRail() {
           className="terminal-radar-dot"
           style={{
             background:
-              model.gatewayUp === false
+              model.gatewayUp === false || down > 0
                 ? 'var(--danger)'
                 : model.gatewayUp
                   ? 'var(--accent)'
@@ -39,8 +39,10 @@ export default function TerminalRadarRail() {
         />
         <span className="terminal-radar-label">SYSTEM RADAR</span>
         <span className="terminal-radar-meta">
-          {model.gatewayUp === null ? 'checking' : model.gatewayUp ? `${model.services.length} services` : 'offline'}
-          {down > 0 ? ` · ${down} down` : ''}
+          {model.gatewayUp === null ? 'checking'
+            : !model.gatewayUp ? 'offline'
+            : model.services.length > 0 ? `${model.services.length} services` : 'services unknown'}
+          {down > 0 ? ` · ${down} not healthy` : ''}
           {drifting > 0 ? ` · ${drifting} drifting` : ''}
         </span>
         <span className="terminal-radar-caret">{open ? '▾' : '▸'}</span>
