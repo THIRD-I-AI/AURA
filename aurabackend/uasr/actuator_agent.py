@@ -36,13 +36,14 @@ class SynthesisActuatorAgent(BaseAgent):
     """
     Generates Python-based data transformation shims to repair drift.
 
-    Two-tier generation:
-      1. Template-based (instant, no LLM) for common patterns
-      2. LLM-assisted for complex transformations
+    Two-tier generation: a template for a common pattern, else a pass-through that logs the
+    drift. No model provider is involved: UASR depends on no external AI (``uses_llm``), and
+    ``tests/test_uasr_no_external_ai.py`` fails the build if a path to one appears.
     """
 
     name = "SynthesisActuatorAgent"
     description = "Generates JIT shim scripts to bridge detected data drift."
+    uses_llm = False
 
     async def _run(self, ctx: AgentContext, result: AgentResult) -> AgentResult:
         await self._report("Generating recovery shim…", 10)
@@ -100,11 +101,6 @@ class SynthesisActuatorAgent(BaseAgent):
                 f"ADR-002: the {_template_name(shim_code)} template is not a proven repair; "
                 "it is proposed for review and never applied automatically"
             )
-
-        if not shim_code:
-            await self._report("Using LLM for shim generation…", 50)
-            generation_method = "llm"
-            shim_code = await self._llm_shim(drift_type, drift_vector, diagnosis)
 
         if not shim_code:
             generation_method = "fallback"
@@ -441,52 +437,6 @@ class SynthesisActuatorAgent(BaseAgent):
     # ────────────────────────────────────────────────────────────────
     # LLM-assisted shim generation
     # ────────────────────────────────────────────────────────────────
-
-    async def _llm_shim(
-        self,
-        drift_type: str,
-        drift_vector: Dict[str, Any],
-        diagnosis: DiagnosisResult,
-    ) -> Optional[str]:
-        """Use LLM to generate a shim for complex drift patterns."""
-        try:
-            from shared.llm_provider import get_llm
-
-            llm = get_llm()
-            if not llm or not llm.is_available():
-                return None
-
-            prompt = [
-                (
-                    "You are a data engineer writing a Python transformation function. "
-                    "Generate a self-contained Python function called `transform(rows: list[dict]) -> list[dict]` "
-                    "that fixes the following data drift issue. The function receives a list of row dicts "
-                    "and must return the corrected list. Include a module docstring. "
-                    "Do NOT use any external libraries. Only use the Python standard library. "
-                    "Return ONLY the Python code, no markdown fences."
-                ),
-                json.dumps({
-                    "drift_type": drift_type,
-                    "root_cause": diagnosis.root_cause,
-                    "hypothesis": diagnosis.hypothesis,
-                    "suggested_action": diagnosis.suggested_action,
-                    "drift_vector": drift_vector,
-                }),
-            ]
-
-            code = await asyncio.to_thread(llm.generate, prompt)
-            if code and "def transform" in code:
-                # Strip markdown fences if present
-                cleaned = code.strip()
-                if cleaned.startswith("```"):
-                    cleaned = cleaned.split("\n", 1)[-1]
-                if cleaned.endswith("```"):
-                    cleaned = cleaned.rsplit("```", 1)[0]
-                return cleaned.strip()
-        except Exception as exc:
-            logger.warning("LLM shim generation failed: %s", exc)
-
-        return None
 
     # ────────────────────────────────────────────────────────────────
     # Fallback shim

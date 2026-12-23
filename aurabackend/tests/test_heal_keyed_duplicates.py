@@ -227,10 +227,6 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture
 async def _uasr(_isolated_metadata_db, monkeypatch):
     await init_uasr_db()
@@ -240,8 +236,6 @@ async def _uasr(_isolated_metadata_db, monkeypatch):
     monkeypatch.setattr(service, "_canary", RepairCanary(3))
     monkeypatch.setattr(service, "_mapek_worker", None)
     monkeypatch.setattr(service, "_SHARED_SHIM_REGISTRY", False)
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
-    monkeypatch.setattr(DiagnosticReflectorAgent, "_llm_diagnosis", _no_llm)
     source = f"keyed_{uuid.uuid4().hex[:8]}"
     detector.register_baseline(source, BatchPayload(
         source_id=source, columns=COLUMNS, rows=_rows(500, 1), metadata={"key_columns": ["order_no"]}))

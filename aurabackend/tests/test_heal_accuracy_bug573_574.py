@@ -296,16 +296,10 @@ def _isolated_metadata_db():
         pass
 
 
-async def _no_llm(self, *a, **k):
-    return None
-
-
 @pytest.fixture
 async def _heal_db(_isolated_metadata_db, monkeypatch):
     await init_uasr_db()
     # No LLM in CI: the proposal path for an unproven fault would reach the network.
-    monkeypatch.setattr(SynthesisActuatorAgent, "_llm_shim", _no_llm)
-    monkeypatch.setattr(DiagnosticReflectorAgent, "_llm_diagnosis", _no_llm)
     yield
 
 
