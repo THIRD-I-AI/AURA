@@ -1,4 +1,5 @@
-# AURA — AWS free-tier topology (single t3.micro, 1 GB RAM)
+# AURA — AWS free-tier topology (one t4g.small, ARM, 2 GB RAM; sized to still fit
+# the 1 GB t3.micro it first ran on)
 #
 # This is NOT docker-compose.prod.yml with fewer services. Three deliberate
 # differences, each forced by the 1 GB ceiling:
@@ -12,12 +13,13 @@
 #      single largest cost item and a Postgres container is ~200 MB of RAM we
 #      do not have. persistence.py already supports SQLite (it is the dev
 #      default), so this is a config change, not a code change.
-#   3. TWO tiers, not one. The gateway runs causal-runtime because the
-#      dowhy/econml estimators live there; on base it degraded to the single
-#      dependency-free estimator (IV) and rated its own jobs low confidence.
-#      Measured cost of the switch: gateway 210MiB -> ~390MiB, peak 402MiB of
-#      its 520m ceiling, no OOM. uasr_service stays on base (numpy only), so
-#      only one container pays for the causal wheels.
+#   3. ONE backend image, the causal tier, for both services. The gateway needs
+#      causal-runtime because the dowhy/econml estimators live there; on base
+#      it degraded to the single dependency-free estimator (IV) and rated its
+#      own jobs low confidence. Measured cost of the switch: gateway 210MiB ->
+#      ~390MiB, peak 402MiB of its 520m ceiling, no OOM. uasr_service imports
+#      numpy and nothing heavier, so the tier does not change its memory, and
+#      an image of its own would only cost the disk 1.2 GB per release.
 #
 # causal_service (aurabackend/causal_service/, DoWhy-GCM root-cause
 # attribution over an ad-hoc metric/table, distinct from the in-process
@@ -27,7 +29,7 @@
 # importing dowhy/scipy/sklearn/statsmodels is realistically another
 # ~150-250MB, which this box does not have: the gateway is already at 402MiB
 # peak of its 520m ceiling on the causal-runtime image, uasr_service holds
-# 220m, and the box has 916m total. Wiring this in on the free tier needs a
+# 220m, and a t3.micro has 916m total. Wiring this in on the free tier needs a
 # real budget decision (bump the instance, or share dowhy in-process instead
 # of a second copy) — flagging rather than silently adding a service that
 # would OOM the box on first real request. It IS added to the full/root
@@ -44,11 +46,11 @@ name: aura
 # Must match what .github/workflows/cd.yml actually publishes, which is not
 # obvious from reading it: IMAGE_NAME is ${{ github.repository }} (so the image
 # is <owner>/aura, NOT aura-backend), and `flavor: suffix=-<matrix.suffix>`
-# appends the tier — so target `base-runtime` publishes the tag `-base`, not
-# `-base-runtime`. Tag v0.1.0 therefore yields:
-#     ghcr.io/third-i-ai/aura:0.1.0-base
+# appends the tier — so target `causal-runtime` publishes the tag `-causal`, not
+# `-causal-runtime`. Tag v0.1.0 therefore yields:
+#     ghcr.io/third-i-ai/aura:0.1.0-causal
 # GHCR lowercases the whole path, so GHCR_OWNER must be lowercase too.
-x-image: &image ghcr.io/${GHCR_OWNER}/aura:${AURA_TAG}-base
+x-image: &image ghcr.io/${GHCR_OWNER}/aura:${AURA_TAG}-causal
 
 services:
   api_gateway:
@@ -57,9 +59,8 @@ services:
     # the engine degraded per-estimator to IV alone and self-rated the job
     # low confidence. Measured on this box after switching: 3/3 estimators
     # and 4/4 refuters run, confidence high, gateway peak 402MiB of its
-    # 520m ceiling, no OOM kill, no restart. uasr_service stays on base —
-    # it imports numpy and nothing heavier.
-    image: ghcr.io/${GHCR_OWNER}/aura:${AURA_TAG}-causal
+    # 520m ceiling, no OOM kill, no restart.
+    image: *image
     restart: unless-stopped
     # One worker. See note 1 above — this is the difference between booting
     # and OOM-looping on a t3.micro.
@@ -131,7 +132,7 @@ services:
   # Without this the seven /uasr/* gateway routes have nothing to reach and
   # answer 503: the self-healing pillar is shipped code that no deployment
   # actually runs. It fits here because uasr/* imports numpy and nothing
-  # heavier, so it reuses the SAME base image rather than needing its own.
+  # heavier: it runs the gateway's image in a fraction of its memory.
   #
   # Single-node on purpose. The prod compose runs redis + postgres for
   # distributed repair admission; this box runs state=sqlite, repair=local,
