@@ -197,6 +197,22 @@ async def test_a_tenant_cannot_approve_or_reject_another_tenants_recovery():
     assert out["status"] == "approved" and service._loop.get_deployed_shims(source) == [SHIM]
 
 
+@pytest.mark.parametrize("role", ["member", "admin"])
+async def test_a_refused_decision_leaves_the_repair_of_a_tenant_spelled_in_another_case_waiting(role):
+    # The claim is an UPDATE with the same condition, committed before the answer: the caller got
+    # "not found" and the other tenant's repair was approved.
+    source = f"Acme::orders_{uuid.uuid4().hex[:6]}"
+    held = await _recovery(source)
+
+    for decide, body in ((service.approve_recovery, service.ApprovalRequest(approver="x")),
+                         (service.reject_recovery, service.RejectionRequest(approver="x", reason="no"))):
+        async with get_session_factory()() as db:
+            with pytest.raises(HTTPException) as exc:
+                await decide(held, body, _as("acme", role=role), db=db)
+        assert exc.value.status_code == 404
+        assert await _status(held) == RecoveryStatus.PENDING_APPROVAL.value
+
+
 # ── the shared worker ─────────────────────────────────────────────────────
 
 @pytest.mark.asyncio

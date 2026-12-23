@@ -5928,13 +5928,13 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
 
-## BUG-651: A tenant's UASR lists show the rows of a tenant whose name differs only in letter case
+## BUG-651: A tenant sees and decides on the held repairs of a tenant whose name differs only in letter case
 - **Status:** fixed (PR #850)
 - **Found by:** an adversarial review of PR #842, 2026-12-22, reproduced by hand against `/uasr/recovery/pending` on SQLite.
-- **Severity:** low (a leak between tenants, but no one can be in it today: password sign-ups get a random lower-case id, email domains are lower-cased, and the live site has no single sign-on. It takes an identity provider that sends hand-written organisation names, two of them equal but for case, on a SQLite deployment. Decisions were never affected: `_visible` compares in Python.)
+- **Severity:** medium (one tenant reads and decides for another, but no one can be in it today: password sign-ups get a random lower-case id, email domains are lower-cased, and the live site has no single sign-on. It takes an identity provider that sends hand-written organisation names, two of them equal but for case, on a SQLite deployment.)
 - **Root cause:** `_owned` (`aurabackend/uasr/service.py`) and `load_watches` (`aurabackend/uasr/repair_canary.py`) turned `owns_source`, a case-sensitive prefix test, into `column.startswith(...)`. That is `LIKE`, which SQLite compares without regard to the case of ASCII letters. Postgres does not.
-- **Failure scenario:** tenants `acme` and `Acme` exist; a member of `acme` who opens the Healing Queue sees `Acme`'s held repairs and drift events, column names and shim code included.
-- **Fix:** `tenancy.owned_by`, the SQL twin of `owns_source` (`substr(column, 1, n) = prefix`), at both places. Tests: `test_a_tenant_whose_name_differs_only_in_letter_case_is_another_tenant` (pending repairs, repairs of an event, drift events; member and admin) and the watch case in `test_status_view_reads_only_the_callers_tenant_rows`.
+- **Failure scenario:** tenants `acme` and `Acme` exist; a member of `acme` who opens the Healing Queue sees `Acme`'s held repairs and drift events, column names and shim code included. When they approve one, the answer is "404 not found" and the repair is marked approved all the same: `_claim_pending_recovery` commits its UPDATE, which has the same condition, before `_visible` compares in Python. After the next restart the repair runs on `Acme`'s batches.
+- **Fix:** `tenancy.owned_by`, the SQL twin of `owns_source` (`substr(column, 1, n) = prefix`), at both places. Tests: `test_a_tenant_whose_name_differs_only_in_letter_case_is_another_tenant` (pending repairs, repairs of an event, drift events; member and admin), `test_a_refused_decision_leaves_the_repair_of_a_tenant_spelled_in_another_case_waiting` and the watch case in `test_status_view_reads_only_the_callers_tenant_rows`.
 
 ## BUG-652: An organisation whose name holds "::" signs in as a part of another tenant
 - **Status:** fixed (PR #850)
