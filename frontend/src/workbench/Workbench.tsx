@@ -422,7 +422,7 @@ function WorkbenchInner() {
         <main id="wb-main" tabIndex={-1} className="aw-main flex-1 min-w-0 flex flex-col gap-4 overflow-y-auto pt-6 pb-7 px-[26px]">
           <div className="flex flex-col gap-1.5">
             <div className="aw-mono text-[11px] text-[var(--text3)] flex items-center gap-1.5">
-              <span>{getCurrentWorkspaceId()}</span><span className="text-[var(--border)]">/</span><span className="text-[var(--text2)]">{nav}</span>
+              <span>{getCurrentWorkspaceId()}</span><span aria-hidden="true">/</span><span className="text-[var(--text2)]">{nav}</span>
             </div>
             <div className="flex items-center gap-3.5">
               <div className="aw-display font-semibold text-[22px]">{nav}</div>

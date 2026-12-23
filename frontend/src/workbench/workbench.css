@@ -1,30 +1,26 @@
 /* AURA Workbench — Terminal-authority (Phase 6).
    Ported originally from the Claude Design prototype, then migrated to the
-   Terminal-authority design language: dark-first (no light toggle),
-   sharp corners (radius 0), green signal only. Type follows tokens.css:
-   --font-ui for interface text, --font-display for headings, and mono
-   (.aw-mono) for data, labels and identifiers -- not for everything.
+   Terminal-authority design language: sharp corners (radius 0), and type from
+   tokens.css: --font-ui for interface text, --font-display for headings, and
+   mono (.aw-mono) for data, labels and identifiers -- not for everything.
    All styling is scoped under .aw so the classic app is untouched.
    Fonts are self-hosted via @fontsource in main.tsx — a remote @import here
    was blocked by CSP (style-src 'self') and crashed the whole /workbench
-   route. Tokens are dark-only; there is deliberately no [data-theme] fork —
-   theme_honesty: we ship one honest surface, not a fake toggle. */
+   route. Every colour comes from tokens.css, which has a dark and a light
+   theme: a value written here would be right in only one of them (BUG-640). */
 
 .aw {
   /* Short workbench names ALIAS the canonical tokens.css vocabulary (BUG-151)
      instead of restating its hex, so a tokens.css rebrand reaches the cockpit.
-     --accent/--warn/--danger/--cyan are deliberately NOT redeclared: they carry
-     the identical values at :root and inherit. Only values that genuinely
-     differ from tokens.css stay local: --text3 is brighter than
-     --text-tertiary for contrast, and the *-dim washes are .12, not .14. */
+     --accent, --accent-dim, --warn, --danger and --cyan keep their names and inherit. */
   --bg: var(--bg-base); --surface: var(--bg-surface); --raised: var(--bg-raised); --sunken: var(--bg-sunken);
   --border: var(--border-default); --hair: var(--border-hairline);
-  --text: var(--text-primary); --text2: var(--text-secondary); --text3: #87919d;
-  --accent-dim: rgba(34, 197, 94, .12); --accent-bd: var(--accent-border);
-  --on-accent: #07100a;
-  --warn-dim: rgba(245, 158, 11, .12);
-  --danger-dim: rgba(239, 68, 68, .12);
-  --shadow: none; --overlay: rgba(2, 4, 8, .6);
+  --text: var(--text-primary); --text2: var(--text-secondary); --text3: var(--text-tertiary);
+  --accent-bd: var(--accent-border);
+  --on-accent: var(--accent-ink);
+  --warn-dim: color-mix(in srgb, var(--warn) 12%, transparent);
+  --danger-dim: color-mix(in srgb, var(--danger) 12%, transparent);
+  --shadow: none; --overlay: var(--bg-overlay);
   /* One motion vocabulary, tuned once. */
   --ease-out: cubic-bezier(.22, 1, .36, 1);
   --ease-in-out: cubic-bezier(.65, 0, .35, 1);
@@ -105,7 +101,7 @@
     var(--surface);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035), 0 1px 2px rgba(0, 0, 0, .28);
 }
-.aw .aw-panel:hover { border-color: #2a3543; }
+.aw .aw-panel:hover { border-color: var(--border-strong); }
 
 /* Motion: buttons, nav, chips gain honest micro-feedback. */
 .aw .aw-btn-accent { transition: filter .15s var(--ease-out), transform .08s var(--ease-out); }
@@ -124,25 +120,6 @@
 @media (prefers-reduced-motion: reduce) {
   .aw-main > *, .aw .aw-btn-accent, .aw .aw-panel { animation: none !important; transition: none !important; }
 }
-
-/* Login hero: atmosphere instead of a flat void — brand-tinted glow + a
-   masked technical grid that fades out toward the content. */
-.aw-hero { position: relative; overflow: hidden; }
-.aw-hero {
-  background:
-    radial-gradient(115% 80% at 12% 16%, rgba(34, 197, 94, .10), rgba(34, 197, 94, 0) 44%),
-    var(--sunken);
-}
-.aw-hero::before {
-  content: ''; position: absolute; inset: 0; pointer-events: none;
-  background-image:
-    linear-gradient(rgba(255, 255, 255, .028) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, .028) 1px, transparent 1px);
-  background-size: 46px 46px;
-  -webkit-mask-image: radial-gradient(78% 60% at 22% 30%, #000, transparent 76%);
-  mask-image: radial-gradient(78% 60% at 22% 30%, #000, transparent 76%);
-}
-.aw-hero > * { position: relative; }
 
 /* ── Responsive shell: the port was desktop-only. ─────────────────── */
 .aw-burger { display: none; }
@@ -167,6 +144,4 @@
   }
   .aw-topbar-search, .aw-topbar-classic { display: none !important; }
   .aw-main { padding: 16px 14px 24px !important; }
-  .aw-hero-split { grid-template-columns: 1fr !important; }
-  .aw-hero { display: none !important; }
 }
