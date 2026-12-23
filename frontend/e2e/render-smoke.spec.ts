@@ -72,3 +72,39 @@ test.describe('pipeline command deck renders with real layout', () => {
     expect(glyphs).toContain('◌');
   });
 });
+
+test.describe('workbench grids get their own columns (BUG-639)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('the cockpit tiles fill the row and the radar text has room to read', async ({ page }) => {
+    await gotoAuthed(page, '/workbench');
+
+    // A global `.grid` rule once gave every grid of the app twelve columns: six tiles filled half the row, and the
+    // radar's text ran down a 98px strip. No unit test sees that: jsdom does no layout.
+    const stats = page.getByTestId('wb-stats');
+    await expect(stats).toBeVisible();
+    const row = (await stats.boundingBox())!;
+    const last = (await stats.locator('> *').last().boundingBox())!;
+    expect(last.x + last.width).toBeGreaterThan(row.x + row.width - 2);
+
+    const text = (await page.getByTestId('wb-radar').locator('> *').last().boundingBox())!;
+    expect(text.width).toBeGreaterThan(400);
+  });
+
+  test('on a phone the radar sits above its text and nothing runs off the screen', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await gotoAuthed(page, '/workbench');
+
+    const parts = page.getByTestId('wb-radar').locator('> *');
+    await expect(parts.first()).toBeVisible();
+    const radar = (await parts.first().boundingBox())!;
+    const text = (await parts.last().boundingBox())!;
+    expect(text.y).toBeGreaterThan(radar.y + radar.height / 2);
+
+    // The page hides sideways overflow, so what is cut off has to be asked of each element.
+    const cutOff = await page.locator('#wb-main').evaluate((main) => [...main.querySelectorAll('*')]
+      .filter((el) => el.getBoundingClientRect().right > window.innerWidth + 1 && !el.closest('.overflow-x-auto'))
+      .map((el) => el.textContent));
+    expect(cutOff).toEqual([]);
+  });
+});
