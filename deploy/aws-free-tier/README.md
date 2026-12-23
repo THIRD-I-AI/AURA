@@ -213,9 +213,10 @@ If the gateway OOM-loops, check `docker stats` first. The usual cause is a
 
 ### Backups
 
-Every durable thing this deployment has — the four SQLite databases, the ED25519
-signing keys, every uploaded dataset, and the tamper-evident audit hash chain —
-lives in one unreplicated volume. `docker compose down -v`, a stray
+Every durable thing this deployment has — the five SQLite databases, the ED25519
+signing keys, every uploaded dataset, the webhook subscriptions, what streaming
+pipelines wrote and held, and the tamper-evident audit hash chain — lives in one
+unreplicated volume. `docker compose down -v`, a stray
 `docker volume rm`, or an EBS failure loses all of it at once.
 
 ```sh

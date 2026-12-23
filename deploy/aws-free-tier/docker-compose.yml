@@ -103,6 +103,10 @@ services:
       AURA_DISABLED_ROUTERS: "agent,approvals,evolution,synthetic"
       # Every dataset a user uploads. Tenant-scoped as <root>/<workspace>/<file>.
       AURA_UPLOADS_ROOT: /data/uploads
+      # What streaming pipelines write, the rows UASR held from them, and their
+      # checkpoints. The output's default is inside the container (BUG-637).
+      AURA_STREAMING_OUTPUT_ROOT: /data/streaming_output
+      AURA_CHECKPOINT_DIR: /data/checkpoints
       # Reaches the uasr_service container below. The code default is
       # http://localhost:8009, which inside this container is the gateway
       # itself — every /uasr/* call then fails to connect.
