@@ -5887,6 +5887,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** an operator's approval queue fills with one duplicate proposal per batch.
 - **Fix:** pending. Skip the proposal when an approved shim already covers the drift, or deduplicate proposals per source and drift.
 
+## BUG-639: The landing page's `.grid` class breaks every grid of the signed-in app
+- **Status:** fixed (PR #PRNUM)
+- **Found by:** looking at every screen after the owner asked whether the frontend looks good, 2026-12-23. Live since 2026-10-28 (d536d19).
+- **Severity:** high for how the product looks (every signed-in screen on a desktop); no data is wrong or lost
+- **Root cause:** `frontend/src/landing/landing.css` styled a class named `.grid` with twelve columns and a gutter. Vite bundles every stylesheet into one file, and a plain rule beats all Tailwind utilities, which sit in `@layer utilities`, so each `grid` element of the app got twelve columns whatever its `grid-cols-*` said (one column on a phone).
+- **Failure scenario:** at 1440 px the cockpit's six tiles fill half the row, the radar's text runs down a 98 px strip, a dashboard card is 98 px wide with its name cut to "Sales …", and the initials and icons that a grid centers sit at the left edge of their box.
+- **Fix:** PR #PRNUM. The class is `.landing__grid`. `src/styles/globalClassNames.test.ts` fails when any stylesheet gives a Tailwind utility's name a plain rule, and `e2e/render-smoke.spec.ts` checks in a real browser that the tiles fill the row and the radar text has room.
+
 ## BUG-634: UASR's diagnosis step could send a summary of a drift to an external AI provider
 - **Status:** fixed (PR #830)
 - **Found by:** a side agent's note on the PR #829 review, 2026-12-01; the owner's decision: UASR has zero dependency on external AIs.

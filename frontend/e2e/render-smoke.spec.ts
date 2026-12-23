@@ -72,3 +72,22 @@ test.describe('pipeline command deck renders with real layout', () => {
     expect(glyphs).toContain('◌');
   });
 });
+
+test.describe('workbench grids get their own columns (BUG-639)', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  test('the cockpit tiles fill the row and the radar text has room to read', async ({ page }) => {
+    await gotoAuthed(page, '/workbench');
+
+    // A global `.grid` rule once gave every grid of the app twelve columns: six tiles filled half the row, and the
+    // radar's text ran down a 98px strip. No unit test sees that: jsdom does no layout.
+    const stats = page.getByTestId('wb-stats');
+    await expect(stats).toBeVisible();
+    const row = (await stats.boundingBox())!;
+    const last = (await stats.locator('> *').last().boundingBox())!;
+    expect(last.x + last.width).toBeGreaterThan(row.x + row.width - 2);
+
+    const text = (await page.getByTestId('wb-radar').locator('> *').last().boundingBox())!;
+    expect(text.width).toBeGreaterThan(400);
+  });
+});
