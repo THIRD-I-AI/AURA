@@ -224,6 +224,29 @@ def check_chat(v: Verifier) -> str:
     return "responded (partial check: no data source in scope)"
 
 
+def check_chat_month_question(v: Verifier) -> str:
+    """A question asked of our own file whose answer needs a date written as text.
+    BUG-647: every such question failed on the live site while check_chat passed,
+    because check_chat asks nothing of a file."""
+    filename = f"{v.ns('months')}.csv"
+    csv_body = "day,amount\n2026-01-05,10\n2026-01-20,5\n2026-02-03,7\n"
+    r = v.client.post(f"{V1}/upload", headers=v._auth_headers(),
+                      files={"file": (filename, csv_body.encode("utf-8"), "text/csv")})
+    r.raise_for_status()
+    r = v.client.post(
+        f"{V1}/chat", headers=v._auth_headers(), timeout=120.0,
+        json={"message": f"In the file {filename}, what is the total amount per month? Write the month like 2026-01."},
+    )
+    r.raise_for_status()
+    result = r.json().get("execution_result") or {}
+    if not result.get("success"):
+        raise AssertionError(f"no answer: {result.get('error') or r.json().get('error_message')}")
+    rows = {str(cell) for row in result["rows"] for cell in row}
+    if not {"2026-01", "2026-02"} <= rows or not {"15", "15.0"} & rows:
+        raise AssertionError(f"wrong answer: {result['rows']} from {r.json().get('final_query')}")
+    return "months and totals are right"
+
+
 def check_pipeline_generate(v: Verifier) -> str:
     r = v.client.post(
         f"{V1}/pipeline/generate", headers=v._auth_headers(),
@@ -652,6 +675,7 @@ CHECKS: List[tuple[str, Callable[[Verifier], Optional[str]]]] = [
     ("dashboards_list", check_dashboards_list),
     ("dashboard_create", check_dashboard_create),
     ("chat", check_chat),
+    ("chat_month_question", check_chat_month_question),
     ("pipeline_generate", check_pipeline_generate),
     ("webhooks", check_webhooks),
     ("uasr_self_heal", check_uasr_self_heal),

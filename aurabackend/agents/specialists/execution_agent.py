@@ -2,7 +2,10 @@ import asyncio
 import datetime
 import decimal
 import os
-from typing import Any, cast
+import re
+from typing import Any, Optional, cast
+
+import duckdb
 
 from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent
 from agents.params import ExecutionAgentParams
@@ -38,6 +41,20 @@ def _unique_column_names(names: list[str]) -> list[str]:
             taken.add(candidate)
         unique.append(candidate)
     return unique
+
+
+def _refusal(exc: Exception) -> Optional[str]:
+    """DuckDB's reason when the query itself is wrong (an unknown function or column, bad
+    syntax, a cast that fails), for the model to correct. None for anything a new query
+    would not cure. Cell values are cut out: the message quotes the one it could not cast.
+    """
+    if isinstance(exc, duckdb.ProgrammingError):
+        quoted = r"'[^'\n]*'"
+    elif isinstance(exc, duckdb.DataError):
+        quoted = r"""'[^'\n]*'|"[^"\n]*\""""
+    else:
+        return None
+    return re.sub(quoted, "(a value)", str(exc).split("\n\n")[0])
 
 
 class ExecutionAgent(BaseAgent):
@@ -117,6 +134,8 @@ class ExecutionAgent(BaseAgent):
         except Exception as e:
             result.status = AgentStatus.FAILED
             result.error = f"Database execution error: {str(e)}"
+            if (refusal := _refusal(e)) is not None:
+                result.output = {"refusal": refusal}
             result.add_step(action="sql_error", output_summary=str(e), severity="error")
 
         return result
