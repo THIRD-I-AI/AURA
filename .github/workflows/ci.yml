@@ -60,8 +60,8 @@ jobs:
             if ! printf '%s\n' "$files" | grep -qvE "$docs"; then
               backend=false
               frontend=false
-            elif ! printf '%s\n' "$files" | grep -qvE "$docs|^frontend/"; then
-              backend=false
+            elif ! printf '%s\n' "$files" | grep -qvE "$docs|^frontend/" && ! printf '%s\n' "$files" | grep -qE '^frontend/(src|public)/landing/'; then
+              backend=false  # the front page's examples are replayed by a backend test, so they need its jobs
             fi
           fi
           echo "backend=$backend" >> "$GITHUB_OUTPUT"
@@ -217,6 +217,7 @@ jobs:
             tests/test_audit_encode.py tests/test_audit_endpoint.py tests/test_critic_timeout.py \
             tests/test_demo_endpoints.py tests/test_demo_scenarios.py tests/test_iv_estimator.py \
             tests/test_instrument_not_adjusted.py tests/test_audit_round_10_causal.py \
+            tests/test_public_page_examples.py \
             --tb=short \
             -q \
             --cov=counterfactual_service \

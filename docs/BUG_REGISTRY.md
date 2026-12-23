@@ -5935,3 +5935,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-646: The public pages sell causal audits only, with claims the product does not keep
+- **Status:** fixed (this PR)
+- **Found by:** the owner, 2026-12-23: "I have seen the live website why is it so untrue." Live since 2026-10-28 (d536d19).
+- **Severity:** high for trust (the first thing every visitor reads); no data is wrong or lost
+- **Root cause:** the front page was written around the audit certificate, one part of a suite for the analyst's, the engineer's and the scientist's work. Its main sentence (AURA tests whether a protected attribute caused a lending, hiring, insurance, healthcare or sentencing decision) was true of none of the five examples: four test a flag on made-up data, and COMPAS tests race and two-year reoffending, not a sentence. Its "From records to a seal" was a mock-up with a shortened hash nobody can check. Sign-in and sign-up said that every result is sealed with a signature (only certificates and heal receipts are) and promised a check in under a minute, never measured. The upload step of `/audit/new` said "nothing is shared until you run the audit", but `AuditWizard.pickFile` uploads the file as soon as it is picked.
+- **Failure scenario:** a visitor decides on a claim that is false, or picks a confidential file believing it stays in the browser.
+- **Fix:** the page tells the three jobs, each with a recorded run: a question asked of a file the visitor can download, four batches of one supplier through a live pipeline (one of them held whole), and the COMPAS result with the engine's exact verdict. It names what is sent to an outside AI model. `tests/test_public_page_examples.py` replays all three on the real code (the COMPAS figures in the causal lane), and CI runs it when only the front page changes. `frontend/CLAUDE.md` has the rule. The page promises no database connection, schedule or repair of a unit change.
+- **Also fixed there:** the courthouse picture was cropped 1,280 px tall (its `height` attribute beat the ratio), and the table's heads were indented past their columns.

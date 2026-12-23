@@ -1,0 +1,70 @@
+{
+  "recordedOn": "2026-12-23",
+  "batches": [
+    {
+      "arrived": "A normal file.",
+      "did": "Nothing to repair.",
+      "repairs": [],
+      "alerts": [],
+      "sent": 120,
+      "loaded": 120,
+      "held": 0
+    },
+    {
+      "arrived": "`amount` is now called `order_total`, `qty` comes as text, and four of its cells are not numbers.",
+      "did": "Renames the column back, turns the text into numbers and holds the four rows.",
+      "repairs": [
+        "rename(amount)",
+        "retype(qty)"
+      ],
+      "alerts": [],
+      "sent": 120,
+      "loaded": 116,
+      "held": 4
+    },
+    {
+      "arrived": "`qty` still comes as text, and three order ids are repeats.",
+      "did": "Turns the text into numbers and flags the repeats.",
+      "repairs": [
+        "retype(qty)"
+      ],
+      "alerts": [
+        "duplicate"
+      ],
+      "sent": 120,
+      "loaded": 120,
+      "held": 0
+    },
+    {
+      "arrived": "Amounts come in cents instead of dollars.",
+      "did": "Holds the whole batch for you. The numbers alone don’t prove what changed.",
+      "repairs": [],
+      "alerts": [],
+      "sent": 120,
+      "loaded": 0,
+      "held": 120
+    }
+  ],
+  "question": {
+    "text": "What is the average order revenue by product?",
+    "sql": "SELECT \"product\", AVG(\"revenue\") AS \"average_revenue\"\nFROM \"orders\"\nGROUP BY \"product\"\nORDER BY \"average_revenue\" DESC",
+    "rows": [
+      {
+        "product": "Shelf",
+        "average": 642.9
+      },
+      {
+        "product": "Lamp",
+        "average": 618.3
+      },
+      {
+        "product": "Desk",
+        "average": 605.62
+      },
+      {
+        "product": "Chair",
+        "average": 583.57
+      }
+    ]
+  }
+}
