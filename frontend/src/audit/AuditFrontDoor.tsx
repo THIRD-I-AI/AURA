@@ -115,8 +115,8 @@ export function AuditFrontDoor({ embedded = false }: { embedded?: boolean } = {}
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(240px,100%),1fr))] gap-5 mt-8 pt-6 border-t border-border-subtle" aria-label="Platform capabilities">
         {[
           { k: 'Signed & replayable', t: 'Every conclusion is ED25519-signed and deterministically replayable — auditors re-run the exact decision, not a screenshot of it.' },
-          { k: 'Self-healing data', t: 'Pipelines detect drift and repair themselves (MAPE-K) across NetSuite, Workday, and Kafka — every human override signed to a WORM log.' },
-          { k: 'Fail-closed by design', t: 'PII perimeter masking, tamper-evident audit ledger, and fail-closed auth. Nothing crosses the boundary unsigned or unmasked.' },
+          { k: 'Self-healing data', t: 'Pipelines check every batch, repair what the data itself proves, and hold the rest for a person.' },
+          { k: 'Tamper-evident records', t: 'Every audit is chained into a ledger that shows any later change, and personal data is masked in the reports.' },
         ].map((c) => (
           <div key={c.k} className="border-t-2 border-primary/40 pt-3">
             <span className="block font-mono text-2xs uppercase tracking-widest text-primary font-semibold">{c.k}</span>

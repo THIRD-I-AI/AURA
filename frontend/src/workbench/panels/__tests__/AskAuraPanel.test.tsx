@@ -104,7 +104,7 @@ describe('AskAuraPanel error reporting', () => {
     await ask();
 
     await waitFor(() => {
-      expect(screen.getByText(/DPC cross-check disagreed/i)).toBeInTheDocument();
+      expect(screen.getByText(/second calculation disagrees/i)).toBeInTheDocument();
     });
     expect(screen.getByText(/pandas independently computed 40/i)).toBeInTheDocument();
   });
@@ -128,7 +128,8 @@ describe('AskAuraPanel error reporting', () => {
     await waitFor(() => {
       expect(screen.getByText('Total revenue is 42.')).toBeInTheDocument();
     });
-    expect(screen.queryByText(/DPC cross-check disagreed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/second calculation disagrees/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/1 row · cross-checked/)).toBeInTheDocument();
   });
 
   it('renders the chart from a real chart_spec (BUG-134: backend produced it, nothing ever rendered it)', async () => {

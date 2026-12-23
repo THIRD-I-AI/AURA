@@ -74,7 +74,7 @@ describe('QueryPanel', () => {
     render(<QueryPanel api={{} as never} params={{} as never} containerApi={{} as never} />);
     fireEvent.change(screen.getByTestId('query-input'), { target: { value: 'total revenue' } });
     fireEvent.click(screen.getByTestId('query-run'));
-    expect(await screen.findByText(/DPC cross-check disagreed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/second calculation disagrees/i)).toBeInTheDocument();
   });
 
   it('prompts to pick a dataset and does not query when none is active', async () => {

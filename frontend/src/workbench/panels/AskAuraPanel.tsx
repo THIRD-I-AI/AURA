@@ -10,7 +10,7 @@ import { Button } from '@/components/ui-kit/button';
 import { EmptyState } from '@/components/ui-kit/empty-state';
 import { cn } from '@/lib/cn';
 import { chatService, type VerificationResult } from '../../services/api';
-import { chatOutcome } from '../../services/chatResponse';
+import { chatOutcome, crossCheckNote } from '../../services/chatResponse';
 import RechartsVisualization, { type ChartSpec } from '../../components/RechartsVisualization';
 
 type Msg = {
@@ -89,8 +89,8 @@ export default function AskAuraPanel() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3" data-testid="wb-ask-panel">
-      <p className="font-mono text-2xs text-text-tertiary">
-        generator ⇄ critic · DPC cross-check · SQL generated from your data&apos;s schema, executed in the sandbox, signed
+      <p className="text-xs text-text-tertiary">
+        AURA writes the SQL from your data&apos;s columns and runs it. Each answer says whether a second calculation confirmed it.
       </p>
 
       <Panel className="flex-1">
@@ -99,7 +99,7 @@ export default function AskAuraPanel() {
             <EmptyState
               intent="awaiting"
               title="Ask your data"
-              description="AURA reads the schema, generates SQL, runs it, and shows the answer with its query."
+              description="You get the answer, the SQL behind it, and the rows it came from."
             />
           ) : (
             messages.map((m) =>
@@ -109,14 +109,14 @@ export default function AskAuraPanel() {
                 </div>
               ) : (
                 <div key={m.id} className="flex max-w-[92%] flex-col gap-1.5 self-start">
-                  {m.pending && <div className="font-mono text-xs text-text-tertiary">◌ generating SQL · executing…</div>}
+                  {m.pending && <div className="font-mono text-xs text-text-tertiary">Writing and running the SQL…</div>}
                   {m.error && (
                     <div className="border border-border bg-secondary px-2.5 py-1.5 font-mono text-xs text-destructive">{m.error}</div>
                   )}
                   {m.text && <div className="text-sm leading-relaxed text-card-foreground">{m.text}</div>}
                   {m.verification?.status === 'mismatch' && (
                     <div className="border border-warn bg-secondary px-2.5 py-1.5 font-mono text-xs text-warn">
-                      ⚠ DPC cross-check disagreed with this answer{m.verification.reason ? `: ${m.verification.reason}` : ''}
+                      ⚠ A second calculation disagrees with this answer{m.verification.reason ? `: ${m.verification.reason}` : ''}
                     </div>
                   )}
                   {m.sql && (
@@ -152,7 +152,7 @@ export default function AskAuraPanel() {
                       {m.truncated
                         ? `first ${m.rowCount} rows · result cut off at the row limit, so the answer may be incomplete`
                         : `${m.rowCount} row${m.rowCount === 1 ? '' : 's'}`}
-                      {m.data && m.data.length > 12 ? ' · showing first 12' : ''}
+                      {m.data && m.data.length > 12 ? ' · showing first 12' : ''} · {crossCheckNote(m.verification)}
                     </div>
                   )}
                 </div>
@@ -167,7 +167,7 @@ export default function AskAuraPanel() {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter') send(); }}
-          placeholder="Ask anything about your data — SQL is generated, checked, and signed"
+          placeholder="Ask a question about your data"
           aria-label="Ask AURA"
           className={cn(
             'flex-1 rounded-none border border-border bg-secondary px-3.5 py-2 text-sm text-card-foreground',

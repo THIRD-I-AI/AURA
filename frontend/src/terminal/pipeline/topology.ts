@@ -67,7 +67,7 @@ export const PIPELINE_NODES: PipelineNode[] = [
 
   // ── Stage 2: processing lane ────────────────────────────────────────
   { id: 'orchestration', label: 'Orchestration', stage: 2, row: 0, kind: 'service', port: 8006, healthKey: null, role: 'Multi-agent DAG executor — drives the processing services' },
-  { id: 'uasr', label: 'UASR Self-Heal', stage: 2, row: 1, kind: 'sidecar', port: 8009, healthKey: 'uasr', role: 'MAPE-K self-healing sidecar — drift detect → diagnose → repair' },
+  { id: 'uasr', label: 'UASR Self-Heal', stage: 2, row: 1, kind: 'sidecar', port: 8009, healthKey: 'uasr', role: 'Checks every batch, repairs what the data proves, holds the rest' },
   { id: 'insights', label: 'Insights', stage: 2, row: 2, kind: 'service', port: 8005, healthKey: 'insights', role: 'Analytics + narrative insight generation' },
   { id: 'code_generation', label: 'Code Gen', stage: 2, row: 3, kind: 'service', port: 8001, healthKey: 'code_generation', role: 'LLM query/transform code synthesis' },
   { id: 'execution_sandbox', label: 'Exec Sandbox', stage: 2, row: 4, kind: 'service', port: 8003, healthKey: 'execution_sandbox', role: 'Isolated code execution runtime' },

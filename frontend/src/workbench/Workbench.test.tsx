@@ -106,14 +106,14 @@ describe('Workbench', () => {
     vi.useRealTimers();
   });
 
-  it('healing approve calls the REAL S41 service and records the signed override', async () => {
+  it('healing approve calls the REAL S41 service and says what happens next', async () => {
     vi.useFakeTimers();
     await boot();
-    const approve = await screen.findByText('Approve & deploy');
+    const approve = await screen.findByRole('button', { name: 'Approve' });
     await act(async () => { fireEvent.click(approve); });
     await act(async () => { fireEvent.click(screen.getByText('Confirm approve')); });
     expect(healingService.approve).toHaveBeenCalledWith('rec-1', 'workbench-ui');
-    expect(screen.getByText('✓ approved — shim deploying, override signed')).toBeInTheDocument();
+    expect(screen.getByText('✓ Approved: it runs on every new batch')).toBeInTheDocument();
     vi.useRealTimers();
   });
 
@@ -125,7 +125,7 @@ describe('Workbench', () => {
     vi.useFakeTimers();
     vi.mocked(healingService.approve).mockRejectedValueOnce(new Error('service unreachable'));
     await boot();
-    const approve = await screen.findByText('Approve & deploy');
+    const approve = await screen.findByRole('button', { name: 'Approve' });
     await act(async () => { fireEvent.click(approve); });
     await act(async () => { fireEvent.click(screen.getByText('Confirm approve')); });
 
@@ -216,7 +216,7 @@ describe('Workbench', () => {
   // modes now produce genuinely different copy.
   describe('Ask AURA chat error branching (BUG-028)', () => {
     const ask = async (question: string) => {
-      const input = screen.getByPlaceholderText(/Ask anything about your data/i) as HTMLInputElement;
+      const input = screen.getByPlaceholderText('Ask a question about your data') as HTMLInputElement;
       fireEvent.change(input, { target: { value: question } });
       fireEvent.keyDown(input, { key: 'Enter' });
       await act(async () => {});
@@ -236,7 +236,7 @@ describe('Workbench', () => {
       vi.mocked(chatService.streamMessage).mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await boot();
       await ask('what changed last week?');
-      expect(await screen.findByText(/Commander offline/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Could not reach AURA/i)).toBeInTheDocument();
       vi.useRealTimers();
     });
 
@@ -249,7 +249,7 @@ describe('Workbench', () => {
 
       vi.mocked(chatService.streamMessage).mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await ask('q2');
-      const offlineMsg = (await screen.findByText(/Commander offline/i)).textContent;
+      const offlineMsg = (await screen.findByText(/Could not reach AURA/i)).textContent;
 
       expect(authMsg).not.toEqual(offlineMsg);
       vi.useRealTimers();
