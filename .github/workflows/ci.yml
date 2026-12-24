@@ -263,6 +263,11 @@ jobs:
             --cov-report=term-missing \
             --cov-fail-under=40
 
+      # The client package's own tests; one of them drives the real service in-process.
+      - name: Run the UASR client's tests
+        working-directory: uasr_sdk
+        run: python -m pytest tests -q --tb=short
+
   # ── E2E evaluation gate (8-layer Attest pipeline) ────────────────────────
   # Runs the wide-schema (75-col) chat path through 8 independent assertion
   # layers: schema, latency, per-call token budget, determinism, safety,
