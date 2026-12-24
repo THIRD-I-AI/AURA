@@ -6,6 +6,7 @@ Database connection CRUD, testing, schema introspection, and connector proxies.
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import io
 import json
@@ -35,7 +36,9 @@ from shared.connector_policy import (
     open_connector,
     require_allowed_host,
 )
+from shared.db_values import arrow_column, json_safe, text_column
 from shared.error_handler import sanitize_error
+from shared.exceptions import AuraError
 from shared.logging_config import get_logger
 
 logger = get_logger("aura.api_gateway.connections")
@@ -311,9 +314,6 @@ async def list_connector_tables(connector_type: str, config: Dict[str, Any], htt
 @router.post("/connectors/{connector_type}/profile")
 async def profile_table(connector_type: str, request: ProfileTableRequest, http_request: Request) -> Dict[str, Any]:
     """Profile a table from connector."""
-    # BUG-198: the sibling sync/ingest routes check the table name; this one did not.
-    if not _IDENT_RE.match(request.table_name):
-        raise HTTPException(status_code=400, detail=f"Invalid table name: {request.table_name!r}")
     try:
         connector_config = _build_connector_config(connector_type, f"profile-{connector_type}", request.connector_config)
         connector = await _make_connector(connector_type, connector_config, http_request)
@@ -321,10 +321,12 @@ async def profile_table(connector_type: str, request: ProfileTableRequest, http_
             raise ValueError(f"Unknown connector type: {connector_type}")
         if not await connector.connect():
             raise HTTPException(status_code=502, detail=connector.connect_error)
-        profile = await connector.profile_table(request.table_name)
-        await connector.disconnect()
-        return profile
-    except HTTPException:
+        try:
+            await _table_reference(connector, request.table_name)
+            return json_safe(await connector.profile_table(request.table_name))
+        finally:
+            await connector.disconnect()
+    except (HTTPException, AuraError):
         raise
     except Exception as e:
         raise HTTPException(
@@ -389,6 +391,14 @@ async def create_connection(req: ConnectionCreateRequest, request: Request):
             },
         )
 
+    workspace_id = current_workspace_id(request)
+    if any(conn["name"].lower() == req.name.lower() for conn in await persistence.list_connections(workspace_id)):
+        # BUG-697: chat's copies of a table carry the connection's name, so one database's would replace the other's.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"There is already a connection called '{req.name}'. Choose another name.",
+        )
+
     extra = _validated_extra(spec, req.extra)
     await _check_network_host(req.type, req.host)
     database = req.database
@@ -402,7 +412,7 @@ async def create_connection(req: ConnectionCreateRequest, request: Request):
     now = ts.isoformat()
     record = {
         "id": str(_uuid.uuid4()),
-        "workspace_id": current_workspace_id(request),
+        "workspace_id": workspace_id,
         "name": req.name, "type": req.type,
         "host": req.host, "port": req.port, "database": database,
         "username": req.username, "ssl": req.ssl,
@@ -485,7 +495,7 @@ async def get_connection_schema(connection_id: str, request: Request):
         )
         connector = await _make_connector(conn["type"], connector_config, request)
         if connector is None:
-            return {"success": True, "schema": {}, "message": "Schema introspection not available for this type"}
+            return {"success": True, "schema": {}, "tables": [], "message": "Schema introspection not available for this type"}
         if not await connector.connect():
             return {"success": False, "error": connector.connect_error, "schema": {}}
         tables = await connector.list_tables()
@@ -501,7 +511,7 @@ async def get_connection_schema(connection_id: str, request: Request):
             except Exception:
                 schema[t] = []
         await connector.disconnect()
-        return {"success": True, "schema": schema, "table_count": len(tables)}
+        return {"success": True, "schema": schema, "tables": tables, "table_count": len(tables)}
     except HTTPException as e:
         return {"success": False, "error": e.detail, "schema": {}}
     except Exception as e:
@@ -545,8 +555,27 @@ async def test_database_connection(db_type: str, request: Request):
 
 _UASR_URL = os.getenv("AURA_UASR_URL", "http://localhost:8009")
 
-# Conservative identifier guard for table names interpolated into SQL.
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\"]*$")
+
+async def _table_reference(connector: Any, table_name: str) -> str:
+    """BUG-693: the name used to be spliced in as typed, so it could not have a capital, a space or a dash, and
+    ``user`` in PostgreSQL read the name of the login instead of the table."""
+    try:
+        return await connector.table_reference(table_name)
+    except ValueError as e:  # a NUL byte, or a character BigQuery has no way to quote
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _reports_errors(connector: Any) -> Dict[str, bool]:
+    """BUG-505: without this argument the SQL connectors answer a failed query with no rows."""
+    known = inspect.signature(connector.execute_query).parameters
+    return {"raise_errors": True} if "raise_errors" in known else {}
+
+
+async def _post_rows(client: httpx.AsyncClient, path: str, body: Dict[str, Any]) -> httpx.Response:
+    """BUG-691: httpx's own ``json=`` can write neither amounts nor dates. An amount goes as a number, so that UASR
+    can check it for a unit fault."""
+    content = await asyncio.to_thread(lambda: json.dumps(json_safe(body), default=float))
+    return await client.post(f"{_UASR_URL}{path}", content=content, headers={"Content-Type": "application/json"})
 
 
 class ConnectorIngestRequest(BaseModel):
@@ -622,19 +651,14 @@ async def _paged_batches(connector: Any, query: str, batch_size: int, row_cap: i
     BUG-469: without an ORDER BY these pages are not guaranteed a stable row order;
     the fallback keeps memory bounded to one batch rather than reading the table at once.
     """
-    # BUG-505: connectors swallow query errors and return [], which this loop reads as
-    # end of table -- a page that failed (BigQuery rejecting an unqualified table, a
-    # MySQL lock timeout on page 40) ended the ingest early and it reported success.
-    surfaces_errors = "raise_errors" in inspect.signature(connector.execute_query).parameters
+    # BUG-505: a page that failed (a MySQL lock timeout on page 40) used to look like the end of the table.
+    reports_errors = _reports_errors(connector)
     offset = 0
     while offset < row_cap:
         limit = min(batch_size, row_cap - offset)
         page = f"{query} LIMIT {limit} OFFSET {offset}"
         try:
-            rows = await (
-                connector.execute_query(page, limit=limit, raise_errors=True) if surfaces_errors
-                else connector.execute_query(page, limit=limit)
-            )
+            rows = await connector.execute_query(page, limit=limit, **reports_errors)
         except Exception as e:
             raise HTTPException(
                 status_code=502,
@@ -660,8 +684,6 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
     """
     import httpx
 
-    if not _IDENT_RE.match(req.table_name):
-        raise HTTPException(status_code=400, detail=f"Invalid table name: {req.table_name!r}")
     if req.batch_size < 1 or req.batch_size > 50000:
         raise HTTPException(status_code=400, detail="batch_size must be in [1, 50000]")
 
@@ -704,6 +726,7 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
     drift_by_type: Dict[Any, Dict[str, Any]] = {}
 
     try:
+        query = f"SELECT * FROM {await _table_reference(connector, req.table_name)}"
         schema = await connector.get_table_schema(req.table_name)
         schema_snapshot = {
             c["name"]: c.get("type") for c in schema.get("columns", [])
@@ -722,7 +745,6 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
         # READ transaction) is read that way. Reading the whole table in one
         # execute_query call instead would hold up to row_cap rows in the single worker,
         # so a connector without streaming keeps the paged read, one batch at a time.
-        query = f'SELECT * FROM {req.table_name}'
         stream = getattr(connector, "stream_query", None)
         batch_iter = (
             stream(query, req.batch_size, row_cap) if stream is not None
@@ -743,18 +765,15 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
 
                 if first:
                     try:
-                        base_resp = await client.post(
-                            f"{_UASR_URL}/uasr/baseline",
-                            json={
-                                "source_id": source_id,
-                                "columns": columns,
-                                "rows": rows,
-                                "schema_snapshot": schema_snapshot,
-                                # BUG-563: UASR keeps an existing baseline unless the
-                                # caller explicitly asked to replace it.
-                                "only_if_absent": not req.register_baseline,
-                            },
-                        )
+                        base_resp = await _post_rows(client, "/uasr/baseline", {
+                            "source_id": source_id,
+                            "columns": columns,
+                            "rows": rows,
+                            "schema_snapshot": schema_snapshot,
+                            # BUG-563: UASR keeps an existing baseline unless the
+                            # caller explicitly asked to replace it.
+                            "only_if_absent": not req.register_baseline,
+                        })
                         if base_resp.status_code >= 400:
                             logger.warning("UASR baseline registration returned HTTP %s", base_resp.status_code)
                     except httpx.HTTPError as e:
@@ -762,16 +781,13 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
                     first = False
 
                 try:
-                    resp = await client.post(
-                        f"{_UASR_URL}/uasr/ingest",
-                        json={
-                            "source_id": source_id,
-                            "columns": columns,
-                            "rows": rows,
-                            "schema_snapshot": schema_snapshot,
-                            "metadata": {"connector_type": connector_type, "table": req.table_name},
-                        },
-                    )
+                    resp = await _post_rows(client, "/uasr/ingest", {
+                        "source_id": source_id,
+                        "columns": columns,
+                        "rows": rows,
+                        "schema_snapshot": schema_snapshot,
+                        "metadata": {"connector_type": connector_type, "table": req.table_name},
+                    })
                 except httpx.HTTPError as e:
                     raise HTTPException(status_code=502, detail=f"UASR ingest failed: {sanitize_error(e, logger=logger, context='uasr ingest')}")
                 # BUG-229: a 4xx/5xx from UASR used to be parsed as a result and the
@@ -863,13 +879,14 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
 # up a synced table on the NEXT request with zero changes to chat.py, the
 # LangGraph orchestrator, or the DPC verifier.
 
-# Filename-safe slug for the "<connection>__<table>.parquet" snapshot name.
-_FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_FILENAME_UNSAFE_RE = re.compile(r"[^\w.\- ]")
 
 
 def _safe_filename_component(s: str) -> str:
-    slug = _FILENAME_UNSAFE_RE.sub("_", s).strip("._")
-    return slug or "x"
+    """Part of the snapshot's name, "<connection>__<table>.parquet". BUG-697: "Shop 1" and "Shop_1", and all names
+    without a Latin letter, used to become one name, and the last table copied replaced the others."""
+    slug = _FILENAME_UNSAFE_RE.sub("_", s).strip(". ").encode()[:80].decode(errors="ignore")  # a name has 255 bytes
+    return slug if slug == s else f"{slug}_{hashlib.sha256(s.encode()).hexdigest()[:8]}"
 
 
 # Above this row count, an unbounded sync is refused unless the caller sets
@@ -899,8 +916,6 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
     (the filename is deterministic), so this is safe to call repeatedly —
     it does not accumulate duplicate files.
     """
-    if not _IDENT_RE.match(req.table_name):
-        raise HTTPException(status_code=400, detail=f"Invalid table name: {req.table_name!r}")
     if req.batch_size < 1 or req.batch_size > 50000:
         raise HTTPException(status_code=400, detail="batch_size must be in [1, 50000]")
     if req.max_rows is not None and req.max_rows < 1:
@@ -933,6 +948,7 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
 
         row_estimate = None
         try:
+            reference = await _table_reference(connector, req.table_name)
             if req.max_rows is None:
                 try:
                     profile = await connector.profile_table(req.table_name)
@@ -958,9 +974,22 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
             # row order for each page, so pages overlapped and skipped rows while the total
             # still matched COUNT(*). A single statement reads one consistent scan; every
             # row is held in memory for the snapshot anyway, so paging saved nothing.
-            all_rows: List[Dict[str, Any]] = await connector.execute_query(
-                f'SELECT * FROM {req.table_name}', limit=fetch_cap,
-            )
+            reports_errors = _reports_errors(connector)
+            try:
+                all_rows: List[Dict[str, Any]] = await connector.execute_query(
+                    f"SELECT * FROM {reference}", limit=fetch_cap, **reports_errors,
+                )
+            except Exception as e:
+                reason = sanitize_error(e, logger=logger, context="connection sync", fallback="The query failed.")
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"'{req.table_name}' could not be read; an earlier copy is left unchanged. {reason}",
+                )
+            if all_rows:
+                columns = list(all_rows[0])
+            else:  # an empty table is copied too, and a Parquet file without columns cannot be read
+                described = await connector.get_table_schema(req.table_name)
+                columns = [c["name"] for c in described.get("columns", [])]
         finally:
             await connector.disconnect()
 
@@ -977,7 +1006,7 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
         # early), so a failure looked identical to "no rows" and this overwrote the previous
         # good snapshot with an empty or truncated one. Refuse to write unless the result is
         # confirmed complete; the existing snapshot is left untouched.
-        if not all_rows and row_estimate != 0:
+        if not all_rows and row_estimate != 0 and not reports_errors:
             raise HTTPException(
                 status_code=502,
                 detail=(
@@ -994,12 +1023,19 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
                 ),
             )
 
-        import pandas as pd
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        def _column(name: str) -> pa.Array:
+            values = [row[name] for row in all_rows]
+            column = arrow_column(values, nan_is_null=True)
+            # Parquet has no duration: DuckDB would read a number of microseconds.
+            return text_column(values) if pa.types.is_duration(column.type) else column
 
         def _to_parquet_bytes() -> bytes:
-            df = pd.DataFrame(all_rows)
             buf = io.BytesIO()
-            df.to_parquet(buf, index=False)
+            # BUG-692: through pandas, whole numbers next to one NULL became rounded floats and a UUID failed the copy.
+            pq.write_table(pa.table({name: _column(name) for name in columns}), buf)
             return buf.getvalue()
 
         parquet_bytes = await asyncio.to_thread(_to_parquet_bytes)
@@ -1050,7 +1086,7 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
             "row_count": row_count,
             "synced_at": synced_at,
         }
-    except HTTPException:
+    except (HTTPException, AuraError):
         raise
     except Exception as e:
         raise HTTPException(

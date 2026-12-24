@@ -105,6 +105,9 @@ class BigQueryConnector(BaseConnector):
             logger.warning("BigQuery list_tables failed: %s", e)
             return []
 
+    async def table_reference(self, table_name: str) -> str:
+        return f"`{build_table_ref(self.project_id, self.config.database, table_name)}`"
+
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:
         """Get schema for a BigQuery table"""
         if not self._is_connected or not self.client:

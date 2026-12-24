@@ -12,18 +12,18 @@ function mockFetchOnce(status: number, body: unknown) {
 }
 
 // BUG-391: GET /connections/{id}/schema reports a failure as HTTP 200
-// {success:false, error, schema:{}}; getSchema returned the empty schema, and the
+// {success:false, error, schema:{}}; the empty schema was returned, and the
 // Connectors picker said "No tables found on this connection" instead of the error.
-describe('BUG-391: connectorService.getSchema', () => {
+describe('connectorService.listTables', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('rejects with the server error when the schema read failed', async () => {
+  it('BUG-391: rejects with the server error when the schema read failed', async () => {
     mockFetchOnce(200, { success: false, error: 'connection refused', schema: {} });
-    await expect(connectorService.getSchema('c1')).rejects.toThrow('connection refused');
+    await expect(connectorService.listTables('c1')).rejects.toThrow('connection refused');
   });
 
-  it('returns the schema on success', async () => {
-    mockFetchOnce(200, { success: true, schema: { orders: ['id'] } });
-    await expect(connectorService.getSchema('c1')).resolves.toEqual({ orders: ['id'] });
+  it('BUG-696: returns every table, not only the first 50 whose columns are sent along', async () => {
+    mockFetchOnce(200, { success: true, schema: { orders: ['id'] }, tables: ['orders', 'the 51st'] });
+    await expect(connectorService.listTables('c1')).resolves.toEqual(['orders', 'the 51st']);
   });
 });

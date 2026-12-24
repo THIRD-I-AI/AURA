@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../../services/api', () => ({
   connectorService: {
     listSources: vi.fn(),
-    getSchema: vi.fn(),
+    listTables: vi.fn(),
     syncTable: vi.fn(),
     registry: vi.fn(),
     registerSource: vi.fn(),
@@ -17,7 +17,7 @@ import { connectorService } from '../../../services/api';
 import ConnectorsPanel from '../ConnectorsPanel';
 
 const listSources = connectorService.listSources as ReturnType<typeof vi.fn>;
-const getSchema = connectorService.getSchema as ReturnType<typeof vi.fn>;
+const listTables = connectorService.listTables as ReturnType<typeof vi.fn>;
 const syncTable = connectorService.syncTable as ReturnType<typeof vi.fn>;
 const registry = connectorService.registry as ReturnType<typeof vi.fn>;
 const registerSource = connectorService.registerSource as ReturnType<typeof vi.fn>;
@@ -120,7 +120,7 @@ describe('ConnectorsPanel', () => {
   describe('Sync to chat', () => {
     it('opens the table picker and calls schema then sync in sequence, showing the row count on success', async () => {
       listSources.mockResolvedValue(data);
-      getSchema.mockResolvedValue({ orders: ['id', 'total'], customers: ['id', 'name'] });
+      listTables.mockResolvedValue(['orders', 'customers']);
       syncTable.mockResolvedValue({
         success: true,
         connection_id: 'c1',
@@ -136,7 +136,7 @@ describe('ConnectorsPanel', () => {
 
       await user.click(screen.getByTestId('wb-connector-sync-open-c1'));
 
-      await waitFor(() => expect(getSchema).toHaveBeenCalledWith('c1'));
+      await waitFor(() => expect(listTables).toHaveBeenCalledWith('c1'));
       expect(syncTable).not.toHaveBeenCalled();
 
       const select = await screen.findByLabelText('Table to sync from Warehouse');
@@ -147,7 +147,7 @@ describe('ConnectorsPanel', () => {
 
       await waitFor(() => expect(syncTable).toHaveBeenCalledWith('c1', 'orders'));
       // The two endpoints fire in sequence — schema list first, then sync.
-      expect(getSchema.mock.invocationCallOrder[0]).toBeLessThan(syncTable.mock.invocationCallOrder[0]);
+      expect(listTables.mock.invocationCallOrder[0]).toBeLessThan(syncTable.mock.invocationCallOrder[0]);
 
       await waitFor(() => expect(screen.getByTestId('wb-connector-sync-result-c1')).toHaveTextContent(/synced 1,234 rows from "orders"/i));
       expect(screen.getByTestId('wb-connector-sync-result-c1')).toHaveTextContent(/ask aura can now query this table/i);
@@ -157,11 +157,11 @@ describe('ConnectorsPanel', () => {
     // the row opened after it -- offering (and syncing) the wrong source's tables.
     it('ignores a schema response that arrives for a previously opened row', async () => {
       listSources.mockResolvedValue(data);
-      let resolveC1: (v: Record<string, string[]>) => void = () => undefined;
-      getSchema.mockImplementation((id: string) =>
+      let resolveC1: (v: string[]) => void = () => undefined;
+      listTables.mockImplementation((id: string) =>
         id === 'c1'
           ? new Promise((res) => { resolveC1 = res; })
-          : Promise.resolve({ legacy_orders: ['id'] }));
+          : Promise.resolve(['legacy_orders']));
 
       const user = userEvent.setup();
       render(<ConnectorsPanel />);
@@ -171,7 +171,7 @@ describe('ConnectorsPanel', () => {
       const select = await screen.findByLabelText('Table to sync from Legacy MySQL');
       expect(select).toHaveValue('legacy_orders');
 
-      resolveC1({ warehouse_secrets: ['id'] });
+      resolveC1(['warehouse_secrets']);
       await new Promise((r) => setTimeout(r, 0));
       expect(screen.getByLabelText('Table to sync from Legacy MySQL')).toHaveValue('legacy_orders');
       expect(screen.queryByRole('option', { name: 'warehouse_secrets' })).not.toBeInTheDocument();
@@ -179,7 +179,7 @@ describe('ConnectorsPanel', () => {
 
     it('shows a real disabled/loading state on the sync button while syncing', async () => {
       listSources.mockResolvedValue(data);
-      getSchema.mockResolvedValue({ orders: ['id'] });
+      listTables.mockResolvedValue(['orders']);
       let resolveSync: (v: unknown) => void = () => {};
       syncTable.mockReturnValue(new Promise((resolve) => { resolveSync = resolve; }));
 
@@ -199,21 +199,23 @@ describe('ConnectorsPanel', () => {
 
     it('shows an inline error when the schema fetch fails', async () => {
       listSources.mockResolvedValue(data);
-      getSchema.mockRejectedValue(new Error('boom'));
+      listTables.mockRejectedValue(new Error('The server refused the password.'));
 
       const user = userEvent.setup();
       render(<ConnectorsPanel />);
       await waitFor(() => expect(screen.getByText('Warehouse')).toBeInTheDocument());
       await user.click(screen.getByTestId('wb-connector-sync-open-c1'));
 
-      await waitFor(() => expect(screen.getByText(/could not load tables for "warehouse"/i)).toBeInTheDocument());
+      await waitFor(() => expect(
+        screen.getByText('Could not load tables for "Warehouse". The server refused the password.'),
+      ).toBeInTheDocument());
       expect(syncTable).not.toHaveBeenCalled();
     });
 
     it('shows an inline error when the sync call fails', async () => {
       listSources.mockResolvedValue(data);
-      getSchema.mockResolvedValue({ orders: ['id'] });
-      syncTable.mockRejectedValue(new Error('sync failed'));
+      listTables.mockResolvedValue(['orders']);
+      syncTable.mockRejectedValue(new Error('permission denied for table orders'));
 
       const user = userEvent.setup();
       render(<ConnectorsPanel />);
@@ -223,7 +225,9 @@ describe('ConnectorsPanel', () => {
 
       await user.click(screen.getByRole('button', { name: 'Sync' }));
 
-      await waitFor(() => expect(screen.getByText(/could not sync "orders" from "warehouse"/i)).toBeInTheDocument());
+      await waitFor(() => expect(
+        screen.getByText('Could not sync "orders" from "Warehouse". permission denied for table orders'),
+      ).toBeInTheDocument());
     });
   });
 

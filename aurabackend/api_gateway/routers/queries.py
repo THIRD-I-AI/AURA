@@ -37,6 +37,7 @@ from shared.cache import dashboard_cache, query_cache
 from shared.circuit_breaker import get_breaker
 from shared.connector_policy import open_connector
 from shared.db_tls import build_ssl_context, effective_tls_mode
+from shared.db_values import json_safe
 from shared.error_handler import sanitize_error
 from shared.exceptions import DatabaseError
 from shared.logging_config import get_logger
@@ -340,7 +341,7 @@ def _fetch_capped(cur) -> tuple:
     """(columns, rows, truncated) -- reads at most cap+1 rows to detect truncation."""
     cap = _max_result_rows()
     rows = cur.fetchmany(cap + 1)
-    return [d[0] for d in cur.description], rows[:cap], len(rows) > cap
+    return [d[0] for d in cur.description], json_safe(rows[:cap]), len(rows) > cap
 
 
 def _forwarded_auth(request: Request) -> Dict[str, str]:
@@ -556,6 +557,7 @@ async def execute_query_with_insights(request: ExecuteQueryRequest):
             finally:
                 await connector.disconnect()
         execution_time = (time.perf_counter() - start_time) * 1000
+        results = json_safe(results)
 
         conclusion = None
         if results:

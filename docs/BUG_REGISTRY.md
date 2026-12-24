@@ -5967,3 +5967,59 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** the query of a pipeline's database source ran as written, in a session that may write. A plain `DELETE` on PostgreSQL failed only because AURA appends a LIMIT to every query. `WITH gone AS (DELETE FROM orders RETURNING id) SELECT * FROM gone` ran and emptied the table. The MySQL driver takes several statements at once, so `DROP TABLE orders; SELECT 1` dropped the table and `DELETE FROM orders; COMMIT; SELECT 1` emptied it; on a MyISAM table a plain `DELETE` was enough. `POST /execute/query` checks its text first; a pipeline did not. No test had ever used a real MySQL.
 - **Failure scenario:** Somebody pastes a statement from their maintenance scripts as a source, or the pipeline generator writes one. The run says "Source query returned no data" and the table is gone, again at every scheduled run.
 - **Fix:** every query to a connected PostgreSQL runs in a read-only transaction; a MySQL session is read-only from its first statement on, so a COMMIT in the text does not help. The database itself refuses, whatever the text looks like. Its answer now reaches the person who wrote the query: a mistyped column also read only "Pipeline execution failed; the details are in the server log". A database that speaks MySQL's protocol but cannot be set to read-only can no longer be connected, and the message says that. Tests `aurabackend/tests/test_source_query_only_reads_bug687.py` against both servers; the CI lane with a real PostgreSQL now has a real MySQL too.
+
+## BUG-691: UASR cannot watch a customer's table that has an amount or a date
+- **Status:** fixed
+- **Found by:** doing what a first customer would do, with a real PostgreSQL and a real MySQL, 2026-12-24: connect a database and let UASR watch a table. `aurabackend/api_gateway/routers/connections.py`.
+- **Severity:** high (it is the first step of the drop-in package)
+- **Root cause:** `POST /connectors/{type}/ingest` gave the rows to `httpx` as `json=`, and Python's JSON writer knows numbers, texts, lists and NULL only. Of 14 PostgreSQL column types, 8 ended in "Internal server error": numeric, date, timestamp, timestamptz, uuid, bytea, interval, inet. The tests of this route read whole numbers and floats from DuckDB.
+- **Failure scenario:** somebody points AURA at their `orders` table. Every attempt answers HTTP 500, and nothing says that it is the column `amount`.
+- **Fix:** one place turns what a database driver hands over into what JSON can carry (`aurabackend/shared/db_values.py`); an amount goes as a number, so that UASR can check it for a unit fault. Test `test_uasr_watches_a_real_table` in `aurabackend/tests/test_real_database_tables_bug691.py`: both servers, 15 and 12 column types, UASR's own app; two clean loads stay quiet, amounts times 100 are reported.
+
+## BUG-692: "Sync to chat" fails for some tables and changes values in others
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/connections.py`.
+- **Severity:** high (wrong numbers without a message)
+- **Root cause:** the copy went through pandas. A column of whole numbers with one NULL in it became floating point, which is exact only up to 2^53, so a long id was stored as another number. A UUID failed the copy. A number with more than 38 digits, and a duration (`TIME` in MySQL, `interval` in PostgreSQL), read back as different numbers. An empty table was written as a file without columns, which chat's DuckDB cannot open. If the database refused the query, the message said only that it "may have failed".
+- **Failure scenario:** a customer copies a table with 64-bit ids and asks chat for one order by its id: it is not found, because the copy holds a neighbouring number.
+- **Fix:** each column is written with the type its values have, and as text where no type holds them exactly. An empty table keeps its columns. A refusal is passed on in the database's words. Test `test_a_copied_table_keeps_every_value` and its neighbours, against both servers.
+
+## BUG-693: Tables with capitals, spaces or dashes in their name, or outside the schema "public", cannot be used
+- **Status:** fixed; for BigQuery not tried against a real project
+- **Found by:** the same work, 2026-12-24. `aurabackend/connectors/`, `aurabackend/api_gateway/routers/connections.py`, `aurabackend/pipeline/engine.py`.
+- **Severity:** high
+- **Root cause:** profile, sync and ingest refused every name outside letters, digits, `_` and `.`, and put the rest into the SQL without quotes: PostgreSQL looked up `Orders` as `orders`, and `SELECT * FROM user` answered with the name of the login instead of the table's rows. A pipeline quoted the name, but always in PostgreSQL's style, which is a text to MySQL: a MySQL pipeline that names a table never worked. BigQuery needs project and dataset in front and got the bare name. PostgreSQL's list of tables looked in `public` only, DuckDB's in `main` only.
+- **Failure scenario:** a customer keeps their tables in the schema `sales`. AURA connects and says "No tables found on this connection".
+- **Fix:** every connector says how SQL writes the name of a table that it lists (`table_reference`). PostgreSQL lists every table, view, materialized view and foreign table this login may read, with the schema in front where the plain name does not reach it; DuckDB lists all schemas. A name that is not there is refused with the name. The row limit no longer takes `--` inside a MySQL name for a comment. Tests `test_a_table_may_have_any_name` and `test_a_table_outside_the_public_schema`.
+
+## BUG-694: One cell that JSON cannot write fails the whole answer
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/queries.py`, `aurabackend/api_gateway/routers/connections.py`, `aurabackend/agents/specialists/execution_agent.py`, `aurabackend/connectors/main.py`.
+- **Severity:** medium
+- **Root cause:** BUG-491 repaired this for dashboards only. A result with NaN or infinity, or with binary data that is not UTF-8, was built, and then the web framework failed while writing it, outside every error handler of the route.
+- **Failure scenario:** somebody uploads a CSV with the text `nan` in a number column, which DuckDB reads as "not a number". Every query that returns this row answers "Internal Server Error".
+- **Fix:** queries, table profiles, chat and the connectors service use the same function as BUG-691: such a number is shown as empty, binary data as `0x…`, a duration as `-01:00:00`. Tests `aurabackend/tests/test_db_values_bug691.py`.
+
+## BUG-695: A pipeline fails on lists of UUIDs, amounts or dates, and on very long numbers
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/engine.py`.
+- **Severity:** medium
+- **Root cause:** a list is loaded as JSON text, written by a function that knows neither UUIDs nor amounts nor dates. A number with more than 38 digits got a type that DuckDB does not have. Both errors ended the run.
+- **Failure scenario:** a pipeline that names a table with a column `uuid[]` as its source can never run, whether it uses that column or not.
+- **Fix:** the same functions as BUG-691 and BUG-692. Test `test_a_pipeline_reads_lists_and_very_long_numbers`.
+
+## BUG-696: The screen offers the first 50 tables of a connection and hides why something failed
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `frontend/src/workbench/panels/ConnectorsPanel.tsx`, `frontend/src/services/api.ts`.
+- **Severity:** medium
+- **Root cause:** `GET /connections/{id}/schema` reads the columns of 50 tables at most, and the screen took the names from there. Its error handlers dropped the server's sentence.
+- **Failure scenario:** a customer's database has 120 tables in alphabetical order. `orders` is not on the list, and nothing says that the list is cut.
+- **Fix:** the answer has the names of all tables and the screen shows them; a failed list or copy shows the reason. Tests `connectionSchema.test.ts`, `ConnectorsPanel.test.tsx`.
+
+## BUG-697: Two tables can share one copy, and chat answers from the wrong one
+- **Status:** fixed; two connections with the same name that were saved before still share their copies (the live site had none on 2026-12-24)
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/connections.py`, `aurabackend/shared/data_utils.py`.
+- **Severity:** high (an answer from another table's rows, without a message)
+- **Root cause:** a copy is called `<connection>__<table>.parquet`, and every character outside `A-Z a-z 0-9 _ . -` became `_`: "Order Items" and "Order_Items" were one file, and all names without a Latin letter were `x`. Two connections may have had the same name. On the server `Orders` and `orders` are two files, but DuckDB compares table names without capitals, so the second one loaded replaced the first.
+- **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
+- **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.

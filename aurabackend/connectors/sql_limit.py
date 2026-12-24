@@ -20,7 +20,7 @@ def has_trailing_limit(query: str) -> bool:
 
 
 def _outside_quotes(text: str) -> bool:
-    return text.count("'") % 2 == 0 and text.count('"') % 2 == 0
+    return all(text.count(quote) % 2 == 0 for quote in "'\"`")  # MySQL and BigQuery put names in backticks
 
 
 def _strip_trailing_noise(query: str) -> str:

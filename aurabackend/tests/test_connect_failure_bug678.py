@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from urllib.parse import urlparse
 
 import pymysql
@@ -199,7 +200,7 @@ def client():
 
 
 def _save(client, kind, target):
-    response = client.post("/api/v1/connections", json={"name": "shop", "type": kind, **target})
+    response = client.post("/api/v1/connections", json={"name": f"shop {uuid.uuid4()}", "type": kind, **target})
     assert response.status_code == 200, response.text
     return f"/api/v1/connections/{response.json()['connection']['id']}"
 

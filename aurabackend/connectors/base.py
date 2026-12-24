@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from shared.exceptions import DatabaseError
+from shared.sql_identifiers import quote_identifier
 
 from .connect_failure import UNKNOWN
 
@@ -122,6 +123,10 @@ class BaseConnector(ABC):
     async def list_tables(self) -> List[str]:
         """List all available tables/collections"""
         pass
+
+    async def table_reference(self, table_name: str) -> str:
+        """How SQL writes the name of a table that list_tables() lists."""
+        return quote_identifier(table_name)
 
     @abstractmethod
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:

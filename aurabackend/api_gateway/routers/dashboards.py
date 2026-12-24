@@ -15,7 +15,6 @@ layout yet; tiles render in order.
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 import uuid
 from datetime import datetime
@@ -31,6 +30,7 @@ from api_gateway.routers.workspaces import (
     current_workspace_id,
     tenant_upload_dir,
 )
+from shared.db_values import json_safe
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
 
@@ -76,22 +76,6 @@ class DashboardUpdate(BaseModel):
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
-
-def _json_safe_cell(val: Any) -> Any:
-    # BUG-491: the response is serialised after _run_tile's try/except returns,
-    # with json.dumps(allow_nan=False) and a bytes encoder that calls .decode().
-    # One NaN/Infinity or non-UTF-8 BLOB cell in any tile then 500s the whole
-    # render, so make each cell JSON-safe here. STRUCT/MAP/LIST nest them.
-    if isinstance(val, float):
-        return None if math.isnan(val) or math.isinf(val) else val
-    if isinstance(val, (bytes, bytearray, memoryview)):
-        return bytes(val).decode("utf-8", errors="backslashreplace")
-    if isinstance(val, dict):
-        return {k: _json_safe_cell(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
-        return [_json_safe_cell(v) for v in val]
-    return val
-
 
 def _tile_to_record(tile: DashboardTileInput, index: int) -> Dict[str, Any]:
     return {
@@ -230,7 +214,7 @@ async def _run_tile(tile: Dict[str, Any], saved_queries: List[Dict[str, Any]], c
             "chart_type": tile.get("chart_type", "table"),
             "status": "success",
             "columns": columns,
-            "rows": [_json_safe_cell(r) for r in preview_rows],
+            "rows": json_safe(preview_rows),
             "row_count": len(preview_rows),
             "truncated": truncated,
             "execution_time_ms": round(elapsed, 1),

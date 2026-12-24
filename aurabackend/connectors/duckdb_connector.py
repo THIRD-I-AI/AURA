@@ -9,12 +9,20 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
+from shared.exceptions import NotFoundError
 from shared.sql_expression_guard import reject_logging_sql
 from shared.sql_identifiers import quote_identifier
 
 from .base import BaseConnector, ConnectorConfig
 
 logger = logging.getLogger("aura.connectors.duckdb")
+
+# BUG-693: SHOW TABLES knows the schema "main" only. dbt, for one, writes to others.
+_TABLES = """
+    SELECT table_schema, table_name, table_schema = current_schema() AS visible,
+           CASE WHEN visible THEN table_name ELSE table_schema || '.' || table_name END AS listed
+    FROM information_schema.tables WHERE table_catalog = current_database()
+"""
 
 
 class DuckDBConnector(BaseConnector):
@@ -140,7 +148,9 @@ class DuckDBConnector(BaseConnector):
         if not self._conn:
             return []
         try:
-            rows = await asyncio.to_thread(lambda: self._conn.execute("SHOW TABLES").fetchall())
+            rows = await asyncio.to_thread(
+                lambda: self._conn.execute(f"SELECT listed FROM ({_TABLES}) ORDER BY visible DESC, listed").fetchall()
+            )
             tables = [row[0] for row in rows]
             self.metadata.table_count = len(tables)
             return tables
@@ -148,12 +158,24 @@ class DuckDBConnector(BaseConnector):
             logger.warning("DuckDB list_tables failed: %s", exc)
             return []
 
+    async def table_reference(self, table_name: str) -> str:
+        found = await asyncio.to_thread(lambda: self._conn.execute(
+            f"SELECT table_schema, table_name FROM ({_TABLES}) "
+            "WHERE lower(?) IN (lower(listed), lower(table_schema || '.' || table_name)) ORDER BY visible DESC LIMIT 1",
+            [table_name],
+        ).fetchone())
+        if found is None:
+            raise NotFoundError("Table", table_name)
+        return ".".join(quote_identifier(part) for part in found)
+
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:
         if not self._conn:
             return {}
         try:
+            reference = await self.table_reference(table_name)
+
             def _describe() -> tuple:
-                result = self._conn.execute(f"DESCRIBE {quote_identifier(table_name)}")
+                result = self._conn.execute(f"DESCRIBE {reference}")
                 return [desc[0] for desc in result.description], result.fetchall()
 
             cols, rows = await asyncio.to_thread(_describe)
@@ -173,7 +195,7 @@ class DuckDBConnector(BaseConnector):
             return {}
 
     async def sample_rows(self, table_name: str, limit: int = 100) -> List[Dict[str, Any]]:
-        return await self.execute_query(f"SELECT * FROM {quote_identifier(table_name)} LIMIT {limit}")
+        return await self.execute_query(f"SELECT * FROM {await self.table_reference(table_name)} LIMIT {limit}")
 
     async def execute_query(
         self, query: str, limit: int = 1000, raise_errors: bool = False
@@ -199,9 +221,10 @@ class DuckDBConnector(BaseConnector):
         if not self._conn:
             return {}
         try:
+            reference = await self.table_reference(table_name)
             schema = await self.get_table_schema(table_name)
             row_count = (await asyncio.to_thread(
-                lambda: self._conn.execute(f"SELECT COUNT(*) FROM {quote_identifier(table_name)}").fetchone()
+                lambda: self._conn.execute(f"SELECT COUNT(*) FROM {reference}").fetchone()
             ))[0]
             return {
                 "table_name": table_name,
