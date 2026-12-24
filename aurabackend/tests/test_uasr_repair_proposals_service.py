@@ -113,17 +113,17 @@ async def _file(tenant: str | None = "acme", *, column: str = "amount") -> tuple
     return row.id, source
 
 
-async def _decide(action: str, proposal_id: str, user: dict | None, who: str = "someone-else@victim.test"):
+async def _decide(action: str, proposal_id: str, user: dict | None, who: str = "someone-else@victim.test", **approval):
     fn = {"approve": service.approve_proposal, "reject": service.reject_proposal, "revoke": service.revoke_proposal}[action]
-    body = (service.ProposalApprovalRequest(approver=who) if action == "approve"
+    body = (service.ProposalApprovalRequest(approver=who, **approval) if action == "approve"
             else service.RejectionRequest(approver=who, reason="because"))
     async with get_session_factory()() as db:
         return await fn(proposal_id, body, _request(user), db=db)
 
 
-async def _refused(action: str, proposal_id: str, user: dict | None) -> tuple[int, str]:
+async def _refused(action: str, proposal_id: str, user: dict | None, **approval) -> tuple[int, str]:
     with pytest.raises(HTTPException) as exc:
-        await _decide(action, proposal_id, user)
+        await _decide(action, proposal_id, user, **approval)
     return exc.value.status_code, exc.value.detail
 
 
@@ -186,7 +186,8 @@ RESCALE = ("rescale", "amount", "100.0")
 async def test_a_repair_is_filed_once_and_each_later_batch_counts_it():
     pid, source = await _file()
     [again] = await _raise(source, rows_held=7)
-    assert again.id == pid and again.times_seen == 2 and again.rows_held == 7 and again.last_batch_id == "b2"
+    assert again.id == pid and again.times_seen == 2 and again.rows_held == 7
+    assert (await _detail(pid))["last_batch_id"] == "b2"
     [other] = await _raise(source, _repair(source, "fee"))
     assert other.id != pid and other.times_seen == 1  # another column is another proposal
 
@@ -214,9 +215,9 @@ async def test_a_batch_never_touches_a_decision_a_person_made(decision):
     if decision == "revoke":
         await _decide("approve", pid, ACME)
     decided = (await _decide(decision, pid, ACME))["proposal"]
-    await _raise(source)
-    later = await _detail(pid)
-    assert later["status"] == decided["status"] and later["decided_by"] == "ops@acme.test" and later["times_seen"] == 2
+    [raised] = await _raise(source)
+    for later in (await _detail(pid), repair_proposals.as_repair(raised)):
+        assert later["status"] == decided["status"] and later["decided_by"] == "ops@acme.test" and later["times_seen"] == 2
 
 
 async def test_only_approved_repairs_are_authorizations():
@@ -227,8 +228,25 @@ async def test_only_approved_repairs_are_authorizations():
     assert list(auth) == [RESCALE]
     assert auth[RESCALE]["proposal_id"] == pid and auth[RESCALE]["decided_by"] == "ops@acme.test"
     assert auth[RESCALE]["baseline"] == _baseline_of(source)
+    async with get_session_factory()() as heal:
+        assert list((await repair_proposals.approvals(heal, source)).in_force) == [RESCALE]
+        await _decide("revoke", pid, ACME)
+        assert (await repair_proposals.approvals(heal, source)).in_force == {}  # read again, not remembered
+
+
+async def test_a_repair_counts_as_declined_from_a_persons_no_until_somebody_approves_it(monkeypatch):
+    pid, source = await _file()
+    assert (await _approvals(source)).declined == frozenset()
+    await _decide("reject", pid, ACME)
+    assert (await _approvals(source)).declined == {RESCALE}
+    _ledger_refuses(monkeypatch)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    assert (await _approvals(source)).declined == {RESCALE}  # the approval is not in force yet
+    monkeypatch.undo()
+    await _settle(source)
+    assert (await _approvals(source)).declined == frozenset()
     await _decide("revoke", pid, ACME)
-    assert (await _approvals(source)).in_force == {}
+    assert (await _approvals(source)).declined == {RESCALE}
 
 
 @pytest.mark.parametrize("state", ["no proposal", "pending", "approved", "lapsed"])
@@ -313,8 +331,11 @@ async def test_unknown_id_is_404_and_only_the_states_that_allow_a_decision_accep
     await _decide("revoke", pid, ACME)
     assert (await _refused("revoke", pid, ACME))[0] == 409  # once is enough
     assert (await _decide("approve", pid, ACME))["status"] == "approved"  # a revoked one can be approved again
+    assert (await _decide("revoke", pid, ACME))["status"] == "revoked"
+    assert (await _refused("reject", pid, ACME))[0] == 409  # only what waits for an answer can be rejected
     rejected, _ = await _file()
     await _decide("reject", rejected, ACME)
+    assert (await _refused("reject", rejected, COLLEAGUE))[0] == 409
     assert (await _decide("approve", rejected, ACME))["status"] == "approved"  # and so can a rejected one
 
 
@@ -350,9 +371,13 @@ async def test_a_lapsed_approval_shows_as_lapsed_and_can_be_renewed_before_any_b
     await _decide("approve", pid, ACME)
     await _lapse(pid)
     assert await _list(ACME, "approved", _own(source)) == []
+    assert (await _refused("reject", pid, ACME))[0] == 409  # nobody is asked anything until a batch needs it
     [listed] = await _list(ACME, "expired", _own(source))
     assert (listed["id"], listed["approval_ended"]) == (pid, "lapsed")
     assert (await _decide("approve", pid, ACME))["status"] == "approved"
+    await _lapse(pid)
+    await _new_baseline(source, first=900.0)
+    assert (await _detail(pid))["approval_ended"] == "lapsed"  # it was over before the baseline changed
 
 
 async def test_a_repair_counts_as_lapsed_until_somebody_decides_on_it_again():
@@ -389,7 +414,8 @@ async def test_the_expiry_is_bounded_and_only_an_approval_has_one():
             service.ProposalApprovalRequest(approver="x", expires_in_days=days)
     assert service.ProposalApprovalRequest(approver="x", expires_in_days=365).expires_in_days == 365
     pid, source = await _file()
-    await _decide("approve", pid, ACME)
+    out = (await _decide("approve", pid, ACME, expires_in_days=30))["proposal"]
+    assert datetime.fromisoformat(out["expires_at"]) - datetime.fromisoformat(out["decided_at"]) == timedelta(days=30)
     assert (await _decide("revoke", pid, ACME))["proposal"]["expires_at"] is None
     approved, revoked = await _decisions(source)
     assert approved.payload["expires_at"] and revoked.payload["expires_at"] is None
@@ -422,6 +448,18 @@ async def test_the_same_baseline_registered_again_ends_nothing():
     assert (await _new_baseline(source))["approvals_ended"] == 0  # a job that loads the same history every night
     assert (await _new_baseline(source, first=900.0, only_if_absent=True))["status"] == "exists"  # what every pipeline run sends
     assert await _authorized(source) == [RESCALE] and (await _detail(pid))["status"] == "approved"
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_the_old_baseline_registered_again_brings_an_approval_back_unless_somebody_revoked_it(revoked):
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    await _new_baseline(source, first=900.0)
+    if revoked:
+        assert (await _decide("revoke", pid, COLLEAGUE))["status"] == "revoked"
+    await _new_baseline(source)
+    assert await _authorized(source) == ([] if revoked else [RESCALE])
+    assert (await _detail(pid))["status"] == ("revoked" if revoked else "approved")
 
 
 async def test_a_proposal_measured_against_a_replaced_baseline_cannot_be_approved():
@@ -466,10 +504,18 @@ async def test_a_decision_is_chained_into_the_tenants_audit_ledger():
     [record] = await _decisions(source)
     assert record.preparer_id == "ops@acme.test" and record.subject_id == _own(source)
     assert record.payload["decision"] == "approved" and record.payload["proposal_id"] == pid
-    assert record.payload["repair"] == {"type": "rescale", "column": "amount", "param": "100.0"}
+    assert record.payload["seq"] == 1 and record.payload["repair"] == {"type": "rescale", "column": "amount", "param": "100.0"}
     assert record.payload["baseline"] == _baseline_of(source)
     assert record.payload["note_sha256"].startswith("sha256:") and "note" not in record.payload  # a digest, never the text
     assert (await L.verify_chain("acme"))["ok"] is True
+
+
+async def test_the_note_is_kept_with_the_decision_and_the_ledger_has_its_digest():
+    pid, source = await _file()
+    assert (await _decide("reject", pid, ACME))["proposal"]["decision_note"] == "because"
+    assert (await _detail(pid))["decision_note"] == "because"
+    [record] = await _decisions(source)
+    assert record.payload["note_sha256"] == sha256_of("because")
 
 
 async def test_a_name_longer_than_the_ledgers_column_is_recorded_in_full_in_the_payload():
@@ -481,11 +527,17 @@ async def test_a_name_longer_than_the_ledgers_column_is_recorded_in_full_in_the_
     assert record.preparer_id == name[:128] and record.payload["decided_by"] == name
 
 
-@pytest.mark.parametrize("source_id", ["", "  "])
+@pytest.mark.parametrize("source_id", ["", "  ", "acme::", "acme:: ", "::"])
 def test_a_source_without_a_name_is_refused_because_the_ledger_cannot_file_anything_under_it(source_id):
     for request in (service.IngestRequest, service.BaselineRequest):
         with pytest.raises(ValidationError):
             request(source_id=source_id, rows=[{"a": 1}])
+
+
+@pytest.mark.parametrize("source_id", ["orders", "acme::orders", "pipeline:p1:src a", "s3://bucket/x:", "Å"])
+def test_any_other_source_name_is_accepted(source_id):
+    for request in (service.IngestRequest, service.BaselineRequest):
+        assert request(source_id=source_id, rows=[{"a": 1}]).source_id == source_id
 
 
 def _ledger_refuses(monkeypatch) -> None:
@@ -533,7 +585,9 @@ async def test_an_approval_holds_once_the_ledger_has_it_and_not_before(monkeypat
     trouble(monkeypatch)
     for _ in range(2):  # trying again does not make a second approval of it
         code, detail = await _refused("approve", pid, ACME)
-        assert code == 503 and "is saved" in detail and "not in force yet" in detail
+        until = (await _stored(pid)).decisions[-1].expires_at
+        assert code == 503 and f"The approval by ops@acme.test until {until:%Y-%m-%d} is saved" in detail
+        assert "not in force yet" in detail
     assert (await _approvals(source)).in_force == {}
     waiting = await _detail(pid)
     assert waiting["status"] == "rejected" and waiting["ledger_hash"] is None  # what held before still does
@@ -555,6 +609,88 @@ async def test_whoever_approved_and_tries_again_once_the_ledger_is_back_is_told_
     assert (await _decide("approve", pid, ACME))["status"] == "approved"
     assert await _chain(source) == ["approved"]
     assert (await _refused("approve", pid, ACME))[0] == 409  # it is in force, and stays one approval
+
+
+@pytest.mark.parametrize("who, approval", [
+    (COLLEAGUE, {}), (ACME, {"expires_in_days": 365}), (ACME, {"note": "the vendor confirmed it"})],
+    ids=["a colleague", "for longer", "with a note"])
+async def test_whoever_asks_for_another_approval_is_not_told_that_theirs_holds(monkeypatch, who, approval):
+    # What is saved is the first person's, with their name, their note and their 90 days.
+    pid, source = await _file()
+    _ledger_refuses(monkeypatch)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    code, detail = await _refused("approve", pid, who, **approval)
+    assert code == 503 and "The approval by ops@acme.test until" in detail
+    monkeypatch.undo()
+    code, detail = await _refused("approve", pid, who, **approval)
+    assert code == 409 and "is 'approved'" in detail
+    assert await _chain(source) == ["approved"]
+
+
+async def test_an_approval_for_the_new_baseline_is_taken_while_one_for_the_old_baseline_waits(monkeypatch):
+    # The first one can never hold any more, so telling the second person that it takes effect by itself was wrong.
+    pid, source = await _file()
+    _ledger_refuses(monkeypatch)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    await _new_baseline(source, first=900.0)
+    assert (await _detail(pid))["approval_ended"] is None  # nor did it end: it never held
+    await _raise(source)
+    code, detail = await _refused("approve", pid, COLLEAGUE)
+    assert code == 503 and "The approval by lead@acme.test" in detail
+    monkeypatch.undo()
+    await _settle(source)
+    assert await _authorized(source) == [RESCALE] and await _chain(source) == ["approved", "approved"]
+
+
+async def test_an_approval_that_waited_past_a_new_baseline_is_not_taken_for_one_that_holds(monkeypatch):
+    pid, source = await _file()
+    _ledger_refuses(monkeypatch)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    await _new_baseline(source, first=900.0)
+    monkeypatch.undo()
+    code, detail = await _refused("approve", pid, ACME)
+    assert code == 409 and "a baseline that has been replaced since" in detail
+
+
+async def test_an_approval_that_waits_for_the_ledger_can_be_revoked_while_the_ledger_is_down(monkeypatch):
+    # Otherwise it takes effect by itself later, and nobody could stop it.
+    pid, source = await _file()
+    _ledger_refuses(monkeypatch)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    assert (await _decide("revoke", pid, ACME))["status"] == "revoked"
+    monkeypatch.undo()
+    await _settle(source)
+    assert await _authorized(source) == [] and await _chain(source) == ["approved", "revoked"]
+
+
+@pytest.mark.parametrize("failures", [0, 1])
+async def test_decisions_that_waited_are_chained_in_the_order_they_were_made(monkeypatch, failures):
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    _ledger_refuses(monkeypatch)
+    await _decide("revoke", pid, ACME)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    monkeypatch.undo()
+    append, failed = L.append_audit_with_retry, []
+
+    async def fail_first(**kwargs):  # the approval must not get in before the revoke whose write failed
+        if len(failed) < failures:
+            failed.append(1)
+            raise RuntimeError("one write failed")
+        return await append(**kwargs)
+
+    monkeypatch.setattr(L, "append_audit_with_retry", fail_first)
+    await _settle(source)
+    await _settle(source)
+    assert await _chain(source) == ["approved", "revoked", "approved"]
+
+
+async def test_whoever_looks_at_a_proposal_finishes_what_the_ledger_could_not_take(monkeypatch):
+    pid, source = await _file()
+    _ledger_refuses(monkeypatch)
+    assert (await _refused("approve", pid, ACME))[0] == 503
+    monkeypatch.undo()
+    assert (await _detail(pid))["status"] == "approved"
 
 
 @pytest.mark.parametrize("trouble", [_ledger_refuses, _ledger_hangs, _ledger_answers_too_late])
@@ -616,6 +752,18 @@ async def test_a_record_written_late_never_lands_after_a_newer_decision(monkeypa
     await slow
     assert await _chain(source) == ["approved", "revoked", "approved"]
     assert (await _detail(pid))["status"] == "approved"
+
+
+async def test_a_batch_reads_what_people_decided_and_not_what_its_session_remembers():
+    # A heal has loaded the proposal by the time it asks: it chains waiting decisions first, and that can take seconds.
+    pid, source = await _file()
+    await _decide("approve", pid, ACME)
+    async with get_session_factory()() as db:
+        remembered = await repair_proposals.get(db, pid)
+        assert [d.decision for d in remembered.decisions] == ["approved"]
+        await _decide("revoke", pid, COLLEAGUE)
+        read = await repair_proposals.approvals(db, source)
+    assert read.in_force == {} and len(read.declined) == 1
 
 
 async def test_an_approval_can_be_revoked_while_it_waits_for_the_ledger(monkeypatch):
@@ -709,12 +857,29 @@ async def test_the_list_finds_a_status_past_its_first_page_and_stops_at_the_limi
     assert [p["id"] for p in await _list(user, "all", limit=3)] == filed[:3:-1]
 
 
+async def test_a_proposal_a_batch_raises_while_the_list_is_read_is_not_left_out(monkeypatch):
+    monkeypatch.setattr(service, "_LIST_PAGE", 2)
+    user = {"sub": "u-7", "org_id": f"t{uuid.uuid4().hex[:6]}"}
+    source = f"{user['org_id']}::feed"
+    repairs = [ProvenRepair(type="rescale", column=c, proof={"factor": 100.0}) for c in "abcdefg"]
+    filed = [(await _raise(source, repair))[0].id for repair in repairs]
+    names, raised = service._baseline_names, []
+
+    async def raise_the_oldest_after_the_first_page(*args):
+        if not raised:
+            raised.append(await _raise(source, repairs[0]))
+        return await names(*args)
+
+    monkeypatch.setattr(service, "_baseline_names", raise_the_oldest_after_the_first_page)
+    assert [p["id"] for p in await _list(user, "pending")] == filed[::-1]
+
+
 async def test_a_warned_proposal_says_so_wherever_it_is_shown():
     pid, source = await _file()
     assert "warning" not in await _detail(pid)
-    [raised] = await _raise(source, _repair(source, mean_z=4.7))
+    [raised] = await _raise(source, _repair(source, mean_z=3.1))
     warning = repair_proposals.as_repair(raised)["warning"]
-    assert "4.7 standard errors" in warning and "check the currency" in warning
+    assert "3.1 standard errors" in warning and "check the currency" in warning
     [listed] = await _list(ACME, "pending", _own(source))
     assert listed["warning"] == warning and listed["summary"].endswith(warning)
 

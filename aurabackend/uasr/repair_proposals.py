@@ -65,17 +65,20 @@ class DecisionRefused(Exception):
 
 
 class DecisionNotRecorded(Exception):
-    """The approval is saved, but the audit ledger does not have it yet, so it is not in force."""
+    """An approval is saved, but the audit ledger does not have it yet, so it is not in force. It need not be the one
+    just asked for: until the ledger has it, no other approval against the same baseline is taken."""
 
-    def __init__(self) -> None:
-        super().__init__("The approval is saved, but the audit ledger has not recorded it, so it is not in force yet. It "
-                         "takes effect by itself once the ledger has it; look at the proposal again in a minute")
+    def __init__(self, waiting: RepairDecision) -> None:
+        super().__init__(f"The approval by {waiting.decided_by} until {waiting.expires_at:%Y-%m-%d} is saved, but the audit "
+                         "ledger has not recorded it, so it is not in force yet. It takes effect by itself once the ledger "
+                         "has it; look at the proposal again in a minute")
 
 
 class Approvals(NamedTuple):
     """What people have decided about one source's repairs, as its next batch needs to know it."""
     in_force: Dict[Signature, Dict[str, Any]]  # who approved the repair, when, until when, and against which baseline
     lapsed: FrozenSet[Signature]  # approved once, and nobody has decided on it since its time was over
+    declined: FrozenSet[Signature]  # rejected or revoked, and nobody has approved it since
 
 
 def _now() -> datetime:
@@ -227,28 +230,30 @@ async def record(db: AsyncSession, source_id: str, proposals: Sequence[ProvenRep
 
 
 async def approvals(db: AsyncSession, source_id: str) -> Approvals:
-    """The repairs people approved for ``source_id``. Each one in force names the baseline it was given for, and whoever
+    """The repairs people decided on for ``source_id``. Each one in force names the baseline it was given for, and whoever
     proves a batch compares it with the baseline the batch is measured against (``RecoveryLoop._prove_repairs``).
 
     Reads only. Every drifted heal calls this on a session it keeps open while it proves the repairs, and a write here,
     even one that matches no row, would hold SQLite's write lock through the heal and keep the canary from persisting a
     rollback (BUG-347's class)."""
     rows = (await db.execute(select(RepairProposal).where(
-        RepairProposal.source_id == source_id, RepairProposal.decisions.any(RepairDecision.decision == APPROVED))
+        RepairProposal.source_id == source_id, RepairProposal.decisions.any())
         .execution_options(populate_existing=True))).scalars().all()
     now = _now()
-    in_force, lapsed = {}, set()
+    in_force, lapsed, declined = {}, set(), set()
     for p in rows:
         d = _holding(p)
-        if d is None or d.decision != APPROVED:
+        if d is None:
             continue
         sig = (p.repair_type, p.column_name, p.param)
-        if d.expires_at >= now:
+        if d.decision != APPROVED:
+            declined.add(sig)
+        elif d.expires_at >= now:
             in_force[sig] = {"proposal_id": p.id, "decided_by": d.decided_by, "decided_at": _iso(d.decided_at),
                              "expires_at": _iso(d.expires_at), "baseline": d.baseline}
         else:
             lapsed.add(sig)
-    return Approvals(in_force, frozenset(lapsed))
+    return Approvals(in_force, frozenset(lapsed), frozenset(declined))
 
 
 # ── what a person does to them ───────────────────────────────────────────────────────────
@@ -263,15 +268,17 @@ async def decide(db: AsyncSession, p: RepairProposal, *, to: str, who: str, note
     Raises ``DecisionRefused`` if the proposal does not take the decision, and ``DecisionNotRecorded`` for an approval
     the ledger does not have: one that nobody can find in the audit trail must not change what UASR does to the next
     batch. A rejection or a revoke the ledger does not have yet returns like any other, with ``ledger_hash`` null."""
-    retried = bool(p.decisions) and _waits(p.decisions[-1]) and p.decisions[-1].decided_by == who
+    waited = p.decisions[-1] if p.decisions and _waits(p.decisions[-1]) else None
+    retried = waited is not None and (waited.decided_by, waited.note, waited.expires_at - waited.decided_at) == (
+        who, note, expires_in)
     await settle(db, RepairDecision.proposal_id == p.id)
     await db.refresh(p)
     status, last = status_of(p, baseline), p.decisions[-1] if p.decisions else None
     if to == APPROVED:
-        if last is not None and _waits(last):
-            raise DecisionNotRecorded()
+        if last is not None and _waits(last) and last.baseline == baseline:
+            raise DecisionNotRecorded(last)
         if retried and status == APPROVED:
-            return  # they approved it before and were told that it was not in force yet; now it is
+            return  # they made this very approval before and were told that it was not in force yet; now it is
         allowed = status != APPROVED
     elif to == REJECTED:
         allowed = status == PENDING
@@ -299,7 +306,7 @@ async def decide(db: AsyncSession, p: RepairProposal, *, to: str, who: str, note
     if p.decisions[-1].id != made.id:
         raise DecisionRefused("was decided on again while this decision was being recorded; look at it again")
     if _waits(p.decisions[-1]):
-        raise DecisionNotRecorded()
+        raise DecisionNotRecorded(p.decisions[-1])
 
 
 def _waits(d: RepairDecision) -> bool:

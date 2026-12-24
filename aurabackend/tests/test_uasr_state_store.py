@@ -59,6 +59,18 @@ def test_a_baseline_keeps_its_name_when_it_is_stored_and_read_back():
     assert len(set(names.values())) == len(columns)
 
 
+def test_the_same_rows_in_another_order_are_the_same_baseline():
+    rnd = random.Random(4)
+    rows = [{"amount": rnd.lognormvariate(3, 0.5), "country": rnd.choice(["DE", "US", "FR"])} for _ in range(300)]
+    names = set()
+    for _ in range(5):
+        rnd.shuffle(rows)
+        detector = DriftDetector()
+        detector.register_baseline("s", BatchPayload(source_id="s", columns=["amount", "country"], rows=rows))
+        names.add(tuple(dist.identity() for dist in detector.baseline_distributions("s").values()))
+    assert len(names) == 1
+
+
 class TestSourceStateSerialization:
     def test_empty_roundtrip(self):
         st = SourceState()

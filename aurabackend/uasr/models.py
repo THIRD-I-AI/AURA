@@ -299,12 +299,9 @@ class ColumnDistribution(BaseModel):
     # float's full digits (more than _RECORDED_DECIMALS), which pins nothing down. A
     # rescale must restore values of the column's own precision.
     decimals: Optional[int] = None
-    # BUG-658: how round the column's numbers are: {step: share of them that are multiples of it}, the step counted in
-    # the last decimal place, so 1000 is thousands in a whole-number column and 25 a quarter of a dollar in a two-decimal
-    # one. Only shares chance does not explain, and each at least this large (``DriftDetector._round_shares``). A rate
-    # near a power of ten leaves round numbers whole but less round. None where ``decimals`` is, and in a baseline
-    # stored before this was measured.
-    round_shares: Optional[Dict[int, float]] = None
+    # BUG-660: the share of the values that are that long, where ``decimals`` is None. Full-digit measurements all are;
+    # a computed amount only now and then, and then a batch without one has not lost any digits.
+    full_digits: Optional[float] = None
 
     def identity(self) -> str:
         """The name of exactly these statistics: what an approval is given for (``repair_proposals``). The same

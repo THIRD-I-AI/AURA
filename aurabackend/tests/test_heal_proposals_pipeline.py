@@ -184,16 +184,21 @@ async def test_a_later_page_replaces_the_earlier_entry_of_the_same_proposal(monk
 
 
 async def test_a_proposal_a_later_page_ran_under_is_approved_in_the_summary_not_pending(monkeypatch, con):
-    # Page 1 is held and raises the proposal; a person approves it; page 2 is repaired under that approval, so it no
-    # longer lists the proposal and the summary must not keep calling it pending.
+    # Page 1 is held and raises the proposal, whose earlier approval lapsed; a person approves it; page 2 is repaired
+    # under that approval, so it no longer lists the proposal, and the summary must not keep calling it pending, nor say
+    # whose approval ended and what to check before approving.
     _table(con, "src", 8)
+    asked = {**_proposal(), "approval_ended": "lapsed", "warning": "check the currency before you approve this",
+             "decided_by": "before@acme.test", "decided_at": "2026-08-01T09:30:00", "expires_at": "2026-11-01T09:30:00"}
     uasr = _Uasr(lambda _source, k, rows: (
-        _held(rows, proposed_repairs=[_proposal()]) if k == 0 else _applied(rows)))
+        _held(rows, proposed_repairs=[asked]) if k == 0 else _applied(rows)))
     healer = await _heal(monkeypatch, con, uasr)
 
     summary = healer.summary()
     source, = summary.sources
-    assert [(p["proposal_id"], p["status"]) for p in source.proposed_repairs] == [("ab12cd34ef56ab12", "approved")]
+    assert source.proposed_repairs == [{
+        **_proposal(), "status": "approved", "approval_ended": None,
+        "decided_by": "ops@acme.test", "decided_at": "2026-12-01T09:30:00", "expires_at": "2027-03-01T09:30:00"}]
     assert summary.proposals == 0
     assert summary.repairs == 1 and (source.rows_in, source.rows_out, source.rows_quarantined) == (8, 4, 4)
 

@@ -25,8 +25,6 @@ import uuid
 from collections import Counter
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
-import numpy as np
-
 from agents.base import AgentContext
 
 from .actuator_agent import (
@@ -34,6 +32,7 @@ from .actuator_agent import (
     SynthesisActuatorAgent,
     canonical_type,
     cast_losslessly,
+    digits_lost,
     in_baseline_range,
     location_shift,
     prove_cast_values,
@@ -515,6 +514,7 @@ class RecoveryLoop:
         blocked: FrozenSet[Signature] = frozenset(),
         approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
         lapsed: FrozenSet[Signature] = frozenset(),
+        declined: FrozenSet[Signature] = frozenset(),
     ) -> ProvenHealPlan:
         """Repair what the data proves, quarantine the rest, change nothing else.
 
@@ -537,11 +537,13 @@ class RecoveryLoop:
         them and when. It authorizes, it does not apply: a unit change no batch can prove (BUG-622) is
         applied only when its signature is here, the approval was given for the baseline the batch is measured
         against (``approval["baseline"]``), and the batch still proves it. ``lapsed`` holds the repairs whose approval
-        ended: they are proposed again, never applied.
+        ended: they are proposed again, never applied. ``declined`` holds those a person rejected or revoked: none of
+        them is applied, not even to a batch whose own digits prove it.
         """
         # detect() can block on Redis under the fleet state backend, and the rules
         # are a few passes over every row: keep both off the event loop.
-        return await asyncio.to_thread(self._prove_repairs, drift_result, batch, blocked, approved or {}, lapsed)
+        return await asyncio.to_thread(
+            self._prove_repairs, drift_result, batch, blocked, approved or {}, lapsed, declined)
 
     @staticmethod
     def _findings(drift: DriftDetectionResult) -> Dict[str, Dict[str, Any]]:
@@ -978,6 +980,7 @@ class RecoveryLoop:
         blocked: FrozenSet[Signature] = frozenset(),
         approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
         lapsed: FrozenSet[Signature] = frozenset(),
+        declined: FrozenSet[Signature] = frozenset(),
     ) -> ProvenHealPlan:
         approved = approved or {}
         shifted: Dict[str, Dict[str, Any]] = {}  # the columns only an approval let through, with their proofs
@@ -1173,32 +1176,34 @@ class RecoveryLoop:
                             f"to the column's precision ({_precision(dist.decimals)}), so the "
                             "unit factor is not proven")
                         continue
-                    if dist.decimals is None and DriftDetector._recorded_decimals(
-                            np.unique([float(v) for v in restored.values()])) is not None:
-                        # BUG-660: thousandths of a degree as integers (36841) restore to 36.841, and the column holds
-                        # 36.84129731003271. Whatever the factor, the values that were measured are not in the batch.
+                    if digits_lost(restored.values(), dist):
                         failed_columns.add(col)
                         unproven.append(
                             f"column '{col}': its values carry more digits than these do, so digits were lost on the "
                             f"way and dividing by {10.0 ** power:g} does not bring them back")
                         continue
+                    sig = repair_signature("rescale", col, proof)
                     if proof.get("approved"):
                         # A person approved this factor for this column (ADR-002 phase 2c) and the batch still
                         # proves it: the repair is applied like any other, and its proof says who approved it.
-                        proof = {**proof, "approval": approved[repair_signature("rescale", col, proof)]}
+                        proof = {**proof, "approval": approved[sig]}
                         if proof["mean_z"] > _RATE_MEAN_Z:
                             shifted[col] = proof
-                    elif proof.get("rate_not_excluded"):
-                        # BUG-622: every value restores exactly, but a conversion by a rate near the factor gives values
-                        # that do too (integer cents of a two-decimal amount: any whole number does), and the batch's
-                        # distribution cannot tell a rate near 1 from none. So the repair is proposed with its proof and
-                        # not applied: the batch is held as sent.
-                        failed_columns.add(col)
+                    elif sig in declined or proof.get("rate_not_excluded"):
+                        # The repair is proposed with its proof and not applied: the batch is held as sent. BUG-622:
+                        # every value restores exactly, but a conversion by a rate near the factor gives values that do
+                        # too (integer cents of a two-decimal amount: any whole number does), and the batch's
+                        # distribution cannot tell a rate near 1 from none. And what a person rejected or revoked is not
+                        # applied to any batch, not even to one whose digits rule a rate out.
+                        why = ("a person rejected or revoked that repair for this source, so it is proposed (see "
+                               "proposed_repairs) and not applied until somebody approves it" if sig in declined else
+                               "these values do not rule out a conversion by a rate near that, so that repair is "
+                               "proposed (see proposed_repairs) and not applied")
+                        # Not a failed column (as in ``refuse_blocked``): a batch in cents says nothing about the x10 or
+                        # the cast that brought the column back before, and counting it as a failure rolled those back.
+                        refused.add(sig)
                         proposals.append(ProvenRepair(type="rescale", column=col, proof=proof))
-                        unproven.append(
-                            f"column '{col}': every value restores exactly by {10.0 ** power:g}, but these values do "
-                            "not rule out a conversion by a rate near that, so that repair is proposed (see "
-                            "proposed_repairs) and not applied")
+                        unproven.append(f"column '{col}': every value restores exactly by {10.0 ** power:g}, but {why}")
                         continue
                     outside = 0
                     for i, value in restored.items():

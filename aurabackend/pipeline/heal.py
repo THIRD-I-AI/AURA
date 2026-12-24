@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import httpx
 
 from pipeline.models import PipelineHealSummary, SourceHealSummary
-from pipeline.proposals import approved_ids
+from pipeline.proposals import approvals_used
 from shared.sql_identifiers import quote_identifier as _q
 
 logger = logging.getLogger("aura.pipeline.heal")
@@ -290,11 +290,14 @@ class RunHealer:
         raised = _proposals_in(out)
         _merge_proposals(summary.proposed_repairs, raised)
         self._proposal_status.update({_proposal_key(p, summary.source_id): p.get("status") for p in raised})
-        approved = approved_ids(out.get("repairs"))
-        self._proposal_status.update({("id", proposal_id): "approved" for proposal_id in approved})
-        for i, p in enumerate(summary.proposed_repairs):
-            if p.get("proposal_id") in approved and p.get("status") != "approved":
-                summary.proposed_repairs[i] = {**p, "status": "approved"}  # an earlier page raised it; this one ran under it
+        used = approvals_used(out.get("repairs"))
+        self._proposal_status.update({("id", proposal_id): "approved" for proposal_id in used})
+        for p in summary.proposed_repairs:  # an earlier page raised it, and this one ran under the approval given since
+            approval = used.get(p.get("proposal_id"))
+            if approval:
+                p.pop("warning", None)
+                p.update({k: approval.get(k) for k in ("decided_by", "decided_at", "expires_at")},
+                         status="approved", approval_ended=None)
         if out.get("degraded"):
             self._uasr_degraded = True
 

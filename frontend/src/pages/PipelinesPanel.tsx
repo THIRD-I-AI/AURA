@@ -1282,14 +1282,15 @@ function pendingProposals(heal: PipelineHealSummary): ApprovableProposal[] {
 
 function approveFailureMessage(e: unknown): string {
   const status = (e as { status?: number } | null)?.status;
-  if (status === 409) return NOT_IN_FORCE;
+  if (status === 409) return 'Somebody already decided on this repair, or its source got a new baseline. Run the pipeline again to see where it stands.';
   // 503: UASR saved the approval and its audit ledger is away, so it takes effect by itself later, or UASR did not
   // answer, and nobody knows. The next run tells either way.
   if (status === 503) return 'The approval could not be confirmed yet. Run the pipeline again in a minute, and approve the repair again if it is still proposed.';
   return 'Could not approve the repair. Try again.';
 }
 
-const NOT_IN_FORCE = 'The approval is not in force: someone else decided on this repair, or its source got a new baseline. Run the pipeline again to see where it stands.';
+/** An approval that was recorded and that a new baseline ended while it was being made. */
+const NOT_IN_FORCE = 'The approval is not in force: the source got a new baseline in the meantime. Run the pipeline again to see where it stands.';
 
 const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal }) => {
   // An approval lets UASR rewrite this column on every later batch, and it is ledger-logged, so

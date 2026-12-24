@@ -191,21 +191,14 @@ def _heights(n: int, seed: int) -> list:
     return [round(rnd.gauss(2800.0, 392.0), 1) for _ in range(n)]
 
 
-@pytest.mark.parametrize("factor, proposed", [(10, True), (1000, False)])
-async def test_the_exact_restore_is_evidence_only_past_the_columns_precision(factor, proposed):
-    # A one-decimal height sent x10 is whole numbers, and any rate rounded to whole units gives those too, so the
-    # repair is proposed. Sent x1000 each value must be a multiple of 100 to restore at one decimal, which such a
-    # rate misses 99 times in 100 where the heights are not round numbers: the restore is evidence there, and the
-    # repair is applied.
-    truth = _heights(184, 178)
-    sent = _rows([int(round(h * factor)) for h in truth], 1000)  # whole numbers, as an integer column writes them
+@pytest.mark.parametrize("factor", [10, 1000])
+async def test_whole_numbers_are_only_proposed_however_many_zeros_they_end_in(factor):
+    # A one-decimal height sent x10 is whole numbers, which any rounded conversion gives too. Sent x1000 each one ends in
+    # 00, and that is what a conversion rounded to hundreds gives (BUG-664).
+    sent = _rows([int(round(h * factor)) for h in _heights(184, 178)], 1000)  # as an integer column writes them
     out = await _heal(900, sent, baseline=_heights(900, 100))
-    if proposed:
-        assert out["rows"] == [] and out["repairs"] == [] and out["healed"] is False
-        assert [p["proof"]["factor"] for p in out["proposed_repairs"]] == [10.0]
-    else:
-        assert out["healed"] is True, out.get("reason")
-        assert [r["amount"] for r in out["rows"]] == truth and out["proposed_repairs"] == []
+    assert out["rows"] == [] and out["repairs"] == [] and out["healed"] is False
+    assert [p["proof"]["factor"] for p in out["proposed_repairs"]] == [float(factor)]
 
 
 def _forties(n: int, seed: int) -> list:
@@ -214,12 +207,11 @@ def _forties(n: int, seed: int) -> list:
     return [round(rnd.gauss(40, 5), 2) for _ in range(n)]
 
 
-@pytest.mark.parametrize("multiply", [lambda a: a * 100, lambda a: int(round(a * 1000))], ids=["floats x100", "mills x1000"])
-async def test_a_conversion_made_before_the_unit_change_comes_back_as_the_converted_amounts(multiply):
-    # The limit the quickstart states. Both routes prove the multiplication, and neither can know the currency: money
-    # is converted and rounded to cents first, and then every value restores exactly.
+async def test_a_conversion_made_before_the_unit_change_comes_back_as_the_converted_amounts():
+    # The limit the quickstart states. The digits prove the multiplication and cannot know the currency: money is
+    # converted and rounded to cents first, and then every value restores exactly.
     converted = [round(a * 0.98, 2) for a in _forties(300, 4)]
-    out = await _heal(1000, _rows([multiply(a) for a in converted], 1000), baseline=_forties(1000, 9))
+    out = await _heal(1000, _rows([a * 100 for a in converted], 1000), baseline=_forties(1000, 9))
     assert out["healed"] is True and [r["amount"] for r in out["rows"]] == converted
 
     # It is the detector's limit, not the repair's: with no unit change at all the same amounts pass as clean.
@@ -261,6 +253,39 @@ async def test_one_noisy_float_says_nothing_about_the_whole_numbers_beside_it():
     assert _applied(out) == [] and out["rows"] == [] and len(out["quarantined_rows"]) == 2000
 
 
+def _quiet_amounts(n: int, seed: int) -> list:
+    """Two-decimal amounts between 85 and 120, whose float products with 100 are all whole, and a few larger ones."""
+    return _narrow_amounts(n, seed) + [128.07, 129.42, 130.55]
+
+
+async def test_one_noisy_float_says_nothing_even_where_no_other_row_could_have_been_noisy():
+    # The rows are converted at 0.98 and rounded to cents, and 128.07 * 100 is 12806.999999999998. Every converted amount
+    # is one that the multiplication explains too, because between 85 and 120 it leaves no trace at all.
+    rows = _rows([int(round(a * 98)) for a in _narrow_amounts(60, 4)] + [128.07 * 100], 5000)
+    assert all(_restore_scaled(r["amount"], 2) is not None for r in rows), "the premise"
+    out = await _heal(1000, rows, baseline=_quiet_amounts(1000, 9))
+    assert _applied(out) == [] and out["rows"] == [] and len(out["quarantined_rows"]) == 61
+
+
+@pytest.mark.parametrize("noisy, applied", [(9, False), (10, True)])
+async def test_ten_rows_with_the_digits_of_a_multiplication_prove_it_and_nine_do_not(noisy, applied):
+    amounts = [a for a in _amounts(4000, 22) if a * 100 == round(a * 100)][:1500]
+    amounts += [a for a in _amounts(4000, 23) if a * 100 != round(a * 100)][:noisy]
+    out = await _heal(1000, _rows([a * 100 for a in amounts], 5000))
+    if applied:
+        assert [r["amount"] for r in out["rows"]] == amounts and len(_applied(out)) == 1
+    else:
+        assert out["rows"] == [] and [p["proof"]["factor"] for p in out["proposed_repairs"]] == [100.0]
+
+
+async def test_rows_the_multiplication_does_not_explain_keep_the_others_from_proving_it():
+    # Most rows were multiplied in floats, and a hundred are amounts converted at 0.98 and rounded to cents. 3570 is one
+    # of those: 35.7 * 100 is 3570.0000000000005.
+    amounts = _amounts(2000, 22)
+    out = await _heal(1000, _rows([a * 100 for a in amounts[100:]] + [round(a * 98) for a in amounts[:100]], 5000))
+    assert out["rows"] == [] and [p["proof"]["factor"] for p in out["proposed_repairs"]] == [100.0]
+
+
 async def test_a_float_multiplication_beside_a_few_plain_whole_numbers_is_still_repaired():
     # 250.0 is what 2.5 * 100 gives, so a whole number is no argument against the multiplication.
     amounts = _amounts(2000, 22)
@@ -275,43 +300,34 @@ def _round_salaries(n: int, seed: int) -> list:
     return [1000 * max(40, round(rnd.lognormvariate(4.4, 0.3))) for _ in range(n)]
 
 
-# Few real columns are round without exception, so the baseline is tried with odd values among its thousand too.
-_ODD = pytest.mark.parametrize("odd", [[], [83_257], [83_250, 61_490, 118_020]], ids=["all round", "one odd", "three odd"])
-
-
-@_ODD
 @pytest.mark.parametrize("rate, rows", [(9.8, 300), (9.8, 2000), (9.87, 300), (10.3, 300), (98, 300), (102, 300)])
-async def test_a_conversion_of_round_numbers_is_never_applied_as_a_unit_change(rate, rows, odd):
-    # 94,000 at 9.8 is 921,200, which divides exactly by ten: whole, and not a salary. Only how round the column's
-    # numbers are shows it. It is proposed, so that a person says whether the feed changed currency.
+async def test_a_conversion_of_round_numbers_is_never_applied_as_a_unit_change(rate, rows):
+    # 94,000 at 9.8 is 921,200, which divides exactly by ten: whole, and not a salary (BUG-658). It is proposed, so that
+    # a person says whether the feed changed currency.
     sent = _rows([int(round(s * rate)) for s in _round_salaries(rows, 23)], 5000)
-    out = await _heal(1000, sent, baseline=_round_salaries(1000, 24) + odd)
+    out = await _heal(1000, sent, baseline=_round_salaries(1000, 24))
     assert _applied(out) == [] and out["rows"] == [] and len(out["quarantined_rows"]) == rows
 
 
-@_ODD
+def _whole_prices(n: int, seed: int) -> list:
+    rnd = random.Random(seed)
+    return [max(20, round(rnd.gauss(150, 25))) for _ in range(n)]
+
+
+@pytest.mark.parametrize("rate", [95, 100, 104, 107])
+async def test_prices_rounded_to_hundreds_after_a_conversion_are_never_applied_as_a_unit_change(rate):
+    # $126 at 104 yen is 13,104, and a yen price list says 13,100: divided by 100 that is a whole $131 (BUG-664). At a
+    # rate of exactly 100 the numbers are the same as cents, which is why no batch can tell.
+    sent = _rows([100 * round(p * rate / 100) for p in _whole_prices(300, 23)], 5000)
+    out = await _heal(1000, sent, baseline=_whole_prices(1000, 24))
+    assert _applied(out) == [] and out["rows"] == [] and len(out["quarantined_rows"]) == 300
+
+
 @pytest.mark.parametrize("factor", [10, 100, 1000])
-async def test_round_numbers_in_a_smaller_unit_are_repaired_because_they_stay_as_round(factor, odd):
-    salaries = _round_salaries(2000, 23) + odd
-    out = await _heal(1000, _rows([s * factor for s in salaries], 5000), baseline=_round_salaries(1000, 24))
-    assert [r["proof"]["factor"] for r in _applied(out)] == [float(factor)] and out["healed"] is True
-    assert [r["amount"] for r in out["rows"]] == salaries
-
-
-def test_a_column_remembers_how_round_its_numbers_are():
-    def shares(values):
-        batch = BatchPayload(source_id="s", columns=["v"], rows=[{"v": v} for v in values])
-        return DriftDetector().snapshot_distributions(batch)["v"].round_shares
-
-    thousands = shares(_round_salaries(1000, 24) + [83_257])
-    assert thousands[125] > 0.98 and thousands[8] > 0.98     # one odd value does not hide what the others are
-    assert max(thousands.values()) < 1                       # and no sample shows that there never is one
-    quarters = shares([0.25 * n for n in range(1, 400)])     # counted in cents
-    assert quarters.keys() == {5, 25} and quarters[25] > 0.95
-    assert max(shares([1e12 * n for n in range(1, 400)])) == 5 ** 12
-    assert shares(_amounts(1000, 24)) == {}                  # cents of any value
-    assert shares([0, 0, 0]) == {}                           # zero is as round as anything
-    assert shares([random.Random(1).gauss(0, 1) for _ in range(50)]) is None
+async def test_whole_numbers_in_a_smaller_unit_are_proposed(factor):
+    out = await _heal(1000, _rows([s * factor for s in _round_salaries(2000, 23)], 5000), baseline=_round_salaries(1000, 24))
+    assert out["rows"] == [] and out["repairs"] == []
+    assert [p["proof"]["factor"] for p in out["proposed_repairs"]] == [float(factor)]
 
 
 @pytest.mark.parametrize("rate", [1.0, 0.98, 1.02])
@@ -376,3 +392,76 @@ async def test_a_column_with_full_digits_is_not_restored_from_values_that_lost_t
         rnd = random.Random(100 + seed)
         out = await _heal(1000, _rows([round(rnd.gauss(37, 0.4) * 1000) for _ in range(size)], 5000), baseline=baseline)
         assert _applied(out) == [] and out["rows"] == [], (size, seed)
+
+
+@pytest.mark.parametrize("long, proposed", [(0.02, True), (0.5, False), (1.0, False)],
+                         ids=["1 value in 50", "1 value in 2", "every value"])
+async def test_only_a_column_whose_values_are_usually_long_shows_that_digits_were_lost(long, proposed):
+    # A computed amount carries a float's full digits now and then, so 40 rows without one have lost nothing. To say that
+    # they had left the batch held with nobody asked, and an approval would not have helped.
+    def column(n, seed):
+        rnd = random.Random(seed)
+        return [v if rnd.random() < long else round(v, 1) for v in (rnd.gauss(37, 0.4) for _ in range(n))]
+
+    baseline, sent = column(1000, 26), [round(random.Random(s).gauss(37, 0.4), 1) * 1000 for s in range(40)]
+    out = await _heal(1000, _rows(sent, 5000), baseline=baseline)
+    assert _applied(out) == [] and out["rows"] == [] and len(out["quarantined_rows"]) == 40
+    assert [p["proof"]["factor"] for p in out["proposed_repairs"]] == ([1000.0] if proposed else [])
+    assert ("digits were lost" in out["quarantined_rows"][0]["reason"]) is not proposed
+
+
+async def test_a_new_extreme_of_a_column_centred_on_zero_is_restored():
+    # What such a column usually holds is as large as its spread, not as its mean.
+    def column(n, seed):
+        rnd = random.Random(seed)
+        return [round(rnd.gauss(0, 10), 2) for _ in range(n)]
+
+    baseline, truth = column(1000, 32), column(4000, 33)
+    assert max(truth) > max(baseline) or min(truth) < min(baseline)
+    out = await _heal(1000, _rows([v / 10_000 for v in truth], 5000), baseline=baseline)
+    assert [r["amount"] for r in out["rows"]] == truth
+
+
+@pytest.mark.parametrize("power, places", [(1, 1), (-2, 4)], ids=["in tenths", "in hundreds"])
+async def test_decimals_that_rounding_leaves_are_not_the_digits_of_a_multiplication(power, places):
+    # 41.29 sent in tenths is 412.9 and sent in hundreds 0.4129, and a conversion rounded to as many places gives such
+    # values just as well. One in seven of them the multiplication would not have given; those are left out here, because
+    # they alone would keep the batch from being repaired.
+    sent = [round(a * 0.99 * 10 ** power, places) for a in _amounts(4000, 4)]
+    sent = [v for v in sent if _restore_scaled(v, power) == restore_scaled(v, power, "float", 2)][:2000]
+    out = await _heal(1000, _rows(sent, 5000))
+    assert out["rows"] == [] and [p["proof"]["factor"] for p in out["proposed_repairs"]] == [10.0 ** power]
+
+
+async def test_a_value_the_proven_factor_leaves_out_of_range_is_held_alone():
+    truth = _forties(2000, 7)
+    sent = [a * 100 for a in truth[:-1]] + [12_000]  # restores exactly, to 120, and the column ends at 60
+    out = await _heal(1000, _rows(sent, 5000), baseline=_forties(1000, 8))
+    [held], [repair] = out["quarantined_rows"], _applied(out)
+    assert held["index"] == 1999 and "still outside the baseline range" in held["reason"]
+    assert [r["amount"] for r in out["rows"]] == truth[:-1] and repair["proof"]["rows_quarantined"] == 1
+
+
+async def test_an_approval_does_not_bring_back_digits_that_were_lost():
+    # It answers which unit the feed is in, not what was measured.
+    def degrees(seed, as_sent):
+        rnd = random.Random(seed)
+        sent = [as_sent(rnd.gauss(37, 0.4) * 1000) for _ in range(100)]
+        return [v for v in sent if restore_scaled(v, 3, "float") is not None][:40]  # those that only one float gives
+
+    rnd = random.Random(26)
+    source = f"bug622_{uuid.uuid4().hex[:8]}"
+    service._detector.register_baseline(source, BatchPayload(
+        source_id=source, columns=list(SCHEMA), rows=_rows([rnd.gauss(37, 0.4) for _ in range(1000)], 0)))
+
+    async def heal(values):
+        async with get_session_factory()() as db:
+            return await service.heal_batch(service.IngestRequest(source_id=source, rows=_rows(values, 5000)), _request(), db=db)
+
+    [proposal] = (await heal(degrees(1, float)))["proposed_repairs"]
+    async with get_session_factory()() as db:
+        await service.approve_proposal(
+            proposal["proposal_id"], service.ProposalApprovalRequest(approver="ops"), _request(), db=db)
+    assert len((await heal(degrees(2, float)))["rows"]) == 40
+    rounded = await heal(degrees(3, round))
+    assert rounded["rows"] == [] and "digits were lost" in rounded["quarantined_rows"][0]["reason"]

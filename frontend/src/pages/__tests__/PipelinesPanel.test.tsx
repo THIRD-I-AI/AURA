@@ -429,7 +429,8 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
   });
 
   it.each([
-    [409, 'not in force: someone else decided on this repair, or its source got a new baseline'],
+    // Whoever decided first may have approved it, so this must not say that no approval is in force.
+    [409, 'Somebody already decided on this repair, or its source got a new baseline'],
     [503, 'could not be confirmed yet. Run the pipeline again in a minute'],
     [500, 'Could not approve the repair'],
   ])('explains a %i, keeps the button, and does not claim an approval', async (status, wording) => {
@@ -456,7 +457,7 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
 
     approve('ab12cd34');
 
-    expect(await within(notice).findByRole('alert')).toHaveTextContent('not in force');
+    expect(await within(notice).findByRole('alert')).toHaveTextContent('not in force: the source got a new baseline');
     expect(within(notice).queryByText(APPROVED)).not.toBeInTheDocument();
     expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
   });

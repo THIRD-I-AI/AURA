@@ -596,8 +596,13 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 # Request / Response models
 # ────────────────────────────────────────────────────────────────────
 
+# The audit ledger files a source's receipts and decisions under what follows its tenant ("acme::orders"), so there must
+# be something: neither blank nor ending in the separator.
+SourceId = Annotated[str, Field(pattern=r"([^\s:]|[^:]:)\s*$")]
+
+
 class IngestRequest(BaseModel):
-    source_id: str = Field(pattern=r"\S")  # what the audit ledger files its receipts and decisions under
+    source_id: SourceId
     batch_id: str = ""
     columns: List[str] = Field(default_factory=list)
     rows: List[Dict[str, Any]] = Field(default_factory=list)
@@ -610,7 +615,7 @@ class IngestRequest(BaseModel):
 
 
 class BaselineRequest(BaseModel):
-    source_id: str = Field(pattern=r"\S")
+    source_id: SourceId
     columns: List[str] = Field(default_factory=list)
     rows: List[Dict[str, Any]] = Field(default_factory=list)
     schema_snapshot: Optional[Dict[str, Any]] = None
@@ -756,7 +761,7 @@ async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession)
     await repair_proposals.settle(db, RepairDecision.source_id == batch.source_id)
     approvals = await repair_proposals.approvals(db, batch.source_id)
     plan = await _loop.prove_repairs(
-        drift_result, batch, _canary.blocked(batch.source_id), approvals.in_force, approvals.lapsed)
+        drift_result, batch, _canary.blocked(batch.source_id), *approvals)
     if plan.unproven:
         return plan, await _loop.run(drift_result, batch)
     return plan, RecoveryLoopResult(
@@ -1631,25 +1636,25 @@ async def list_proposals(
             names.add(source_id)
         scope.append(RepairProposal.source_id.in_(names))
     await repair_proposals.settle(db, *scope)
-    # A status is derived (``repair_proposals.status_of``), so it is filtered here and not in the query.
-    newest = select(RepairProposal).where(*scope).order_by(RepairProposal.last_seen_at.desc(), RepairProposal.id)
-    found: Dict[str, Dict[str, Any]] = {}  # by id: a proposal a batch raises between two pages moves to the next one
-    offset = 0
-    while len(found) < limit:
-        page = (await db.execute(newest.offset(offset).limit(_LIST_PAGE))).scalars().all()
+    # The order is read once, because a proposal that a batch raises in the meantime moves to the front. A status is
+    # derived (``repair_proposals.status_of``), so it is filtered here and not in the query.
+    ids = (await db.execute(select(RepairProposal.id).where(*scope).order_by(
+        RepairProposal.last_seen_at.desc(), RepairProposal.id))).scalars().all()
+    found: List[Dict[str, Any]] = []
+    for start in range(0, len(ids), _LIST_PAGE):
+        at = {id_: i for i, id_ in enumerate(ids[start:start + _LIST_PAGE])}
+        page = sorted((await db.execute(select(RepairProposal).where(RepairProposal.id.in_(at)))).scalars(),
+                      key=lambda p: at[p.id])
         by_source: Dict[str, List[RepairProposal]] = {}
         for p in page:
             by_source.setdefault(p.source_id, []).append(p)
         names_of = {source: await _baseline_names(source, {p.column_name for p in proposals if p.decisions})
                     for source, proposals in by_source.items()}
-        for p in page:
-            entry = repair_proposals.serialize(p, names_of[p.source_id].get(p.column_name))
-            if status in ("all", entry["status"]) and len(found) < limit:
-                found.setdefault(p.id, entry)
-        if len(page) < _LIST_PAGE:
+        entries = [repair_proposals.serialize(p, names_of[p.source_id].get(p.column_name)) for p in page]
+        found += [entry for entry in entries if status in ("all", entry["status"])]
+        if len(found) >= limit:
             break
-        offset += _LIST_PAGE
-    return {"proposals": list(found.values()), "count": len(found)}
+    return {"proposals": found[:limit], "count": len(found[:limit])}
 
 
 async def _own_proposal(db: AsyncSession, request: Request, proposal_id: str) -> RepairProposal:

@@ -13,6 +13,7 @@ import pytest
 from uasr.actuator_agent import prove_scale
 from uasr.drift_detector import DriftDetector
 from uasr.models import BatchPayload
+from uasr.recovery_loop import _decided_factors
 
 logging.disable(logging.CRITICAL)
 
@@ -56,6 +57,13 @@ def test_an_approval_of_another_factor_waives_nothing():
         assert power is None and "fits only loosely" in proof["reason"]
 
 
+def test_an_approval_counts_for_its_own_column_and_the_baseline_it_was_given_for():
+    approved = {("rescale", "amount", "100.0"): {"baseline": "old"}, ("rescale", "fee", "100.0"): {"baseline": "new"}}
+    lapsed = {("rescale", "amount", "10.0"), ("rescale", "tax", "1000.0")}
+    assert _decided_factors(approved, lapsed, "amount", "new") == (set(), {"100.0", "10.0"})
+    assert _decided_factors(approved, lapsed, "fee", "new") == ({"100.0"}, set())
+
+
 def test_an_approval_does_not_widen_the_ordinary_proof():
     dist, values = _dist(), _cents(1.8)  # past five standard errors: the moments test of every proof refuses it
     for approved in ((), {"100.0"}):
@@ -79,17 +87,6 @@ def test_a_clean_batch_in_whole_units_is_proven_with_or_without_an_approval_and_
     assert power == 2 and proof["rate_not_excluded"] is True and "approved" not in proof
     power, proof = prove_scale(values, dist, {"100.0"})
     assert power == 2 and proof["approved"] is True
-
-
-def test_a_baseline_stored_before_roundness_was_measured_leaves_the_question_to_a_person():
-    # Cents sent x1000 end in a zero that a rate would not leave, unless the column's own numbers are round. A baseline
-    # an older version stored does not say whether they are.
-    dist = _dist()
-    values = [int(round(v * 10)) for v in _cents(0.0)]
-    power, proof = prove_scale(values, dist)
-    assert power == 3 and "rate_not_excluded" not in proof
-    power, proof = prove_scale(values, dist.model_copy(update={"round_shares": None}))
-    assert power == 3 and proof["rate_not_excluded"] is True
 
 
 def test_a_batch_that_is_not_in_whole_units_is_never_marked_approved():

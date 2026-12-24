@@ -26,7 +26,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Set
 
-from pipeline.proposals import approved_ids
+from pipeline.proposals import approvals_used
 from pipeline.streaming.backpressure import BackpressureManager, BackpressureStrategy
 from pipeline.streaming.heal import MicroBatchHealer, QuarantineStore, StreamHealError
 from pipeline.streaming.models import (
@@ -840,7 +840,7 @@ class StreamingEngine:
                 self._pending_proposals.add(proposal_id)
             else:
                 self._pending_proposals.discard(proposal_id)
-        self._pending_proposals -= approved_ids(outcome.repairs)  # applied under an approval: no longer awaiting one
+        self._pending_proposals.difference_update(approvals_used(outcome.repairs))  # no longer awaiting a decision
         self._metrics.heal_proposals = len(self._pending_proposals)
 
     async def _heal_degraded(self, outcome, sent: int) -> None:

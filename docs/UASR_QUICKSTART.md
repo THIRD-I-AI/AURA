@@ -78,8 +78,11 @@ UASR repairs only these, and only when the batch satisfies the rule on its own d
   that do not (`N/A`, `three`) are held, one by one, with that reason; the rest are repaired.
 - **Unit change by a power of ten**: only when exactly one factor brings the batch back inside the baseline, no
   neighbouring factor (x0.8, x1.25) also fits, **every value restores exactly** at the column's recorded precision, and
-  the values rule out a conversion by a rate near that factor. Where they do not (integer cents, for one), the repair is
-  proposed, and applied only once a person approves the proposal (below).
+  at least ten of the values carry the digits that only a multiplication leaves (`19.99 * 100` is `1998.9999999999998`
+  in a feed that computes in floats). Without those digits (integer cents, for one) the repair is proposed, and applied
+  only once a person approves the proposal (below). In a two-decimal column about one value in four carries them after
+  x10 or after a division, one in ten after x100 and one in eighty after x1000, so a few hundred rows sent x1000 are
+  only proposed.
 - **New column**: kept.
 
 Everything else is held, not repaired, and the response says why. Known limits, measured and not hidden:
@@ -90,24 +93,21 @@ Everything else is held, not repaired, and the response says why. Known limits, 
   rename by values plus a unit change on another column.
 - A unit change is **held as sent and proposed**, in either mode, when a currency conversion could have left the same
   kind of values. `proposed_repairs` then carries the `rescale` with its factor and its proof. That is so for:
-  - values sent with no digit that the restored ones lack: a two-decimal amount as integer cents (`19.99` as `1999`), a
-    height of `172.3` as `1723`, whole thousands of dollars as thousands (`92000` as `92`). Each restores to a valid
-    value, whatever was done to it;
-  - round numbers that come back less round than the baseline's: salaries in whole thousands converted at 9.8 divide by
-    ten exactly too (`94000` arrives as `921200`);
-  - a column that uses all the digits of a float (`36.84129731003271`), where every value restores by any factor.
+  - whole numbers: a two-decimal amount as integer cents (`19.99` as `1999`), a height of `172.3` as `1723`, whole
+    thousands of dollars as thousands (`92000` as `92`). Each restores to a valid value, whatever was done to it;
+  - whole numbers that end in zeros: a price of `126` at 104 yen is `13104`, a yen price list says `13100`, and that
+    divides by 100 to a whole `131`;
+  - a column that uses all the digits of a float (`36.84129731003271`), where every value restores by any factor. An
+    approval often does not help such a column: a batch stays held if any of its values restores to more than one number
+    (BUG-666).
 
   A rate within a few percent of 1 cannot be told from the unit change by any batch of ordinary size (a version that
   applied integer cents repaired 34 of 150 x0.98 conversions wrongly). A person approves the proposal once, and later
   batches are repaired (Proposals, below).
-- Two kinds of values do rule a conversion out, and are repaired without a person once the factor is proven: those that
-  carry the digits a multiplication leaves (`19.99 * 100` is `1998.9999999999998`), and those sent past the column's
-  recorded decimals (a one-decimal height sent x1000 ends in `00`, which a conversion rounded to whole units misses 99
-  times in 100).
-- Those two routes prove **the multiplication, not the currency**. Amounts converted at a rate near 1 and rounded to
-  cents before they were multiplied come back as the converted amounts, marked healed. The same amounts with no unit
-  change pass as clean: no batch of ordinary size shows a rate near 1, so a change of currency has to come from the
-  vendor.
+- The digits of a multiplication prove **the multiplication, not the currency**. Amounts converted at a rate near 1 and
+  rounded to cents before they were multiplied come back as the converted amounts, marked healed. The same amounts with no
+  unit change pass as clean: no batch of ordinary size shows a rate near 1, so a change of currency has to come from the
+  vendor. Nor does anything show that a few rows of a batch are in another currency than the rest.
 - On **the day a feed changes its unit**, rows still in the old unit can be among the new ones. A row that is an ordinary
   value as sent and out of range once restored is held, with that reason. A row that reads as ordinary both ways is
   restored with the rest: in a column that holds both `0.42` and `42.00`, nothing shows that `42.00` was sent in dollars.
@@ -123,9 +123,9 @@ Everything else is held, not repaired, and the response says why. Known limits, 
 - Duplicates and null spikes are alerts, not repairs.
 
 **What the benchmark says**, by lane (synthetic faults, public real datasets, steady-state streams; ADR-002): no wrong
-repair in 5,328 synthetic, 4,729 real and 774 steady-state repaired batches, and no false alarm on clean batches.
-It repaired automatically 70.7% of synthetic faults, 52.2% of faults on real datasets and 79.1% in steady state, and
-detected 100%, 93.9% and 99.1%. What it does not catch: in the real-data lane 550 of 8,950 faulted batches were
+repair in 5,163 synthetic, 4,553 real and 734 steady-state repaired batches, and no false alarm on clean batches.
+It repaired automatically 68.3% of synthetic faults, 50.2% of faults on real datasets and 78.1% in steady state, and
+detected 100%, 93.9% and 99.0%. What it does not catch: in the real-data lane 550 of 8,950 faulted batches were
 not reported at all (448 repeated rows on tables with no declared key, 65 rescales by x2.5 or x7 that the detector
 could not see, 25 rescales, 10 null spikes, 2 combinations). One wrong-value case is open (BUG-621): in a batch that
 also contains a proven repair, a single value scaled by 100 in a small-count column can come back marked healed.
@@ -169,13 +169,15 @@ When the feed changes again:
 An approval **lapses** after 90 days (`expires_in_days`, at most 365), and `revoke_proposal` ends it sooner. It was
 given for bringing the feed back to one baseline, so it does not hold while the column has another one
 (`client.baseline(..., replace=True)` says how many approvals that ended). Registering the same rows again changes
-nothing, and registering the old baseline again brings the approval back. When an approval has lapsed or the baseline is
+nothing, and registering the old baseline again brings the approval back unless somebody has decided on the repair since.
+When an approval has lapsed or the baseline is
 another one, the next batch that needs the repair is held and the proposal is `pending` again. A revoked one stays held
-until someone approves it again, and so does a rejected one (`reject_proposal`), which also stops showing as pending.
+until someone approves it again, even in a batch whose own digits would prove it, and so does a rejected one
+(`reject_proposal`), which also stops showing as pending.
 
 Each decision is chained into your audit ledger with who made it and until when. An approval holds only once the ledger
 has it. If the ledger does not answer, the approval is saved and answered with a 503, and it takes effect by itself when
-the next batch, list or decision finds the ledger back. A rejection or a revoke holds at once and its record follows in
+the next drifted batch, list or decision finds the ledger back. A rejection or a revoke holds at once and its record follows in
 the same way; `ledger_hash` is null until then.
 
 Where it shows: heal responses and receipts (`proposed_repairs`), pipeline and ETL runs (`heal.proposals`, and
@@ -199,7 +201,9 @@ can be confirmed by someone who guesses the row, so give a receipt to the partie
 
 `result.verify()` checks it offline: the signature, the ledger link, the three row fingerprints, and that the repairs,
 alerts, hold reasons, counts, mode, source and batch id in the response are the ones the receipt signed. (Other fields of
-the response, such as `reason` or `severity`, are not part of the receipt.) It checks
+the response, such as `reason` or `severity`, are not part of the receipt. Of a proposal it signs the id, the type, the
+column, the status and whether it was applied, not its `warning` or who decided and until when: the audit ledger has the
+decision itself.) It checks
 against the key list at `GET /api/v1/uasr/receipts/keys`, which the client keeps for five minutes (so a key revoked on the
 service stops being trusted by a long-lived client within that time); save the list once
 (`uasr.save_public_keys("keys.json")`) and pass `pinned_keys="keys.json"` if you do not want to trust the server for it.

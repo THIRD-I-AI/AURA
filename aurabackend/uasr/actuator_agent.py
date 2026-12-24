@@ -960,45 +960,39 @@ def reads_better_as_sent(sent: float, restored: float, dist: ColumnDistribution)
             and abs(math.log(abs(sent) / usual)) <= abs(math.log(abs(restored) / usual)))
 
 
+# At least this many values must carry digits that only the multiplication leaves. Converted by a rate and rounded, the
+# same values are ones that the multiplication does not explain: if half the batch had been, ten with the digits and
+# none without an explanation would have a chance of 1 in 1,000 (0.5 ** 10).
+_DIGIT_TRACES = 10
+
+
 def _rate_not_excluded(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
-    """Whether a conversion by a rate near 10**power, rounded the way these values are, could have given this batch too:
-    then "every value restores exactly" proves nothing about the factor, and a person has to say which it was.
+    """Whether a conversion by a rate near 10**power, rounded as amounts are, could have given this batch too: then "every
+    value restores exactly" proves nothing about the factor, and a person has to say which it was.
 
-    Two things exclude a rate, both only in a column recorded to a fixed precision:
-
-    * The digits a float multiplication leaves: only the true factor restores 1998.9999999999998. They speak for the
-      batch only if multiplying explains every value: 35.7 * 100 is 3570.0000000000005, so a 3570 was not made that
-      way, and one noisy row says nothing about the rows beside it.
-    * Zeros a rate would not leave: a one-decimal height sent x1000 ends in 00, which a rate rounded to whole units
-      misses 99 times in 100. Round numbers are the exception (BUG-658): 94,000 at 9.8 divides by ten to 92,120, a whole
-      number in a column of thousands. So the restored values must also be as round as the column's are.
+    Only the digits a float multiplication leaves exclude a rate: the true factor alone restores 1998.9999999999998. They
+    speak for the batch if multiplying explains every value (35.7 * 100 is 3570.0000000000005, so a 3570 was not made that
+    way) and if enough rows carry them, because one says nothing about the rows beside it.
 
     Everything else leaves no trace of the factor. Integer cents of a two-decimal amount (BUG-622): every whole number
-    restores to a valid amount. Salaries sent in whole thousands (BUG-635): every 92 restores to 92,000. A column that
-    carries a float's full digits (BUG-661): every value does.
+    restores to a valid amount. Trailing zeros (BUG-635, BUG-658, BUG-664): $126 at 104 yen is 13,104, which is written
+    13,100, and that divides by 100 to a whole $131. A column that carries a float's full digits (BUG-661): every value
+    restores.
     """
     if dist.decimals is None:
         return True
-    if power > dist.decimals:
-        return dist.round_shares is None or _less_round(values, power, dist)  # None: a baseline an older version stored
     allowed = dist.decimals - power
     # a whole float (8555.0) has no places; _decimal_places counts its ".0"
-    return (all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values)
-            or any(_restore_scaled(v, power) is None for v in values))
+    traces = sum(not float(v).is_integer() and DriftDetector._decimal_places(v) > allowed for v in values)
+    return traces < _DIGIT_TRACES or any(_restore_scaled(v, power) is None for v in values)
 
 
-def _less_round(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
-    """Whether the values restored by 10**power are less often round than the baseline's (``round_shares``), at 1 in
-    1,000: the probability of so few multiples of a step is at most exp(-n KL(share here, share there)) (Chernoff)."""
-    units = np.abs(np.rint(np.asarray([float(v) for v in values]) / 10.0 ** power * 10.0 ** dist.decimals))
-    units = units[units > 0]
-    for step, there in (dist.round_shares or {}).items():
-        here = float((units % step == 0).mean())
-        if here < there:
-            kl = (here * math.log(here / there) if here else 0.0) + (1 - here) * math.log((1 - here) / (1 - there))
-            if len(units) * kl > math.log(1000):
-                return True
-    return False
+def digits_lost(restored: Collection[Any], dist: ColumnDistribution) -> bool:
+    """Whether the column's values carry more digits than these do (BUG-660): thousandths of a degree as integers (36841)
+    restore to 36.841, and the column holds 36.84129731003271. Whatever the factor, what was measured is not in the
+    batch. Where only some of the column's values are that long, a few rows without one are no sign of it."""
+    return ((1 - (dist.full_digits or 0.0)) ** len(restored) < 0.001
+            and DriftDetector._recorded_decimals(np.unique([float(v) for v in restored])) is not None)
 
 
 def prove_scale(
@@ -1064,10 +1058,10 @@ def prove_scale(
         "inside_ratio": round(results[n][0], 6),
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
+        "baseline": dist.identity(),  # what the batch was measured against, and what an approval of it is given for
         # The mean test an approval waives is not forgotten: how far this batch's mean sits from the baseline's is
         # on the proof, so a drift after the approval (a conversion rate near the factor replacing the unit change)
         # is a number somebody can watch, and ``_prove_repairs`` raises it as a warning past the test's own limit.
-        # ``baseline`` names what the batch was measured against, which is what an approval of it is given for.
-        **({"rate_not_excluded": True, "mean_z": round(z, 2), "baseline": dist.identity()} if rate_not_excluded else {}),
+        **({"rate_not_excluded": True, "mean_z": round(z, 2)} if rate_not_excluded else {}),
         **({"approved": True} if rate_not_excluded and param in approved else {}),
     }

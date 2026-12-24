@@ -195,6 +195,44 @@ def test_a_revoked_approval_stops_the_repair_and_returns_the_batch_to_the_queue(
     assert held.clean_rows == [] and only(held.proposals)["status"] == "revoked"
 
 
+@pytest.mark.parametrize("decision", ["rejected", "revoked"])
+def test_a_repair_a_person_refused_is_not_applied_even_to_a_batch_whose_digits_prove_it(svc, decision):
+    # Integer cents one day, and the next day floats whose digits rule a rate out: UASR used to apply that by itself.
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    if decision == "rejected":
+        client.reject_proposal(pid, approver="ops@acme.test", reason="that is a euro feed")
+    else:
+        client.approve_proposal(pid, approver="ops@acme.test")
+        client.revoke_proposal(pid, approver="ops@acme.test", reason="the feed changed currency")
+
+    truth = demo.vendor_orders(n=2000, start=7000, seed=12)
+    sent = [{**r, "amount": r["amount"] * 100} for r in truth]
+    held = client.heal(source, sent)
+    assert held.clean_rows == [] and [q["row"] for q in held.quarantined_rows] == sent
+    assert "a person rejected or revoked that repair" in held.quarantined_rows[0]["reason"]
+    assert held.receipt["body"]["proposals"] == [
+        {"proposal_id": pid, "type": "rescale", "column": "amount", "status": decision, "applied": False}]
+    assert held.verify().trusted and client.proposals(source_id=source) == []  # nobody is asked again
+
+    client.approve_proposal(pid, approver="ops@acme.test")  # they changed their mind
+    assert client.heal(source, sent).clean_rows == truth
+
+
+def test_a_batch_that_only_proposes_a_repair_does_not_switch_off_the_columns_other_one(svc):
+    # It is in cents, so it says nothing about the x10 that brought the column back before. The canary took it for a
+    # failure of the x10 and blocked that for an hour, and then for longer.
+    client, source = seeded(svc)
+
+    def heal_tens(start: int, seed: int):
+        return client.heal(source, [{**r, "amount": r["amount"] * 10} for r in demo.vendor_orders(n=2000, start=start, seed=seed)])
+
+    assert len(heal_tens(5000, 11).clean_rows) > 1900  # a few tiny amounts read as well unscaled, and are held
+    held = client.heal(source, cents(7000, 12)[0])
+    assert held.clean_rows == [] and only(held.proposals)["proof"]["factor"] == 100.0
+    assert len(heal_tens(9000, 13).clean_rows) > 1900
+
+
 def test_decisions_are_made_once_and_only_from_the_states_that_allow_them(svc):
     client, source = seeded(svc)
     pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
@@ -310,7 +348,7 @@ def test_an_approval_read_before_the_baseline_was_replaced_repairs_nothing_after
     rows = cents(7000, 12)[0]
     batch = BatchPayload(source_id=source, columns=list(rows[0]), rows=rows)
     plan = svc._run(service._loop.prove_repairs(
-        service._detector.detect(batch), batch, frozenset(), approvals.in_force, approvals.lapsed))
+        service._detector.detect(batch), batch, frozenset(), *approvals))
     assert plan.rows == [] and plan.repairs == [] and [p.column for p in plan.proposals] == ["amount"]
 
 
@@ -408,3 +446,42 @@ def test_a_lapsed_approval_is_asked_for_again_on_a_batch_only_the_approval_let_t
     assert "check the currency" in again["warning"]
     listed = only(client.proposals(source_id=source))
     assert listed["warning"] == again["warning"] and listed["summary"].endswith(again["warning"])
+
+
+def test_an_approval_a_new_baseline_ended_is_asked_for_again_on_a_batch_only_the_approval_let_through(svc):
+    client, source, raised = _narrow_source(svc, "amount")
+    moved = _narrow_feed(shift=1.2, seed=79)
+    assert len(client.heal(source, moved).clean_rows) == 2000
+    rnd = random.Random(9)
+    client.baseline(source, [{"order_id": i, "amount": round(rnd.gauss(100, 8), 2)} for i in range(1000)], replace=True)
+    held = client.heal(source, moved)
+    again = only(held.proposals)
+    assert held.clean_rows == [] and (again["proposal_id"], again["status"]) == (raised["amount"], "pending")
+    assert again["approval_ended"] == "new_baseline" and again["proof"]["mean_z"] > 3.0
+
+
+def test_a_repair_the_digits_prove_is_not_asked_about_when_another_column_holds_the_batch(svc):
+    client, source, _ = _narrow_source(svc, "amount", "fee", approve=())
+    dollars = [row["amount"] / 100 for row in _narrow_feed(seed=81)]
+    # x10 leaves digits in this column; x100 gives whole cents even in floats.
+    rows = [{"order_id": 90_000 + i, "amount": v * 10, "fee": round(v * 100)} for i, v in enumerate(dollars)]
+    held = client.heal(source, rows)
+    assert held.clean_rows == [] and only(held.proposals)["column"] == "fee"
+
+
+def test_a_heal_finishes_what_the_ledger_could_not_take(svc, monkeypatch):
+    # The approval was saved while the audit ledger was away. The first batch after that is repaired, without a list or
+    # a screen having been opened in between.
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+
+    async def refuse(**kwargs):
+        raise RuntimeError("the ledger is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repair_proposals.audit_ledger, "append_audit_with_retry", refuse)
+        with pytest.raises(UASRAPIError) as exc:
+            client.approve_proposal(pid, approver="ops@acme.test")
+        assert exc.value.status_code == 503
+    sent, truth = cents(7000, 12)
+    assert client.heal(source, sent).clean_rows == truth
