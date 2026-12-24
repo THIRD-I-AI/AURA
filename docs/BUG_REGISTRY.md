@@ -5935,3 +5935,41 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** ADR-002 (proven repairs only, PRs #806 to #829) changed what UASR does without changing the README. It still said that repairs deploy themselves by default (`UASR_RISK_TIERED=false`, true in no build since DSR-015), that repair state is lost on a restart, that the actuator's KL threshold decides what is repaired, and that Healing Queue decisions are signed. `uasr_sdk/README.md` opened with a x100 unit fault that "deploys a shim"; UASR holds that batch. Also stale: the second calculation on chat "off by default" (on since DSR-012), `double_ml` falling back "with no signal" (the estimate says `degraded`), backups "script only" (nightly and off the box since BUG-581), internal ports published by `docker-compose.prod.yml` (BUG-443), `dataset_profiles` without a tenant column, Redis in the live stack.
 - **Failure scenario:** a design partner reads that AURA repairs a unit change on its own and relies on it; the batch is held. An operator reads that a restart loses repairs, or that approval is off by default, and works around a risk that is not there.
 - **Fix:** the repair section states what each kind of fault leads to, with the benchmark's own numbers, and the known gaps list what is still open. `ARCHITECTURE.md`, `ENTERPRISE.md` and `docs/SUPERVISED_SELF_HEALING.md` say at the top that they describe the original design. `tests/test_readme_claims.py` compares the accuracy table with `accuracy_floor.json`, checks the stated default, and runs the package's first example as printed against the real service.
+
+## BUG-674: ENTERPRISE.md and ARCHITECTURE.md promise things AURA does not have
+- **Status:** fixed (this PR)
+- **Found by:** following up BUG-648 (the README), 2026-12-24, by checking both files against the code, name by name.
+- **Severity:** medium (public documents that a buyer's reviewer reads; no code was wrong)
+- **Root cause:** both were written for an earlier design and patched by hand since. Nothing compared them with the code.
+- **Failure scenario:** a reviewer reads "0 open Dependabot alerts", an MIT licence, enterprise support, sizes with prices, a three-node database and a table of compliance standards, and finds none of them. An operator sets `AURA_CORS_ORIGINS` as the checklist says; no code reads that name, and production refuses to start.
+- **Fix:** both files are rewritten from the code and are half as long. `ENTERPRISE.md` begins with what is missing. `tests/test_readme_claims.py` fails when a file, a setting, a route or a link in one of the three root documents does not exist, or when a limit in the guide is not the default.
+
+## BUG-682: Without an AI model, a signed certificate says the critic had no objections
+- **Status:** fixed (this PR)
+- **Found by:** the check of ARCHITECTURE.md against the code for BUG-674, 2026-12-24.
+- **Severity:** medium. The critic is one of the checks an audit lists, and the certificate presented it as done.
+- **Root cause:** `aurabackend/agents/specialists/adversarial_critic_agent.py` read the answer as `generate(prompt) or "{}"`. `generate()` returns `None` when no model is set up or none of them gave anything, so that became an empty list of objections, and was stored in the critic cache as well.
+- **Failure scenario:** an install without an AI key runs an audit. The certificate has no "critic skipped" warning, and its page says that there were no objections.
+- **Fix:** no answer is a failed run, which the engine already writes into the certificate (BUG-294). An empty list that an earlier version stored is still replayed until the folder of the critic cache is emptied. `tests/test_critic_timeout.py` runs the real agent with a model that gives nothing.
+
+## BUG-683: The on-premises profile starts with a Google key, and prompts go to Google
+- **Status:** fixed (this PR)
+- **Found by:** the same check, for ENTERPRISE.md.
+- **Severity:** medium. The profile's one promise is that nothing goes to an outside model.
+- **Root cause:** `_enforce_deployment_profile` in `aurabackend/shared/config.py` refuses `GROQ_API_KEY`, `GEMINI_API_KEY` and `OPENAI_API_KEY`. The Gemini provider also accepts `GOOGLE_API_KEY`, and `.env.example` names it.
+- **Failure scenario:** an operator sets `AURA_DEPLOYMENT_PROFILE=onprem` and has `GOOGLE_API_KEY` from an earlier setup in the environment. AURA starts, and chat sends questions and example rows to Google.
+- **Fix:** that name is refused too, and `tests/test_deployment_profiles.py` tries it.
+
+## BUG-684: The address of a webhook is checked when it is saved, not when it is called
+- **Status:** open
+- **Found by:** the same check, for ENTERPRISE.md.
+- **Severity:** low to medium. It takes an account and a domain of one's own, and the caller sees only the status code or the connection error, not the answer.
+- **Root cause:** `aurabackend/api_gateway/routers/webhooks.py` checks the address with `shared/ssrf.py` when a webhook is saved. `_deliver` in `aurabackend/shared/webhook_dispatcher.py` then posts to the name without looking at where it points by then. The webhook sink of a stream checks at the start of the stream only.
+- **Failure scenario:** a user saves `https://hook.example.com`, which points to a public address, and later points the name at an address inside the server's network. The gateway posts there and reports the status code.
+
+## BUG-685: After the certificate key is revoked, a new key does not sign either
+- **Status:** open
+- **Found by:** the same check, for ENTERPRISE.md.
+- **Severity:** low. Revoking is rare, and there is a way around it.
+- **Root cause:** every key gets the same id, `aura-ed25519`, in `aurabackend/counterfactual_service/cryptography.py`, and revoking stores that id in `revoked_kids.json`. A new key has the revoked id from its first day.
+- **Failure scenario:** a key leaks, an admin revokes it and sets a new one. Every later certificate is unsigned until somebody deletes `revoked_kids.json` by hand, and then the leaked key counts as valid again wherever it is still set.

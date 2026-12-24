@@ -17,10 +17,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def _settings(**env):
     # Pin the external-provider keys empty so the test is hermetic — pydantic
-    # otherwise reads GROQ/GEMINI/OPENAI keys from the real os.environ. Init
+    # otherwise reads GROQ/GEMINI/GOOGLE/OPENAI keys from the real os.environ. Init
     # kwargs outrank env vars, so a test that wants a key passes it explicitly.
     from shared.config import AuraSettings
-    base = {"GROQ_API_KEY": "", "GEMINI_API_KEY": "", "OPENAI_API_KEY": ""}
+    base = {"GROQ_API_KEY": "", "GEMINI_API_KEY": "", "GOOGLE_API_KEY": "", "OPENAI_API_KEY": ""}
     base.update(env)
     return AuraSettings(_env_file=None, SECRET_KEY="x", **base)
 
@@ -40,7 +40,8 @@ def test_onprem_rejects_external_provider_key():
 
 
 def test_onprem_rejects_gemini_and_openai_keys():
-    for key in ("GEMINI_API_KEY", "OPENAI_API_KEY"):
+    # BUG-683: the Gemini provider also reads GOOGLE_API_KEY, which passed this check.
+    for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY"):
         with pytest.raises(ValueError, match="on-prem"):
             _settings(AURA_DEPLOYMENT_PROFILE="onprem", **{key: "x"})
 

@@ -545,6 +545,6 @@ with an in-cluster or on-host MinIO (`AURA_S3_ENDPOINT_URL=http://minio:9000`).
 - `aurabackend/.env.prod.example` — every prod var, with generation guidance.
 - `deploy/helm/aura/README.md` — chart options (HPA, PDB, NetworkPolicy, PVC,
   ServiceMonitor, the TRAIGA audit WORM shipper + chain verifier).
-- `ENTERPRISE.md` — reference topology, sizing guidance, and the Sec-7
-  production go-live checklist (PII masking, rate limits, audit, TLS).
+- `ENTERPRISE.md` — what a security review asks, what is missing, and the
+  checklist before going live.
 - `docs/SAAS_ROADMAP.md` — the broader productionization roadmap.

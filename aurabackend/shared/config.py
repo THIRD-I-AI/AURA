@@ -93,6 +93,7 @@ class AuraSettings(BaseSettings):
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
     groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
+    google_api_key: str = Field("", alias="GOOGLE_API_KEY")  # the Gemini provider takes either name
     gemini_model: str = Field("gemini-2.5-flash", alias="GEMINI_MODEL")
     codegen_model: str = Field("", alias="CODEGEN_MODEL")
     generator_model: str = Field("", alias="GENERATOR_MODEL")
@@ -364,6 +365,7 @@ class AuraSettings(BaseSettings):
             external = [name for name, val in (
                 ("GROQ_API_KEY", self.groq_api_key),
                 ("GEMINI_API_KEY", self.gemini_api_key),
+                ("GOOGLE_API_KEY", self.google_api_key),
                 ("OPENAI_API_KEY", self.openai_api_key),
             ) if val]
             if external:

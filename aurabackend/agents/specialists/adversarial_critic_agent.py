@@ -87,7 +87,11 @@ class AdversarialCriticAgent(BaseAgent):
             # duration — asyncio.wait_for in BaseAgent.execute() can't
             # preempt it since the loop can't service its own timer while
             # stuck inside a blocking network call.
-            raw = await asyncio.to_thread(self.llm.generate, prompt) or "{}"
+            raw = await asyncio.to_thread(self.llm.generate, prompt)
+            # BUG-682: generate() returns None if no model is set up or none answered. Read
+            # as an empty list, that went into the signed certificate as "no objections".
+            if not raw:
+                raise RuntimeError("no AI model answered")
         except Exception as exc:
             result.error = f"LLM generate failed: {exc}"
             result.status = AgentStatus.FAILED
