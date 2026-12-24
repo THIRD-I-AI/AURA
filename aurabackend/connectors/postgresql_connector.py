@@ -20,6 +20,7 @@ from shared.db_tls import build_ssl_context
 from shared.sql_identifiers import quote_identifier
 
 from .base import BaseConnector, ConnectorConfig
+from .connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 
 logger = logging.getLogger("aura.connectors.postgresql")
 
@@ -41,6 +42,7 @@ class PostgreSQLConnector(BaseConnector):
         ssl_ctx = await asyncio.to_thread(build_ssl_context, self.config)
         try:
             self.pool = await asyncpg.create_pool(
+                timeout=CONNECT_TIMEOUT_S,
                 ssl=ssl_ctx,
                 user=self.config.username or "postgres",
                 password=self.config.password or "",
@@ -55,7 +57,8 @@ class PostgreSQLConnector(BaseConnector):
             self.metadata.last_sync = datetime.now().isoformat()
             return True
         except Exception as e:
-            logger.warning("PostgreSQL connection failed: %s", e)
+            logger.warning("PostgreSQL connection failed: %r", e)
+            self.connect_error = why_connect_failed(e, encrypted=ssl_ctx is not None)
             return False
 
     async def disconnect(self) -> bool:

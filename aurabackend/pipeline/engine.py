@@ -534,7 +534,7 @@ class PipelineEngine:
 
         connected = await connector.connect()
         if not connected:
-            raise ConnectionError(f"Cannot connect to {source.type.value} source")
+            raise ConnectionError(f"Cannot connect to {source.type.value} source. {connector.connect_error}")
 
         try:
             query = source.query or f"SELECT * FROM {_q(source.table)}"
@@ -1135,7 +1135,7 @@ class PipelineEngine:
 
         connected = await pg.connect()
         if not connected:
-            raise ConnectionError("Cannot connect to PostgreSQL sink")
+            raise ConnectionError(f"Cannot connect to PostgreSQL sink. {pg.connect_error}")
 
         try:
             # Get data from DuckDB (blocking; offload so the event loop stays free)

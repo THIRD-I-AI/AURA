@@ -490,7 +490,7 @@ jobs:
         # election + NOTIFY-wake against the same postgres:16 service
         # container. Both files use the AURA_PG_TEST_DSN env-var gate.
         run: |
-          python -m pytest tests/test_scheduler_distributed.py tests/test_scheduler_worker_integration.py tests/test_pipeline_pg_sink_transaction.py -v --tb=short
+          python -m pytest tests/test_scheduler_distributed.py tests/test_scheduler_worker_integration.py tests/test_pipeline_pg_sink_transaction.py tests/test_connect_failure_bug678.py -v --tb=short
 
   # ── ADR-002 heal accuracy benchmark (full run) ───────────────────────────
   # tests/accuracy injects every fault type into seeded clean datasets with

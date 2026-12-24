@@ -15,6 +15,7 @@ from shared.db_tls import build_ssl_context
 from shared.sql_identifiers import quote_mysql_identifier  # BUG-546: not the ANSI "x" quoter
 
 from .base import BaseConnector, ConnectorConfig
+from .connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 
 logger = logging.getLogger("aura.connectors.mysql")
 
@@ -43,22 +44,25 @@ class MySQLConnector(BaseConnector):
         """Establish connection to MySQL"""
         ssl_ctx = await asyncio.to_thread(build_ssl_context, self.config)
         try:
-            self.pool = await aiomysql.create_pool(
-                ssl=ssl_ctx,
-                host=self.config.host or "localhost",
-                port=self.config.port or 3306,
-                user=self.config.username or "root",
-                password=self.config.password or "",
-                db=self.config.database or "mysql",
-                minsize=1,
-                maxsize=10,
-            )
+            # Its own connect_timeout ends when the socket opens: a server that then says nothing holds it for ever.
+            async with asyncio.timeout(CONNECT_TIMEOUT_S):
+                self.pool = await aiomysql.create_pool(
+                    ssl=ssl_ctx,
+                    host=self.config.host or "localhost",
+                    port=self.config.port or 3306,
+                    user=self.config.username or "root",
+                    password=self.config.password or "",
+                    db=self.config.database or "mysql",
+                    minsize=1,
+                    maxsize=10,
+                )
             self._is_connected = True
             self.metadata.connected = True
             self.metadata.last_sync = datetime.now().isoformat()
             return True
         except Exception as e:
-            logger.warning("MySQL connection failed: %s", e)
+            logger.warning("MySQL connection failed: %r", e)
+            self.connect_error = why_connect_failed(e, encrypted=ssl_ctx is not None)
             return False
 
     async def disconnect(self) -> bool:

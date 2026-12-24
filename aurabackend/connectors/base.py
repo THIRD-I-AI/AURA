@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from .connect_failure import UNKNOWN
+
 
 class SourceType(Enum):
     """Supported data source types"""
@@ -85,6 +87,7 @@ class BaseConnector(ABC):
             icon=self._get_icon(),
         )
         self._is_connected = False
+        self.connect_error = UNKNOWN  # why connect() returned False, for the user
 
     def _get_icon(self) -> str:
         """Get icon for source type"""

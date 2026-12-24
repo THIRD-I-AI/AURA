@@ -183,7 +183,7 @@ def _stored_connector_config(conn: Dict[str, Any], password: Optional[str], extr
     tls = {k: extra.pop(k) for k in _TLS_FIELDS if k in extra}
     return ConnectorConfig(
         source_type=SourceType(conn["type"]), name=conn["name"],
-        host=conn.get("host") or "", port=conn.get("port") or 5432,
+        host=conn.get("host") or "", port=conn.get("port"),
         username=conn.get("username") or "", password=password or "",
         database=database, credentials_json=credentials, extra_params=extra or None,
         ssl=bool(conn.get("ssl")), **tls,
@@ -279,7 +279,7 @@ async def test_connector(connector_type: str, config: Dict[str, Any], http_reque
             tables = await connector.list_tables()
             await connector.disconnect()
             return {"success": True, "message": f"Connected successfully. Found {len(tables)} tables.", "table_count": len(tables)}
-        return {"success": False, "message": "Failed to connect", "error": "Connection failed"}
+        return {"success": False, "message": "Failed to connect", "error": connector.connect_error}
     except HTTPException:
         raise
     except Exception as e:
@@ -294,7 +294,8 @@ async def list_connector_tables(connector_type: str, config: Dict[str, Any], htt
         connector = await _make_connector(connector_type, connector_config, http_request)
         if connector is None:
             raise ValueError(f"Unknown connector type: {connector_type}")
-        await connector.connect()
+        if not await connector.connect():
+            raise HTTPException(status_code=502, detail=connector.connect_error)
         tables = await connector.list_tables()
         await connector.disconnect()
         return ConnectorTableListResponse(connector_id=f"test-{connector_type}", tables=tables, total_count=len(tables))
@@ -318,7 +319,8 @@ async def profile_table(connector_type: str, request: ProfileTableRequest, http_
         connector = await _make_connector(connector_type, connector_config, http_request)
         if connector is None:
             raise ValueError(f"Unknown connector type: {connector_type}")
-        await connector.connect()
+        if not await connector.connect():
+            raise HTTPException(status_code=502, detail=connector.connect_error)
         profile = await connector.profile_table(request.table_name)
         await connector.disconnect()
         return profile
@@ -449,7 +451,9 @@ async def test_connection_by_id(connection_id: str, request: Request):
             connection_id, wsid, is_active=False,
             last_tested=datetime.now().isoformat(),
         )
-        return {"success": False, "message": "Connection failed"}
+        return {"success": False, "message": connector.connect_error}
+    except HTTPException as e:  # refused before connecting, for example a certificate that cannot be read
+        return {"success": False, "message": e.detail}
     except Exception as e:
         return {"success": False, "message": sanitize_error(e, logger=logger, context="connection test by id")}
 
@@ -482,7 +486,8 @@ async def get_connection_schema(connection_id: str, request: Request):
         connector = await _make_connector(conn["type"], connector_config, request)
         if connector is None:
             return {"success": True, "schema": {}, "message": "Schema introspection not available for this type"}
-        await connector.connect()
+        if not await connector.connect():
+            return {"success": False, "error": connector.connect_error, "schema": {}}
         tables = await connector.list_tables()
         schema: Dict[str, List[str]] = {}
         for t in tables[:50]:
@@ -497,6 +502,8 @@ async def get_connection_schema(connection_id: str, request: Request):
                 schema[t] = []
         await connector.disconnect()
         return {"success": True, "schema": schema, "table_count": len(tables)}
+    except HTTPException as e:
+        return {"success": False, "error": e.detail, "schema": {}}
     except Exception as e:
         return {"success": False, "error": sanitize_error(e, logger=logger, context="connection schema"), "schema": {}}
 
@@ -673,7 +680,7 @@ async def ingest_connector_data(connector_type: str, req: ConnectorIngestRequest
 
     connected = await connector.connect()
     if not connected:
-        raise HTTPException(status_code=502, detail=f"Could not connect to {connector_type} source")
+        raise HTTPException(status_code=502, detail=f"Could not connect to {connector_type} source. {connector.connect_error}")
 
     # BUG-193: bound how much one request may pull through the single worker.
     if req.max_rows is not None and req.max_rows > _SYNC_ROW_CEILING:
@@ -922,7 +929,7 @@ async def sync_connection_table(connection_id: str, req: ConnectionSyncRequest, 
     try:
         connected = await connector.connect()
         if not connected:
-            raise HTTPException(status_code=502, detail=f"Could not connect to {conn['type']} source")
+            raise HTTPException(status_code=502, detail=f"Could not connect to {conn['type']} source. {connector.connect_error}")
 
         row_estimate = None
         try:
