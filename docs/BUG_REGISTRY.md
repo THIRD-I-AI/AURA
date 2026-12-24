@@ -5904,6 +5904,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** PR #838. The class is `.landing__grid`. `src/styles/globalClassNames.test.ts` fails when any stylesheet gives a Tailwind utility's name a plain rule, and `e2e/render-smoke.spec.ts` checks in a real browser that the tiles fill the row and the radar text has room.
 - **Also fixed there (phones):** the leak had been hiding that the radar panel keeps two columns on a 390 px screen, so it now stacks below 640 px. The query history ran off the screen (it scrolls sideways now), the audit panel's last role button was cut off, and the closed menu cast its shadow on the page's left edge. The same browser test fails when anything in the cockpit is cut off at 390 px.
 
+## BUG-640: In the light theme, a third of the signed-in app's text is too pale to read
+- **Status:** fixed (PR #839)
+- **Found by:** measuring the contrast of every text on every screen, after the owner asked whether the frontend looks good, 2026-12-23. Live since 2026-10-28 (d536d19), when the light theme arrived.
+- **Severity:** medium (readability, WCAG AA); the dark theme is fine, and no data is wrong
+- **Root cause:** two. `workbench.css` and `terminal.css` still held colours from when the app was dark-only: `--text3: #87919d`, a near-black label on the blue button, the old green brand's wash behind blue text, near-white dataset sizes. And the light theme's own blue, green, amber, red and third grey reach 4.5:1 on the page's ground but not on its darker panels. The radar also read colour names that exist only in the cockpit, so in the terminal its hub was a black dot.
+- **Failure scenario:** in the light theme 493 of 1,379 texts on the signed-in screens are below 4.5:1 (the grey labels 2.1:1, the terminal's dataset sizes 1.5:1), and 8 of 172 on the public pages.
+- **Fix:** PR #839. Both stylesheets take every colour from `tokens.css`, the light theme's text colours are deeper, and app panels are lighter than the page, as they are in the dark theme. `e2e/render-smoke.spec.ts` opens every screen in both themes and fails on any text under 4.5:1.
+
 ## BUG-634: UASR's diagnosis step could send a summary of a drift to an external AI provider
 - **Status:** fixed (PR #830)
 - **Found by:** a side agent's note on the PR #829 review, 2026-12-01; the owner's decision: UASR has zero dependency on external AIs.

@@ -108,3 +108,75 @@ test.describe('workbench grids get their own columns (BUG-639)', () => {
     expect(cutOff).toEqual([]);
   });
 });
+
+/* Runs in the page: text under WCAG AA contrast (4.5:1, or 3:1 from 24 px) on what its ancestors paint behind it. */
+function paleText(): string[] {
+  const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
+  const rgba = (color: string): number[] => {
+    context.clearRect(0, 0, 1, 1);
+    context.fillStyle = color;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+    return [r, g, b, a / 255];
+  };
+  const over = (top: number[], bottom: number[]) => bottom.map((v, i) => top[i] * top[3] + v * (1 - top[3]));
+  const luminance = (rgb: number[]) => {
+    const [r, g, b] = rgb.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const background = (element: Element | null): number[] => {
+    if (!element) return [255, 255, 255];
+    const color = rgba(getComputedStyle(element).backgroundColor);
+    return color[3] === 1 ? color.slice(0, 3) : over(color, background(element.parentElement));
+  };
+
+  const pale: string[] = [];
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const text = texts.currentNode.textContent!.trim();
+    const element = texts.currentNode.parentElement!;
+    if (!text || !element.checkVisibility() || element.closest('svg, :disabled, [aria-hidden="true"], [role="img"]')) continue;
+    const { color, fontSize } = getComputedStyle(element);
+    const ground = background(element);
+    const [lighter, darker] = [luminance(over(rgba(color), ground)), luminance(ground)].sort((a, b) => b - a);
+    const ratio = (lighter + 0.05) / (darker + 0.05);
+    if (ratio < (parseFloat(fontSize) >= 24 ? 3 : 4.5)) pale.push(`${ratio.toFixed(2)}:1 "${text.slice(0, 40)}"`);
+  }
+  return pale;
+}
+
+test.describe('text stands out from its background (BUG-640)', () => {
+  test.use({ reducedMotion: 'reduce' });
+
+  for (const theme of ['light', 'dark']) {
+    test(`on every screen in the ${theme} theme`, async ({ page }) => {
+      await page.addInitScript((value) => window.localStorage.setItem('aura-theme', value), theme);
+      const pale: Record<string, string[]> = {};
+      const look = async (screen: string) => {
+        const found = await page.evaluate(paleText);
+        if (found.length > 0) pale[screen] = found;
+      };
+
+      for (const path of ['/', '/login', '/signup', '/audit/new', '/verify/unknown']) {
+        await page.goto(path, { waitUntil: 'networkidle' });
+        await look(path);
+      }
+
+      await gotoAuthed(page, '/app/terminal');
+      await expect(page.getByText('Constellation').first()).toBeVisible();
+      await look('/app/terminal');
+
+      await gotoAuthed(page, '/workbench');
+      const views = page.locator('.aw-nav-item').filter({ hasNotText: 'Terminal' });
+      await expect(views.first()).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
+      for (let i = 0; i < (await views.count()); i += 1) {
+        await views.nth(i).click();
+        await page.waitForLoadState('networkidle');
+        await look(`workbench: ${await views.nth(i).innerText()}`);
+      }
+
+      expect(pale).toEqual({});
+    });
+  }
+});
