@@ -103,6 +103,9 @@ services:
       AURA_DISABLED_ROUTERS: "agent,approvals,evolution,synthetic"
       # Every dataset a user uploads. Tenant-scoped as <root>/<workspace>/<file>.
       AURA_UPLOADS_ROOT: /data/uploads
+      # What pipelines and ETL jobs write: output files, DuckDB tables, and the rows
+      # UASR held back. The default is inside the container (BUG-675).
+      AURA_PIPELINE_OUTPUT_ROOT: /data/pipeline_output
       # What streaming pipelines write, the rows UASR held from them, and their
       # checkpoints. The output's default is inside the container (BUG-637).
       AURA_STREAMING_OUTPUT_ROOT: /data/streaming_output

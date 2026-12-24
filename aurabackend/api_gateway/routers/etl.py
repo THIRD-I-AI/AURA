@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from pipeline.engine import quarantine_table_name, write_quarantine
+from pipeline.engine import quarantine_table_name, tenant_output_dir, write_quarantine
 from pipeline.heal import HealUnavailable, RunHealer
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
@@ -449,7 +449,6 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
     await streaming_manager.publish_progress(TOPIC_ETL, run_id, f"Starting ETL pipeline '{pipeline.name}'", 0.05, workspace_id=workspace_id)
 
     t0 = time.perf_counter()
-    base = Path(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
     # Sec-2 #36 / S45: user-supplied source_file must be sandboxed under the
     # tenant's storage namespace, and read through the active StorageBackend
@@ -461,7 +460,7 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
     # download the other's ETL output. Namespace by tenant, same
     # tenant_slug() convention as the source side and pipelines.py's own
     # BUG-051 fix.
-    output_dir = base / "data" / "processed" / tenant_slug(tenant)
+    output_dir = tenant_output_dir(tenant)
     output_dir.mkdir(parents=True, exist_ok=True)
     backend = get_storage_backend()
     try:
@@ -623,8 +622,7 @@ async def etl_download(filename: str, request: Request):
     subdirectory, so this can never serve another tenant's output
     regardless of filename collisions.
     """
-    base = Path(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    output_dir = base / "data" / "processed" / tenant_slug(_request_tenant(request))
+    output_dir = tenant_output_dir(_request_tenant(request))
 
     # Sec-2 #37-#38: inline sanitizer at the FileResponse sink. The
     # `realpath + startswith` pattern is the canonical CodeQL
