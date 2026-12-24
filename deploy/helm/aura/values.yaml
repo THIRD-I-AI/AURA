@@ -273,8 +273,8 @@ persistence:
 # The api_gateway writes uploaded CSVs under AURA_UPLOADS_ROOT, per tenant
 # (S42: data/uploads/<tenant>/), and reads them back to build the DuckDB schema
 # context. The container root FS is read-only, so this MUST be a writable mount
-# or uploads fail at write time. Mirrors the `aura-uploads` volume in
-# docker-compose.prod.yml; when enabled, AURA_UPLOADS_ROOT is set to mountPath
+# or uploads fail at write time. Mirrors `/data/uploads` on the `aura-data` volume
+# in docker-compose.prod.yml; when enabled, AURA_UPLOADS_ROOT is set to mountPath
 # automatically (see backend-configmap.yaml).
 #
 # SCALING NOTE: a ReadWriteOnce PVC binds to a single node. Because api_gateway

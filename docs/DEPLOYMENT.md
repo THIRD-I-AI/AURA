@@ -20,47 +20,60 @@ images, the same durable-state model, the same armed auth gates. Only the LLM
 wiring and the egress posture change between A, B, and C — see
 [The LLM mode matrix](#the-llm-mode-matrix).
 
+**What is tested.** CI boots option A1 from this repository, runs the checks of
+[Verify any deployment](#verify-any-deployment), replaces every container and checks
+that nothing was lost (`.github/workflows/production-install.yml`). Nothing runs the
+Helm chart or the offline setup (target C), and the chart does not start with its
+default values (BUG-673). Take both as a starting point.
+
 ---
 
 ## The shared foundation (applies to every target)
 
 ### 1. Secrets and environment
 
-Copy `aurabackend/.env.prod.example` to a repo-root `.env` and fill it in. Boot
-**fails closed** without the first four; the rest degrade features.
+Copy `aurabackend/.env.prod.example` to a repo-root `.env` and fill in the five blank
+secrets. The file has the command that makes each one.
 
-| Var | Purpose | Generate |
-|-----|---------|----------|
-| `DB_PASSWORD` | Postgres password (db service + every backend DSN) | strong random |
-| `SECRET_KEY` | JWT session signing secret (default value is rejected in prod) | `python -c "import secrets; print(secrets.token_hex(32))"` |
-| `AURA_SIGNING_PRIVATE_KEY_HEX` | **Stable** ed25519 audit-cert signing key — generate once, never rotate (a new key invalidates every issued certificate) | `python -c "import os; print(os.urandom(32).hex())"` |
-| `AURA_PII_TOKEN_KEY` | Deterministic PII tokenization salt | `python -c "import os; print(os.urandom(32).hex())"` |
-| LLM vars | See [the matrix](#the-llm-mode-matrix) | — |
+| Var | Purpose | Left blank |
+|-----|---------|------------|
+| `DB_PASSWORD` | Postgres password (db service + every backend DSN) | Compose stops with an error |
+| `SECRET_KEY` | Signs the login tokens | The services refuse to start |
+| `AURA_CREDENTIAL_ENCRYPTION_KEY` | Encrypts the database passwords users save. Changing it makes them unreadable | Saving a connection fails |
+| `AURA_SIGNING_PRIVATE_KEY_HEX` | **Stable** ed25519 audit-cert signing key — generate once, never rotate (a new key invalidates every issued certificate) | A key is made once and kept on the data volume |
+| `AURA_PII_TOKEN_KEY` | Turns personal values in reports into stable tokens | They read `[REDACTED]` instead |
+| LLM vars | See [the matrix](#the-llm-mode-matrix) | No chat or SQL from plain questions |
 
 Never commit real values. `.env.prod.example` carries names + guidance only.
 
 ### 2. Armed auth gates (the multi-tenant boundary)
 
-Production **must** run with both of these on — they are what make every data
-request authenticated and tenant-scoped (S42/S43):
+With `ENVIRONMENT=production` the services refuse to start unless all three are set.
+The first two make every data request authenticated and tenant-scoped (S42/S43):
 
 - `AURA_JWT_ENABLED=true` — the master switch that installs `JWTAuthMiddleware`
-  (`shared/service_factory.py`). **It defaults to `false` and is _not_ implied
-  by `ENVIRONMENT=production`.** Without it the app boots clean but enforces no
-  auth, and tenant isolation collapses to a single shared `default` bucket.
+  (`shared/service_factory.py`). Outside production it defaults to `false`: the app
+  enforces no auth, and tenant isolation collapses to a single shared `default` bucket.
 - `AURA_AUTH_MODE=password` — validates credentials when minting/checking JWTs.
   `open` mode is rejected at boot in production.
+- `AURA_AUDIT_ENABLED=true` — the hash-chained record of every request, one file per
+  day in `AURA_AUDIT_DIR`. The service must be able to write there: a record it cannot
+  write is counted and logged, and the request goes through.
 
-The prod Compose sets both in its `x-backend-env` anchor; the Helm chart pins
-both in `values.env`. If you write your own overlay, do not drop them.
+`CORS_ALLOWED_ORIGINS` must not contain `*` or an `http://` address; empty means the
+same address only, which is right when the frontend container serves the app.
+
+The prod Compose sets all of them in its `x-backend-env` anchor. If you write your own
+overlay, do not drop them.
 
 ### 3. Durable state
 
 | State of record | Backing | Notes |
 |-----------------|---------|-------|
-| Users, datasets metadata, gateway state, scheduler, UASR | **Postgres** | `DATABASE_URL` / `METADATA_DATABASE_URL` / `SCHEDULER_DATABASE_URL` (`postgresql+asyncpg://…`). S43 verified zero SQLite-isms. |
-| Uploaded CSVs | **Durable volume** at `AURA_UPLOADS_ROOT` (`/data/uploads`) | Per-tenant subdirs `data/uploads/<tenant>/` (S42). Or use object storage (S45) for true multi-node scale — see [Object storage](#object-storage-multi-node-scale). |
-| Audit certificates | Postgres + the **stable** signing key | Survives restarts → certs keep verifying. |
+| Users, datasets metadata, gateway state, scheduler, UASR's records, the audit ledger | **Postgres** (volume `aura-pgdata`) | `DATABASE_URL` / `METADATA_DATABASE_URL` / `SCHEDULER_DATABASE_URL` / `GATEWAY_DATABASE_URL` / `AURA_LEDGER_DATABASE_URL` (`postgresql+asyncpg://…`) |
+| Uploaded files | **Durable volume** `aura-data` at `AURA_UPLOADS_ROOT` (`/data/uploads`) | Per-tenant subdirs `data/uploads/<tenant>/` (S42). Or use object storage (S45) for true multi-node scale — see [Object storage](#object-storage-multi-node-scale). |
+| Audit certificates, signing and receipt keys, the request record, webhooks, streaming output and held rows | The same volume, under `/data` | With the stable signing key, certificates keep verifying after a restart. |
+| UASR's baselines | **Redis**, append-only file on the volume `aura-redis` | Without them a pipeline's next run becomes its new baseline, faults included. |
 | Query engine (DuckDB) | **In-memory by design** | Materializes the durable CSVs on the fly; not a store of record, needs no durability. |
 
 ### The LLM mode matrix
@@ -99,17 +112,46 @@ cp aurabackend/.env.prod.example .env        # then fill it in (see foundation �
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-This brings up Postgres (`db`, durable `aura-pgdata` volume), all backends on
-the armed gates, the uploads volume (`aura-uploads`), and the nginx frontend on
-port **80**. The gateway is on **8000**.
+This builds the images and brings up Postgres, Redis, all backends on the armed
+gates, and the nginx frontend on port **80**, which also passes `/api` on to the
+gateway. The gateway's own port **8000** answers on the machine itself only. On an
+empty 4-core machine this took six minutes. The 15 containers then used about 2 GB of
+memory, and the gateway may grow to its limit of 2 GB while audits run.
 
-**TLS / a real URL:** terminate TLS in front of the frontend with a reverse
-proxy. A one-liner with Caddy (auto-Let's-Encrypt):
+**TLS / a real URL:** put a reverse proxy on the same machine. It needs port 80, so
+set `AURA_WEB_PORT=127.0.0.1:8080` in `.env` first. With Caddy (auto-Let's-Encrypt):
 
 ```caddyfile
 aura.your-company.com {
-    reverse_proxy localhost:80
+    handle /api/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8080
+    }
 }
+```
+
+`/api` goes straight to the gateway, as on the live site: through both proxies the
+gateway would see one address for everybody, and all users would share one rate limit.
+
+**Backups:** nothing here makes them. Three volumes and `.env` are the whole state:
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+docker compose exec -T db pg_dump -U aura -Fc aura > aura.dump
+docker compose exec -T api_gateway tar -C /data -cf - . > aura-data.tar
+docker compose exec -T redis sh -c 'redis-cli save >/dev/null && tar -C /data -cf - .' > aura-redis.tar
+```
+
+To restore into an empty install, with the same `.env`:
+
+```bash
+docker compose up -d --wait db
+docker compose exec -T db pg_restore -U aura -d aura < aura.dump
+docker compose run --rm -T --no-deps api_gateway tar -C /data -xf - < aura-data.tar
+docker compose run --rm -T --no-deps redis tar -C /data -xf - < aura-redis.tar
+docker compose up -d --build
 ```
 
 ### Option A2 — Helm on managed Kubernetes (scale)
@@ -165,9 +207,10 @@ autoscaling:
 > [ReadWriteMany]` with an RWX storage class, run `backendServices.api_gateway.replicas: 1`,
 > or use object storage (S45 — see [Object storage](#object-storage-multi-node-scale) below).
 
-The chart's default `values.env` already pins `ENVIRONMENT=production`,
-`AURA_AUTH_MODE=password`, and `AURA_JWT_ENABLED=true`, so the auth/tenant gates
-are armed out of the box.
+The chart's default `values.env` pins `ENVIRONMENT=production`,
+`AURA_AUTH_MODE=password`, and `AURA_JWT_ENABLED=true`, but not the request record or
+the browser origins, so the pods refuse to start until you set `audit.enabled=true` and
+`env.CORS_ALLOWED_ORIGINS` (BUG-673).
 
 ---
 
@@ -525,20 +568,27 @@ with an in-cluster or on-host MinIO (`AURA_S3_ENDPOINT_URL=http://minio:9000`).
 
 ## Verify any deployment
 
-1. **Health:** every backend exposes `/health`; the gateway probe hits
-   `http://<host>:8000/health`.
-2. **Core flows on the real backing store** — register → login → upload → chat→SQL:
+On the machine itself (`pip install requests` for the script):
+
+1. **Health:** every backend exposes `/health`; the gateway's is
+   `http://localhost:8000/health`.
+2. **Core flows on the real backing store:** register, login, upload, that a second
+   tenant sees none of it, an audit that ends in a signed certificate, and a batch
+   repaired by UASR (amounts sent as text) with its signed receipt.
 
    ```bash
-   AURA_BASE=http://<host>:8000 python aurabackend/tests/smoke_postgres.py --skip-chat
+   AURA_BASE=http://localhost:8000 python aurabackend/tests/smoke_postgres.py --skip-chat --keep made.json
    # drop --skip-chat once the LLM mode is wired to exercise chat→SQL end to end
    ```
 
-3. **Durability / signing key:** sign an audit certificate, **restart the
-   stack**, then re-verify the certificate — it must still validate (proves the
-   stable signing key + Postgres durability survived the restart).
-4. **Tenant isolation:** a second tenant must not see the first tenant's
-   uploads or tables (S42 — depends on the armed gates from the foundation §2).
+3. **Durability:** replace every container, then look for what step 2 made. The
+   certificate must still verify and UASR must still know the baseline.
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml down      # without -v, which deletes the data
+   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --wait
+   AURA_BASE=http://localhost:8000 python aurabackend/tests/smoke_postgres.py --kept made.json
+   ```
 
 ## See also
 

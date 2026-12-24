@@ -5864,12 +5864,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** pending. Validate cell values at the request boundary (422 naming the row and column).
 
 ## BUG-630: The production compose file and the Helm chart do not persist the UASR receipt key directory
-- **Status:** open
+- **Status:** fixed for the production compose file (PR #855); open for the Helm chart, with the rest of BUG-673
 - **Found by:** independent review of PR #829, 2026-12-01 (read from configuration, not run).
 - **Severity:** medium for those deployments (the free-tier compose sets `AURA_RECEIPT_KEY_DIR` on the data volume)
 - **Root cause:** `docker-compose.prod.yml` gives `uasr_service` `volumes: []` and sets no `AURA_RECEIPT_KEY_DIR`, and the Helm chart sets nothing, so the keyring lives in the container's filesystem and, with replicas, in each replica's own.
 - **Failure scenario:** a redeploy creates a new signing key; receipts already issued name a key the service no longer lists, and scaled replicas sign with different keys.
-- **Fix:** pending, for the owners of those deployments: mount a persistent volume (shared between replicas) and set `AURA_RECEIPT_KEY_DIR`. The quickstart says so.
+- **Fix:** `docker-compose.prod.yml` keeps the keys on the `aura-data` volume, which all copies of UASR on the machine share (PR #855). Pending for the chart: mount a persistent volume and set `AURA_RECEIPT_KEY_DIR`. The quickstart says so.
 
 ## BUG-632: A column that some rows of the baseline have, and no row of a later batch has, is reported as a missing column
 - **Status:** open
@@ -5913,12 +5913,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** both names are in `FILE_DIRS` (and in the drill's copy of the list). `tests/test_deploy_compose_env_names.py` fails when the compose file puts a folder or a database on the volume that `backup.sh` does not copy.
 
 ## BUG-637: A streaming pipeline's output, and the rows UASR held from it, are deleted by the next deploy
-- **Status:** fixed (PR #837) for the deployed stack; pending for `docker-compose.prod.yml` and the Helm chart
+- **Status:** fixed for the deployed stack (PR #837) and `docker-compose.prod.yml` (PR #855); open for the Helm chart, with the rest of BUG-673
 - **Found by:** the same check, 2026-12-23, by listing where the code writes files. Nothing had been lost at that time: `docker diff` showed no such file on the live server, which runs no streaming pipeline.
 - **Severity:** medium (ADR-002 promises that a held row is never lost; for streams on the server it was, at the next image update)
 - **Root cause:** `STREAMING_OUTPUT_ROOT` in `aurabackend/pipeline/streaming/path_confinement.py` was the fixed relative path `data/streaming_output`, so `/app/data/streaming_output` inside the gateway's container. The file sink, the DuckDB sink and `_aura_quarantine.duckdb` (`pipeline/streaming/heal.py`) all live there, and a deploy replaces the container. The checkpoints were on the volume only by accident: their default climbs four folders from `state_manager.py`, which in the image is `/`.
 - **Failure scenario:** UASR holds a bad batch from a stream for review; a merge to `main` deploys within 15 minutes; the held rows no longer exist, and the run's record still says they were quarantined.
-- **Fix:** `AURA_STREAMING_OUTPUT_ROOT` sets the folder, and the deployed compose file points it and `AURA_CHECKPOINT_DIR` at `/data`; both folders are in the nightly backup. The production compose file and the Helm chart still lack a volume for it, the same gap as BUG-630.
+- **Fix:** `AURA_STREAMING_OUTPUT_ROOT` sets the folder, and the deployed compose file points it and `AURA_CHECKPOINT_DIR` at `/data`; both folders are in the nightly backup. `docker-compose.prod.yml` does the same since PR #855. The Helm chart still lacks a volume for it, the same gap as BUG-630.
 
 ## BUG-638: Every run of redeploy.sh adds a line to root's git settings
 - **Status:** fixed (PR #837)
@@ -5935,3 +5935,47 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** the validator in `aurabackend/shared/config.py` refused only the literal default `change-me-in-production`. An empty value is a value, so it passed, and PyJWT signs and verifies with an empty key.
 - **Failure scenario:** `cp aurabackend/.env.prod.example .env`, one of the four secrets forgotten, `docker compose up`. Every service starts and reports healthy. `GET /api/v1/files` without a token answers 401; with a token that anyone makes as `jwt.encode({"sub": "x", "role": "admin", "org_id": "<any tenant>"}, "")` it answers 200.
 - **Fix:** production refuses an empty or blank `SECRET_KEY` like the default one, and the error says so. `tests/test_config.py` has both cases; they fail on the code before.
+
+## BUG-668: The documented self-hosted install does not start, and where it does it runs the host's source folder
+- **Status:** fixed (PR #855)
+- **Found by:** running `docs/DEPLOYMENT.md` option A1 word for word on an empty machine (a GitHub runner), 2026-12-24.
+- **Severity:** high for anyone who installs AURA themselves. The live site uses another Compose file.
+- **Root cause:** `docker-compose.prod.yml` was checked by nothing, and had four faults.
+  1. Production needs `AURA_AUDIT_ENABLED` and refuses `http://` browser origins, which are the default. The file set neither, so the gateway, the metadata store, the scheduler and UASR refused their settings. `AURA_CREDENTIAL_ENCRYPTION_KEY`, without which no database connection can be saved, was in neither the file nor its template.
+  2. `volumes: []` in an override removes nothing, because Compose adds the two lists. Every service had the host's `./aurabackend` mounted over its image.
+  3. The upload and webhook volumes sat on `/data/uploads` and `/data/webhooks`, folders the image does not have. Docker makes such a folder for root, and the app is not root.
+  4. The request trail, certificates, receipt keys and streaming output were on no volume (BUG-630, BUG-637).
+- **Failure scenario:** `docker compose up` ends with four services restarting for ever. With the two settings added by hand, uploads fail with "permission denied", and every update deletes the certificates.
+- **Fix:** the file sets what production needs, takes the source mounts away with `!reset` and `!override` (Compose 2.24, already needed since BUG-443), and keeps everything the services write on one volume, `aura-data`, mounted on `/data`, which belongs to the app in the image. `.github/workflows/production-install.yml` boots the documented install, runs the guide's checks, replaces every container and looks for what was made; `tests/test_production_install.py` checks the files without Docker (13 of its 15 first tests fail on the files before). An older install with data in `aura-uploads` or `aura-webhooks` has to copy it into the new volume.
+
+## BUG-669: Two processes that write the request trail break its hash chain and lose records, and UASR writes none
+- **Status:** fixed (PR #855)
+- **Found by:** the trail check of the same trial, 2026-12-24.
+- **Severity:** medium. The trail exists to show tampering, and a chain broken by its own writers cannot. The live gateway has one worker and is alone with its file, so its chain is not affected.
+- **Root cause:** `aurabackend/shared/audit_log.py` kept the hash of the last record in the memory of each process, so a second writer of the same day's file continued from its own last record. And no Compose file gave `uasr_service` an `AURA_AUDIT_DIR`, so UASR tried `/var/log/aura/audit`, which the app may not create, and dropped every record with a line in its log.
+- **Failure scenario:** four processes write 25 records each: 6 are lost and `verify_chain` reports the file as altered. Requests that reach UASR leave no trace at all.
+- **Fix:** each append locks the file and continues from the line that is last at that moment. Both Compose files give UASR the folder on the data volume. `tests/test_audit_log_several_writers.py` has several writers taking turns and at the same time, a folder that cannot be made, and a damaged last line.
+
+## BUG-670: On PostgreSQL no account can be registered, because 21 time columns refuse what the code writes
+- **Status:** fixed (PR #855)
+- **Found by:** the first request of the same trial, 2026-12-24: `POST /api/v1/auth/register` answered 500.
+- **Severity:** critical for the documented PostgreSQL install (nobody can sign in). The live site runs on SQLite and is not affected.
+- **Root cause:** the tables in `metadata_store/models.py` and `evolution/models.py` declare plain `DateTime` columns, and the code writes `datetime.now(timezone.utc)`. asyncpg refuses a time with a zone for a column without one ("can't subtract offset-naive and offset-aware datetimes"); SQLite drops the zone in silence, and all tests run on SQLite. BUG-356 fixed this for the scheduler and BUG-463 for UASR, each in its own file.
+- **Failure scenario:** the install starts, and the first person to sign up gets "Internal server error".
+- **Fix:** UASR's column type moved to `metadata_store/db.py` as `NaiveUTCDateTime`, and all four model files use it. Values are stored as before, so there is no migration. `tests/test_postgres_time_columns.py` puts a time with a zone through every time column of every table, as the PostgreSQL driver gets it, so a new table with the old type fails.
+
+## BUG-672: The self-hosted gateway runs four workers, and most questions about a running audit are answered "not found"
+- **Status:** fixed (PR #855)
+- **Found by:** the same trial, 2026-12-24.
+- **Severity:** high for the self-hosted install. The live gateway has one worker.
+- **Root cause:** running audits, streaming pipelines, live progress, collaboration rooms and sign-ins with an outside provider are kept in the gateway's memory. `docker-compose.prod.yml` started it with `--workers 4`, so a request reaches the worker that knows the audit one time in four: in the trial five of five audits ended in "job not found". It also built the gateway from the image without the causal packages, in which double ML and TMLE cannot run, and gave it 512 MB, of which 501 to 512 were in use.
+- **Failure scenario:** a user starts an audit and the progress page says it does not exist.
+- **Fix:** one worker, the causal image and a 2 GB limit, as on the live site. More than one gateway needs that state in Redis or the database first.
+
+## BUG-673: The Helm chart does not start with its default values
+- **Status:** open
+- **Found by:** loading the backend's settings with exactly what the chart gives a pod, 2026-12-24. The chart itself has not been run on a cluster, and no CI job renders it.
+- **Severity:** high for anyone who installs on Kubernetes; nobody is known to.
+- **Root cause:** `deploy/helm/aura/values.yaml` sets `ENVIRONMENT=production` but neither `AURA_AUDIT_ENABLED` nor `CORS_ALLOWED_ORIGINS`, so every backend pod refuses its settings (BUG-668, fault 1). The chart's README creates the secret without `SECRET_KEY`, which production requires. Also read and not run: the gateway has four workers in each of two pods (BUG-672), and the receipt keys, certificates and streaming output are on no volume while the root filesystem is read-only (BUG-630, BUG-637).
+- **Failure scenario:** `helm install` as documented, and all nine backend services restart for ever.
+- **Fix:** pending. The guide and the chart's README say so and name the settings that let the pods start (`audit.enabled=true`, `env.CORS_ALLOWED_ORIGINS`, `SECRET_KEY`). The rest needs a run on a cluster, which GitHub's runners can do with `kind`.

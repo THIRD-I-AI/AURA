@@ -16,8 +16,10 @@ Design choices
   record's stable fields). A verifier can replay the chain to detect any
   inserted, removed, or edited line.
 * **Daily rotation** keyed on UTC date — one file per day per service,
-  named ``audit-YYYYMMDD.jsonl``. Rotation is lock-free because
-  per-day filenames never collide with each other.
+  named ``audit-YYYYMMDD.jsonl``.
+* **Several writers, one chain**: a gateway with several workers, or several
+  services on one volume, append to the same file. Each append holds a lock on
+  the file and continues from the line that is last at that moment (BUG-669).
 * **Storage assumption**: the writer points at ``AURA_AUDIT_DIR`` (default
   ``/var/log/aura/audit``), which the Helm chart mounts as a
   ``ReadWriteOnce`` PVC. Mark the underlying StorageClass ``WORM`` (e.g.
@@ -41,7 +43,12 @@ import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
+
+try:
+    import fcntl
+except ImportError:  # Windows: development only, one process
+    fcntl = None
 
 logger = logging.getLogger("aura.shared.audit_log")
 
@@ -69,10 +76,8 @@ AUDIT_SERVICE_TAG = os.getenv("AURA_SERVICE_TAG", "aura")
 MAX_FIELD_BYTES = int(os.getenv("AURA_AUDIT_MAX_FIELD_BYTES", "16384"))
 
 
-# ── Single-process writer (one append at a time) ──────────────────────
-
 class _AuditWriter:
-    """Process-local append-only writer with hash chain + daily rotation."""
+    """Append-only writer with hash chain + daily rotation."""
 
     def __init__(self, base_dir: Path, service_tag: str) -> None:
         self._base_dir = base_dir
@@ -81,6 +86,7 @@ class _AuditWriter:
         self._current_day: Optional[str] = None
         self._current_path: Optional[Path] = None
         self._prev_hash: str = ""
+        self._end = 0  # the file's size after this writer's last record: a longer file has another writer's
         # BUG-118: a write that fails must not silently vanish from the
         # chain. Count it here and stamp the next successful record with
         # how many were dropped immediately before it, so a gap is
@@ -98,29 +104,25 @@ class _AuditWriter:
             return
         self._current_day = day
         self._current_path = self._path_for(day)
+        self._prev_hash, self._end = "", 0
         self._base_dir.mkdir(parents=True, exist_ok=True)
-        # Re-seed prev_hash from the last line of today's file (if it
-        # already exists from a previous process restart) so the chain
-        # survives crashes without resetting to "".
-        self._prev_hash = self._tail_hash(self._current_path)
 
     @staticmethod
-    def _tail_hash(path: Path) -> str:
-        if not path.exists():
+    def _tail_hash(fh: BinaryIO, size: int) -> str:
+        """The hash of the file's last record, read backwards: a day's file can be large."""
+        chunk = 8192
+        while True:
+            start = max(0, size - chunk)
+            fh.seek(start)
+            lines = fh.read(size - start).rstrip().rsplit(b"\n", 1)
+            if len(lines) == 2 or start == 0:
+                break
+            chunk *= 2
+        if not lines[-1]:
             return ""
         try:
-            # Files are line-oriented and small enough that reading the
-            # tail is fine; for huge logs swap for a backwards seek.
-            with path.open("rb") as fh:
-                last = b""
-                for line in fh:
-                    if line.strip():
-                        last = line
-                if not last:
-                    return ""
-                rec = json.loads(last)
-                return rec.get("record_hash", "")
-        except Exception as exc:
+            return json.loads(lines[-1]).get("record_hash", "")
+        except (ValueError, AttributeError) as exc:  # half a line, or a line that is no record
             logger.warning("audit log tail read failed (%s); chain reset", exc)
             return ""
 
@@ -132,34 +134,37 @@ class _AuditWriter:
         now = datetime.now(timezone.utc)
         truncated_payload = {k: _truncate(v) for k, v in payload.items()}
         with self._lock:
-            self._rotate_if_needed(now)
-            assert self._current_path is not None  # rotate sets it
-
-            # Stable fields hashed in defined order so the chain is
-            # reproducible by any verifier (don't rely on dict ordering).
-            stable_record = {
-                "ts": now.isoformat(),
-                "service": self._service_tag,
-                "kind": kind,
-                "payload": truncated_payload,
-                "prev_hash": self._prev_hash,
-            }
-            # Only add the key when non-zero so a clean run's hash format
-            # (and verify_chain's stable-field set) stays unchanged.
-            if self._dropped_since_last_success:
-                stable_record["gap_before"] = self._dropped_since_last_success
-            digest = hashlib.sha256(
-                json.dumps(stable_record, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ).hexdigest()
-            full_record = {**stable_record, "record_hash": digest}
-
             try:
-                with self._current_path.open("ab") as fh:
-                    fh.write(json.dumps(full_record, separators=(",", ":")).encode("utf-8"))
-                    fh.write(b"\n")
+                self._rotate_if_needed(now)
+                assert self._current_path is not None  # rotate sets it
+                with self._current_path.open("a+b") as fh:
+                    if fcntl is not None:
+                        fcntl.flock(fh, fcntl.LOCK_EX)  # until the file is closed
+                    size = fh.seek(0, os.SEEK_END)
+                    if size != self._end:
+                        self._prev_hash = self._tail_hash(fh, size)
+
+                    # Stable fields hashed in defined order so the chain is
+                    # reproducible by any verifier (don't rely on dict ordering).
+                    stable_record = {
+                        "ts": now.isoformat(),
+                        "service": self._service_tag,
+                        "kind": kind,
+                        "payload": truncated_payload,
+                        "prev_hash": self._prev_hash,
+                    }
+                    # Only add the key when non-zero so a clean run's hash format
+                    # (and verify_chain's stable-field set) stays unchanged.
+                    if self._dropped_since_last_success:
+                        stable_record["gap_before"] = self._dropped_since_last_success
+                    digest = hashlib.sha256(
+                        json.dumps(stable_record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    ).hexdigest()
+                    line = json.dumps({**stable_record, "record_hash": digest}, separators=(",", ":")).encode("utf-8")
+                    fh.write(line + b"\n")
                     fh.flush()
                     os.fsync(fh.fileno())
-                self._prev_hash = digest
+                    self._prev_hash, self._end = digest, size + len(line) + 1
                 self._dropped_since_last_success = 0
             except OSError as exc:
                 # An audit-write failure must NOT crash the request path,

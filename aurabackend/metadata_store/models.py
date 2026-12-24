@@ -3,10 +3,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from .db import Base
+from .db import Base, NaiveUTCDateTime
 
 
 class User(Base):
@@ -21,9 +21,9 @@ class User(Base):
     # org; data isolation is enforced on org_id derived from the JWT, never a
     # client header. Nullable for pre-migration rows (they fall back to id).
     org_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        NaiveUTCDateTime,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
@@ -37,7 +37,7 @@ class DataSource(Base):
     type: Mapped[str] = mapped_column(String(64))
     connection_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     details: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class Document(Base):
@@ -49,9 +49,9 @@ class Document(Base):
     tags: Mapped[List[str]] = mapped_column(JSON, default=list)
     source_type: Mapped[str] = mapped_column(String(64), default="schema")
     details: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        NaiveUTCDateTime,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
@@ -68,7 +68,7 @@ class DocumentEmbedding(Base):
     document_id: Mapped[str] = mapped_column(String(64), ForeignKey("documents.id", ondelete="CASCADE"))
     vector: Mapped[List[float]] = mapped_column(JSON)
     embedding_model: Mapped[str] = mapped_column(String(128), default="hash-projection")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
 
     document: Mapped[Document] = relationship("Document", back_populates="embedding")
 
@@ -111,9 +111,9 @@ class SchemaColumn(Base):
     sample_values: Mapped[List[Any]] = mapped_column(JSON, default=list)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     tags: Mapped[List[str]] = mapped_column(JSON, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        NaiveUTCDateTime,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
@@ -147,7 +147,7 @@ class DARInsight(Base):
     payload: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     run_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class DatasetProfile(Base):
@@ -169,9 +169,9 @@ class DatasetProfile(Base):
     profile: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     rows_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     columns_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        NaiveUTCDateTime,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
@@ -192,9 +192,9 @@ class SemanticModel(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     source: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     tags: Mapped[List[str]] = mapped_column(JSON, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        NaiveUTCDateTime,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
@@ -219,9 +219,9 @@ class SemanticField(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     aggregation: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     field_metadata: Mapped[Dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime,
+        NaiveUTCDateTime,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )

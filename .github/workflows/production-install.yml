@@ -1,0 +1,87 @@
+name: Production install
+
+# Boots what docs/DEPLOYMENT.md (option A1) tells people to run, from this checkout, and runs the
+# guide's own checks. Nothing ran it before, and it did not start (BUG-668). Not a required check:
+# it runs when a file that decides how the install starts changes, and weekly for the rest.
+on:
+  pull_request:
+    paths:
+      - docker-compose.yml
+      - docker-compose.prod.yml
+      - aurabackend/.env.prod.example
+      - aurabackend/Dockerfile
+      - aurabackend/requirements*.txt
+      - aurabackend/constraints.txt
+      - aurabackend/shared/config.py
+      - aurabackend/tests/smoke_postgres.py
+      - frontend/Dockerfile
+      - frontend/nginx.conf
+      - .github/workflows/production-install.yml
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-install-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMPOSE_FILE: docker-compose.yml:docker-compose.prod.yml
+  AURA_BASE: http://localhost:8000
+
+jobs:
+  boot:
+    name: Boot the documented install
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fill in the template
+        run: |
+          cp aurabackend/.env.prod.example .env
+          fill() { grep -q "^$1=" .env && sed -i "s|^$1=.*|$1=$2|" .env; }
+          fill DB_PASSWORD "$(openssl rand -hex 24)"
+          fill SECRET_KEY "$(openssl rand -hex 32)"
+          fill AURA_CREDENTIAL_ENCRYPTION_KEY "$(openssl rand -base64 32 | tr '+/' '-_')"
+          fill AURA_SIGNING_PRIVATE_KEY_HEX "$(openssl rand -hex 32)"
+          fill AURA_PII_TOKEN_KEY "$(openssl rand -hex 32)"
+
+      - name: Build and start
+        run: docker compose up -d --build --wait --wait-timeout 300
+
+      - name: The guide's checks
+        run: |
+          pip install -q requests
+          python aurabackend/tests/smoke_postgres.py --skip-chat --keep /tmp/made.json
+          curl -fsS http://localhost/ | grep -q '<div id="root"'
+          curl -fsS http://localhost/api/v1/counterfactual/demo/scenarios | grep -q scenario
+
+      - name: Replace every container and look for what was made
+        run: |
+          docker compose down
+          docker compose up -d --wait --wait-timeout 300
+          python aurabackend/tests/smoke_postgres.py --kept /tmp/made.json
+
+      - name: The request trail is written and unbroken
+        run: |
+          docker compose exec -T api_gateway python - <<'PY'
+          from pathlib import Path
+          from shared.audit_log import verify_chain
+          files = sorted(Path("/data/audit").glob("*.jsonl"))
+          assert files, "no request trail was written"
+          for f in files:
+              report = verify_chain(f)
+              print(f.name, report)
+              assert report["ok"] and not report["gaps"]
+          PY
+
+      - name: What the services say
+        if: failure()
+        run: |
+          docker compose ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}\t{{.ExitCode}}'
+          docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+          docker compose logs --no-color --tail 60

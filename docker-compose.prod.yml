@@ -31,10 +31,9 @@ x-backend-env: &backend-env
   METADATA_DATABASE_URL: postgresql+asyncpg://${DB_USER:-aura}:${DB_PASSWORD}@db:5432/${DB_NAME:-aura}
   SCHEDULER_DATABASE_URL: postgresql+asyncpg://${DB_USER:-aura}:${DB_PASSWORD}@db:5432/${DB_NAME:-aura}
   # api_gateway/persistence.py falls back to a per-pod SQLite file
-  # (data/gateway.db) when this is unset — with --workers 4 (and any future
-  # multi-replica deploy) that silently fragments query history, saved
-  # queries, and share tokens across pods. Point it at the same Postgres
-  # instance as the other stateful services.
+  # (data/gateway.db) when this is unset — inside the container, so an image
+  # update deletes query history, saved queries and share tokens. Point it at
+  # the same Postgres instance as the other stateful services.
   GATEWAY_DATABASE_URL: postgresql+asyncpg://${DB_USER:-aura}:${DB_PASSWORD}@db:5432/${DB_NAME:-aura}
   # Subsystem C — the durable audit ledger MUST be on Postgres in prod, not the
   # SQLite default: that's what makes its per-tenant hash chain multi-replica-safe
@@ -42,8 +41,25 @@ x-backend-env: &backend-env
   AURA_LEDGER_DATABASE_URL: postgresql+asyncpg://${DB_USER:-aura}:${DB_PASSWORD}@db:5432/${DB_NAME:-aura}
   AURA_JWT_ENABLED: "true"
   AURA_AUTH_MODE: password
+  # BUG-668: production does not start without the request trail, nor with a browser
+  # origin that is not https. Empty = same origin only, which is what the frontend
+  # container needs: it serves the app and passes /api on.
+  AURA_AUDIT_ENABLED: "true"
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
   SECRET_KEY: ${SECRET_KEY}
+  # Encrypts saved database passwords. Changing it makes them unreadable.
+  AURA_CREDENTIAL_ENCRYPTION_KEY: ${AURA_CREDENTIAL_ENCRYPTION_KEY}
+  # What the services write to disk, all of it on the aura-data volume. /data is a
+  # folder of the image and belongs to its user; a volume mounted over a folder the
+  # image does not have (/data/uploads, before BUG-668) belongs to root instead.
   AURA_UPLOADS_ROOT: /data/uploads
+  AURA_WEBHOOK_DIR: /data/webhooks
+  AURA_AUDIT_DIR: /data/audit
+  AURA_ARTIFACT_DIR: /data/artifacts
+  AURA_SIGNING_KEY_DIR: /data/keys
+  AURA_RECEIPT_KEY_DIR: /data/keys/receipts
+  AURA_STREAMING_OUTPUT_ROOT: /data/streaming_output
+  AURA_CHECKPOINT_DIR: /data/checkpoints
   AURA_SIGNING_PRIVATE_KEY_HEX: ${AURA_SIGNING_PRIVATE_KEY_HEX}
   AURA_PII_TOKEN_KEY: ${AURA_PII_TOKEN_KEY}
   GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -88,25 +104,47 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     ports:
-      - "80:80"
+      # Behind a TLS proxy on this machine: AURA_WEB_PORT=127.0.0.1:8080 in .env.
+      - "${AURA_WEB_PORT:-80}:80"
     depends_on:
       api_gateway:
         condition: service_healthy
     <<: *prod-common
 
   # ── Production overrides for backend services ─────────────────────────
+  # Compose adds this file's `volumes` to the base file's, which mount the source tree
+  # over the image. `!override` and `!reset` take that mount away; `volumes: []` did not.
+  # One gateway worker, as on the live site: running audits, streaming pipelines, live
+  # progress and collaboration rooms are in its memory. With four workers, five of five
+  # audits ended in "job not found" (BUG-672). The audit engine runs inside the gateway
+  # and needs the causal packages.
   api_gateway:
     <<: *prod-common
-    command: uvicorn api_gateway.main:app --host 0.0.0.0 --port 8000 --workers 4 --ws-max-size 1048576 --ws-max-queue 8
+    build:
+      target: causal-runtime
+    # From this machine only: the frontend passes /api on, or a TLS proxy on this
+    # machine does. Both add the visitor's address to X-Forwarded-For, and the flag
+    # below makes the rate limits count it instead of the proxy's, one for everybody.
+    # Whoever reaches the gateway directly can write any address there.
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          cpus: "0.25"
+          memory: 512M
+    command: uvicorn api_gateway.main:app --host 0.0.0.0 --port 8000 --workers 1 --ws-max-size 1048576 --ws-max-queue 8
     depends_on:
       db:
         condition: service_healthy
-    volumes:
-      - aura-uploads:/data/uploads
-      - aura-webhooks:/data/webhooks  # BUG-378: webhook subscriptions + inbound hooks
+    volumes: !override
+      - aura-data:/data
     environment:
       <<: *backend-env
-      AURA_WEBHOOK_DIR: /data/webhooks
+      AURA_TRUST_FORWARDED_FOR: "true"
       ORCHESTRATION_SERVICE_URL: http://orchestration_service:8006/v1/orchestrations/query
       AURA_CODEGEN_URL: http://code_generation_service:8001
       AURA_CONNECTORS_URL: http://connector_service:8002
@@ -122,19 +160,19 @@ services:
     ports: !reset []
     <<: *prod-common
     command: uvicorn code_generation_service.main:code_gen_app --host 0.0.0.0 --port 8001 --workers 2
-    volumes: []
+    volumes: !reset []
 
   connector_service:
     ports: !reset []
     <<: *prod-common
     command: uvicorn connectors.main:app --host 0.0.0.0 --port 8002 --workers 2
-    volumes: []
+    volumes: !reset []
 
   execution_sandbox:
     ports: !reset []
     <<: *prod-common
     command: uvicorn execution_sandbox_service.main:execution_app --host 0.0.0.0 --port 8003 --workers 2
-    volumes:
+    volumes: !override
       - scheduler_data:/app/data
 
   scheduler_service:
@@ -144,8 +182,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    volumes:
+    volumes: !override
       - scheduler_data:/app/data
+      - aura-data:/data
     environment:
       <<: *backend-env
       DATABASE_SERVICE_URL: http://connector_service:8002
@@ -154,13 +193,13 @@ services:
     ports: !reset []
     <<: *prod-common
     command: uvicorn insights_service.main:app --host 0.0.0.0 --port 8005 --workers 2
-    volumes: []
+    volumes: !reset []
 
   orchestration_service:
     ports: !reset []
     <<: *prod-common
     command: uvicorn orchestration_service.main:app --host 0.0.0.0 --port 8006 --workers 2
-    volumes: []
+    volumes: !reset []
 
   metadata_store:
     ports: !reset []
@@ -169,7 +208,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    volumes: []
+    volumes: !override
+      - aura-data:/data
     environment:
       <<: *backend-env
 
@@ -182,7 +222,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    volumes: []
+    volumes: !override
+      - aura-data:/data
     environment:
       <<: *backend-env
       # Distributed self-healing: shared state + fleet-wide repair admission.
@@ -192,6 +233,10 @@ services:
       UASR_REPAIR_BACKEND: distributed
       UASR_REDIS_URL: redis://redis:6379/0
       UASR_REPAIR_MAX_GLOBAL_CONCURRENT: "8"
+      # Written only when batches come from Kafka (UASR_KAFKA_SERVERS). DuckDB lets one
+      # process write a file, so with Kafka run one copy of this service.
+      UASR_DUCKDB_PATH: /data/state/uasr.duckdb
+      UASR_PARQUET_DIR: /data/uasr_parquet
 
   # ── Redis — UASR shared state + distributed repair admission ──────────
   redis:
@@ -211,6 +256,8 @@ services:
   # straight into production.
   causal_service:
     ports: !reset []
+    command: uvicorn causal_service.main:app --host 0.0.0.0 --port 8010
+    volumes: !reset []
   redpanda:
     ports: !reset []
   jaeger:
@@ -220,5 +267,4 @@ volumes:
   aura-redis:
   scheduler_data:
   aura-pgdata:
-  aura-uploads:
-  aura-webhooks:
+  aura-data:

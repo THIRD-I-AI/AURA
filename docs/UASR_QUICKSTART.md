@@ -133,11 +133,10 @@ any signed-in user could read for two months (BUG-189) with no logs to say wheth
 The first receipt key was created on **DATE-OF-FIRST-LIVE-KEY (to be filled in at the first live run)**; the key list
 shows each key's start date and status.
 
-**Keep the key directory.** The free-tier deployment keeps it on the data volume (`/data/keys/receipts`). The other
-deployment files (`docker-compose.prod.yml`, the Helm chart) do not set `AURA_RECEIPT_KEY_DIR` and give the UASR
-container no persistent volume: set it to a mounted directory before you issue receipts, or each redeploy creates a new
-key and your old receipts name a key the service no longer lists. Run one UASR replica, or share the directory; replicas
-with separate directories sign with separate keys.
+**Keep the key directory.** Both Compose deployments keep it on the data volume (`/data/keys/receipts`). The Helm chart
+does not set `AURA_RECEIPT_KEY_DIR` and gives the UASR container no persistent volume: set it to a mounted directory
+before you issue receipts, or each redeploy creates a new key and your old receipts name a key the service no longer
+lists. Run one UASR replica, or share the directory; replicas with separate directories sign with separate keys.
 
 ## What leaves your network
 

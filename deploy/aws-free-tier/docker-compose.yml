@@ -195,6 +195,10 @@ services:
       # Receipts (uasr/receipts.py): their signing keys live beside the other keys on the volume,
       # and every receipt is chained into the same audit ledger the gateway writes to.
       AURA_RECEIPT_KEY_DIR: /data/keys/receipts
+      # BUG-669: UASR keeps the same request trail as the gateway, in the same file.
+      # Without this it tried /var/log/aura, which the app's user may not create, and
+      # wrote no record.
+      AURA_AUDIT_DIR: /data/audit
       AURA_LEDGER_DATABASE_URL: sqlite+aiosqlite:////data/state/ledger.db
     volumes:
       - aura-data:/data

@@ -15,11 +15,10 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy.types import TypeDecorator
 
-from metadata_store.db import Base
+from metadata_store.db import Base, NaiveUTCDateTime
 
 # ────────────────────────────────────────────────────────────────────
 # Enums
@@ -75,26 +74,6 @@ class RecoveryMode(str, Enum):
 # ────────────────────────────────────────────────────────────────────
 # SQLAlchemy ORM — persisted in metadata DB
 # ────────────────────────────────────────────────────────────────────
-
-class NaiveUTCDateTime(TypeDecorator):
-    """A TIMESTAMP WITHOUT TIME ZONE column that also accepts aware datetimes.
-
-    BUG-463: the model defaults and the write paths use ``datetime.now(timezone.utc)``,
-    and asyncpg refuses an aware value for a naive column, so on the Postgres stack
-    every drift event and recovery record insert (and every approve/reject) failed.
-    Same fix as BUG-356 in the scheduler. Values are stored and read back as naive
-    UTC, as before, so there is no migration and readers (e.g. the approval reaper,
-    which compares against a naive now) are unchanged.
-    """
-
-    impl = DateTime
-    cache_ok = True
-
-    def process_bind_param(self, value, dialect):
-        if value is not None and value.tzinfo is not None:
-            value = value.astimezone(timezone.utc).replace(tzinfo=None)
-        return value
-
 
 class DriftEvent(Base):
     """One detected drift event."""
