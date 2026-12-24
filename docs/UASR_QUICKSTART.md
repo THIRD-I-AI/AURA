@@ -50,7 +50,7 @@ Sending data:
 | A repair the batch proves (rename, retype, unit change) | **nothing changes**: the rows it would touch are held as sent, with the repair returned as a proposal (`applied: False`) | **applied**, returned as `applied: True` with its proof |
 | A fault nothing proves | the rows involved, or the whole batch, held with the reason | held with the reason |
 | Repeated ids, null spike | alert; rows pass untouched | alert; rows pass untouched |
-| A shim an operator approved earlier | **not applied**: rows come back as sent, so the drift it answers is held again and files a proposal for review on every batch (BUG-633): run such a source in `auto_heal_proven` | applied, as before |
+| A repair a person approved earlier | **not applied**: rows come back as sent, so the fault it answers is held on every batch (nobody is asked again): run such a source in `auto_heal_proven` | applied to every batch, until one arrives that is right without it: that batch passes as sent and the repair ends, with an alert of type `repair_ended` |
 | After a repair | n/a | a canary watches it on later batches and **rolls it back** if they contradict it. A rolled-back repair is blocked for an hour (6 hours, then 24, if it is rolled back again within a week); after that it is applied again only if a later batch proves it again |
 
 Start in `quarantine_only`: read what UASR would do for a week, then switch a source to `auto_heal_proven`. In

@@ -21,7 +21,8 @@ vi.mock('../services/api', () => ({
   healingService: {
     pending: vi.fn().mockResolvedValue([
       { id: 'rec-1', drift_event_id: 'drift-9', source_id: 'orders.customer_id', status: 'pending',
-        diagnosis: 'schema rename drift', generation_method: 'template', validation_passed: true },
+        diagnosis: 'schema rename drift', generation_method: 'template', validation_passed: true,
+        effect: "Renames 'cust' to 'customer_id'.", changes_data: true, shim_code: 'def transform(rows): ...' },
     ]),
     approve: vi.fn().mockResolvedValue({ status: 'ok' }),
     reject: vi.fn().mockResolvedValue({ status: 'ok' }),

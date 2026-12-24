@@ -27,7 +27,7 @@ import numpy as np
 from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent, Severity
 from agents.params import ActuatorAgentParams
 from uasr.drift_detector import _NO_DISTRIBUTION, DriftDetector
-from uasr.models import ColumnDistribution, DiagnosisResult, DriftType, ShimResult
+from uasr.models import NO_CHANGE, ColumnDistribution, DiagnosisResult, DriftType, ShimResult
 
 logger = logging.getLogger("uasr.actuator")
 
@@ -90,7 +90,8 @@ class SynthesisActuatorAgent(BaseAgent):
             escalation_reason = self._location_shift_reason(drift_vector)
             if escalation_reason:
                 generation_method = "escalation"
-                shim_code = self._escalation_shim(diagnosis, escalation_reason)
+                shim_code = self._escalation_shim(
+                    diagnosis, _no_repair(f"the shift in {_columns(drift_vector['affected_columns'])}"), escalation_reason)
         if shim_code and not escalation_reason:
             # ADR-002 phase 2a: none of these templates is proven on the data. Dropping a
             # new column, casting a failed value to None, defaulting a removed column to
@@ -171,28 +172,24 @@ class SynthesisActuatorAgent(BaseAgent):
             old_types = drift_vector.get("old_types", {})
             new_types = drift_vector.get("new_types", {})
 
-            cast_lines = []
-            for col in old_types:
-                old_t = old_types[col]
-                new_t = new_types.get(col, old_t)
-                if old_t != new_t:
-                    cast_lines.append(
-                        f'        if {col!r} in row:\n'
-                        f'            try:\n'
-                        f'                row[{col!r}] = {_python_cast(old_t)}(row[{col!r}])\n'
-                        f'            except (ValueError, TypeError):\n'
-                        f'                row[{col!r}] = None  # Could not cast, set to None'
-                    )
-
-            if not cast_lines:
+            casts = {col: _python_cast(old_t) for col, old_t in old_types.items()
+                     if new_types.get(col, old_t) != old_t}
+            if not casts:
                 return None
 
-            body = "\n".join(cast_lines)
+            body = "\n".join(
+                f'        if {col!r} in row:\n'
+                f'            try:\n'
+                f'                row[{col!r}] = _to_{to}(row[{col!r}])\n'
+                f'            except (ValueError, TypeError):\n'
+                f'                row[{col!r}] = None'
+                for col, to in casts.items()
+            )
+            effect = "Turns " + _and_list([f"'{col}' into {_CAST_WORDS[to]}" for col, to in sorted(casts.items())]) + (
+                ". A value that cannot be converted without loss becomes empty.")
             return (
-                '"""UASR Shim - Type Cast Recovery\n'
-                'Converts changed column types back to expected types.\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
+                _header("Type Cast Recovery", effect, diagnosis)
+                + "\n".join(_CASTS[to] for to in sorted(set(casts.values()))) + '\n\n'
                 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Apply type-cast recovery to each row."""\n'
                 '    result = []\n'
@@ -211,11 +208,9 @@ class SynthesisActuatorAgent(BaseAgent):
                 for col in removed
             )
             return (
-                '"""UASR Shim - Missing Column Recovery\n'
-                'Adds default values for columns removed from upstream.\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
-                'def transform(rows: list[dict]) -> list[dict]:\n'
+                _header("Missing Column Recovery",
+                        f"Adds the missing {_columns(removed)} to every row, empty.", diagnosis)
+                + 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Restore missing columns with NULL defaults."""\n'
                 '    result = []\n'
                 '    for row in rows:\n'
@@ -227,11 +222,8 @@ class SynthesisActuatorAgent(BaseAgent):
         if added and not removed:
             keep_cols_str = ", ".join(f'{c!r}' for c in added)
             return (
-                '"""UASR Shim - Column Filter\n'
-                'Strips unexpected new columns to maintain schema compatibility.\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
-                f'_NEW_COLUMNS = [{keep_cols_str}]\n\n'
+                _header("Column Filter", f"Removes the new {_columns(added)} from every row.", diagnosis)
+                + f'_NEW_COLUMNS = [{keep_cols_str}]\n\n'
                 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Remove newly added columns not in the expected schema."""\n'
                 '    result = []\n'
@@ -241,16 +233,20 @@ class SynthesisActuatorAgent(BaseAgent):
                 '    return result\n'
             )
 
-        if added and removed and len(added) == len(removed):
-            # Likely a rename
-            rename_map = dict(zip(added, removed))
-            map_str = ", ".join(f'{k!r}: {v!r}' for k, v in rename_map.items())
+        if added and removed and len(added) + len(removed) > 2:
+            # BUG-655: the names do not say which belongs to which. The two lists were paired by
+            # position, and they come from sets, so the pairs changed from one start to the next.
+            return self._escalation_shim(
+                diagnosis, _no_repair(f"the missing {_columns(removed)}: the new {_columns(added)} may stand in for them, "
+                                      "but the values do not prove which for which"),
+                "columns were replaced and cannot be paired for sure")
+
+        if added and removed:
             return (
-                '"""UASR Shim - Column Rename Mapping\n'
-                'Maps renamed columns back to their original names.\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
-                f'_RENAME_MAP = {{{map_str}}}\n\n'
+                _header("Column Rename Mapping",
+                        f"Renames '{added[0]}' to '{removed[0]}'. The values do not prove that they are the same column.",
+                        diagnosis)
+                + f'_RENAME_MAP = {{{added[0]!r}: {removed[0]!r}}}\n\n'
                 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Rename new column names back to expected names."""\n'
                 '    result = []\n'
@@ -305,13 +301,13 @@ class SynthesisActuatorAgent(BaseAgent):
                 f'            row[{col!r}] = row[{col!r}] / {factor!r}'
                 for col, factor in rescale_ops.items()
             )
-            factors_repr = ", ".join(f"{c}:x{f:g}" for c, f in rescale_ops.items())
+            steps = _and_list([f"divides '{c}' by {f:g}" if f >= 1 else f"multiplies '{c}' by {1 / f:g}"
+                               for c, f in sorted(rescale_ops.items())])
             return (
-                '"""UASR Shim - Unit Rescale (value-level heal)\n'
-                f'Corrects systematic unit-scale error ({_doc_safe(factors_repr)}).\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
-                'def transform(rows: list[dict]) -> list[dict]:\n'
+                _header("Unit Rescale (value-level heal)",
+                        steps[0].upper() + steps[1:] + ". The factor is a guess from the average of one batch: "
+                        "check it with whoever sends the data.", diagnosis)
+                + 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Divide mis-scaled columns back to baseline units."""\n'
                 '    result = []\n'
                 '    for row in rows:\n'
@@ -320,36 +316,34 @@ class SynthesisActuatorAgent(BaseAgent):
                 '    return result\n'
             )
 
+        bounds: Dict[str, tuple] = {}
         if max_kl > zeta * 5:
             # Severe - clip each drifted column to its own baseline mean +/-
             # 3*std. Per-column (not one global pair) so a column with a
             # tight baseline isn't clipped to a wide neighbour's range.
             # A missing/zero baseline_std means we can't derive a safe band
-            # for that column -- fall back to a wide no-op range instead of
-            # collapsing every value in it to a single point.
-            bounds: Dict[str, tuple] = {}
+            # for that column, so it is left alone.
             for col in affected:
                 cs = col_stats.get(col) or {}
                 bmean = cs.get("baseline_mean")
                 bstd = cs.get("baseline_std")
-                if bmean is None or not bstd:
-                    bounds[col] = (-1e9, 1e9)
-                else:
+                if bmean is not None and bstd:
                     bounds[col] = (bmean - 3 * bstd, bmean + 3 * bstd)
 
+        if bounds:
             clip_lines = "\n".join(
                 f'        if {col!r} in row and isinstance(row[{col!r}], (int, float)):\n'
                 f'            _lo, _hi = _CLIP_BOUNDS[{col!r}]\n'
                 f'            row[{col!r}] = max(min(row[{col!r}], _hi), _lo)'
-                for col in affected
+                for col in bounds
             )
             bounds_repr = ", ".join(f'{c!r}: ({lo!r}, {hi!r})' for c, (lo, hi) in bounds.items())
             return (
-                '"""UASR Shim - Outlier Clipping\n'
-                'Clips extreme values to baseline mean +/- 3*std, per column.\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
-                f'_CLIP_BOUNDS = {{{bounds_repr}}}\n\n'
+                _header("Outlier Clipping",
+                        "Cuts off extreme values: " + _and_list([
+                            f"'{c}' never goes below {lo:.6g} or above {hi:.6g}" for c, (lo, hi) in sorted(bounds.items())])
+                        + ". A value outside becomes the limit.", diagnosis)
+                + f'_CLIP_BOUNDS = {{{bounds_repr}}}\n\n'
                 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Clip outlier values to each column\'s baseline range."""\n'
                 '    result = []\n'
@@ -361,22 +355,19 @@ class SynthesisActuatorAgent(BaseAgent):
         elif drift_vector.get("detector") == "wasserstein_martingale":
             # A martingale alarm fired but neither the rescale heal above nor
             # the severe-clip branch found a fix (no col_stats-derived rescale
-            # factor, and max_kl is always 0 for this detector so the clip
-            # branch above never triggers either). A no-op pass-through shim
+            # factor, and max_kl is always 0 for this detector so there are no
+            # bounds to clip to either). A no-op pass-through shim
             # here would auto-deploy as "fixed" while the real drift the
             # martingale caught goes untouched (see BUG-033) -- return None so
             # _run falls through to LLM generation instead of committing a
             # vacuous template.
             return None
         else:
-            # Mild - just log and pass through
+            # Mild, or no column with a spread to clip to - just log and pass through
             cols_str = ", ".join(f'{c!r}' for c in affected)
             return (
-                '"""UASR Shim - Drift Monitor (pass-through)\n'
-                'Logs statistical drift metrics without modifying data.\n'
-                f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-                '"""\n\n'
-                '_logger = logging.getLogger("uasr.shim.monitor")\n'
+                _header("Drift Monitor (pass-through)", _no_repair(f"the shift in {_columns(affected)}"), diagnosis)
+                + '_logger = logging.getLogger("uasr.shim.monitor")\n'
                 f'_DRIFT_COLUMNS = [{cols_str}]\n\n'
                 'def transform(rows: list[dict]) -> list[dict]:\n'
                 '    """Log drift metrics and pass data through unchanged."""\n'
@@ -415,21 +406,22 @@ class SynthesisActuatorAgent(BaseAgent):
                 )
         return None
 
-    def _escalation_shim(self, diagnosis: DiagnosisResult, reason: str) -> str:
+    def _escalation_shim(self, diagnosis: DiagnosisResult, effect: str, reason: str) -> str:
         """No-op audit shim for drift routed to human approval (see _run).
 
-        Does not transform data. A human approves or rejects via
-        POST /uasr/recovery/{id}/approve|reject after reviewing `reason`.
+        Does not transform data, so there is nothing to approve: a human reads `effect`
+        and `reason` and dismisses it via POST /uasr/recovery/{id}/reject.
         """
         return (
             '"""UASR Shim - Escalated (no auto-transform)\n'
+            f'Effect: {_doc_safe(effect)}\n'
             f'Reason: {_doc_safe(reason)}\n'
             f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
-            'Held for human approval -- see GET /uasr/recovery/pending.\n'
+            'Held for a person -- see GET /uasr/recovery/pending.\n'
             '"""\n\n'
             '_logger = logging.getLogger("uasr.shim.escalated")\n\n'
             'def transform(rows: list[dict]) -> list[dict]:\n'
-            '    """No-op: awaiting human approval, does not modify data."""\n'
+            '    """No-op: does not modify data."""\n'
             f'    _logger.warning({reason!r})\n'
             '    return rows\n'
         )
@@ -446,6 +438,7 @@ class SynthesisActuatorAgent(BaseAgent):
         """Last-resort: generate a pass-through shim that logs the issue."""
         return textwrap.dedent(f'''\
             """UASR Shim — Fallback (pass-through with logging)
+            Effect: {_no_repair("this kind of change")}
             Could not generate a specific fix for: {_doc_safe(diagnosis.root_cause)}
             Manual intervention may be required.
             """
@@ -479,9 +472,61 @@ def _doc_safe(text: Any) -> str:
     return " ".join(str(text).replace("\\", "/").replace('"', "'").split())
 
 
+def _header(title: str, effect: str, diagnosis: DiagnosisResult) -> str:
+    """The shim's docstring, with the line that ``models.shim_effect`` reads back."""
+    return (
+        f'"""UASR Shim - {title}\n'
+        f'Effect: {_doc_safe(effect)}\n'
+        f'Generated for drift: {_doc_safe(diagnosis.root_cause)}\n'
+        '"""\n\n'
+    )
+
+
+def _no_repair(what: str) -> str:
+    return f"{NO_CHANGE}: AURA has no repair for {what}. Fix the data at its source, or register it as the new baseline if it is right."
+
+
+def _and_list(parts: List[str]) -> str:
+    return " and ".join(filter(None, (", ".join(parts[:-1]), *parts[-1:])))
+
+
+def _columns(names: List[str]) -> str:
+    return ("column " if len(names) == 1 else "columns ") + _and_list([f"'{n}'" for n in sorted(names)])
+
+
 def _template_name(shim_code: str) -> str:
     first = shim_code.split("\n", 1)[0]
     return first.replace('"""UASR Shim - ', "").replace('"""UASR Shim — ', "").strip() or "generated"
+
+
+# BUG-654: the plain constructors lose data in silence: bool("false") is True, int(6.7) is 6, str(None) is "None".
+_CASTS = {
+    "bool": '''def _to_bool(value):
+    known = {"true": True, "1": True, "false": False, "0": False}
+    text = str(value).strip().lower()
+    if text not in known:
+        raise ValueError(value)
+    return known[text]
+''',
+    "float": '''def _to_float(value):
+    number = float(value)
+    if not abs(number) < float("inf"):
+        raise ValueError(value)
+    return number
+''',
+    "int": '''def _to_int(value):
+    if isinstance(value, bool):
+        return int(value)
+    whole, _, fraction = str(value).strip().partition(".")
+    if fraction.strip("0"):
+        raise ValueError(value)
+    return int(whole)
+''',
+    "str": '''def _to_str(value):
+    return None if value is None else str(value)
+''',
+}
+_CAST_WORDS = {"bool": "true or false", "float": "a number", "int": "a whole number", "str": "text"}
 
 
 def _python_cast(dtype: str) -> str:

@@ -51,6 +51,7 @@ from .models import (
     RecoveryMode,
     RecoveryStatus,
     ShimResult,
+    StandingRepairs,
     set_transformed_rows,
 )
 from .reflector_agent import DiagnosticReflectorAgent
@@ -1808,6 +1809,47 @@ class RecoveryLoop:
                 break
             applied += 1
         return rows, applied, len(shims)
+
+    def fits_baseline(self, batch: BatchPayload) -> bool:
+        """Whether /uasr/heal would find ``batch`` right. Leaves no trace in the detector's state."""
+        found = self._detector.detect(batch, record_state=False)
+        return not found.drift_detected and self.unexplained_shift(found, batch) is None
+
+    def _standing_verdict(self, sent: BatchPayload, repaired: BatchPayload) -> str:
+        """The version of a batch to go on with: ``repaired``, ``sent``, or ``ended`` (as sent, for good)."""
+        if repaired.rows == sent.rows or not self.fits_baseline(sent):
+            return "repaired"
+        if not self.fits_baseline(repaired):
+            return "ended"
+        # Too few rows to tell the two apart: the one nearer to the baseline.
+        distance = self._detector.baseline_distance
+        return "repaired" if distance(sent.source_id, repaired) <= distance(sent.source_id, sent) else "sent"
+
+    async def apply_standing_shims(self, batch: BatchPayload) -> StandingRepairs:
+        """Run the repairs a person approved for this source on ``batch``, in place.
+
+        BUG-657: they ran on every batch for ever, so once the vendor had fixed a doubled feed every right
+        amount was halved. A batch that is right as sent and wrong after them shows that the source no longer
+        needs them: they end, and the batch goes on as sent."""
+        source_id = batch.source_id
+        shims = list(self.get_deployed_shims(source_id))
+        if not shims:
+            return StandingRepairs()
+        sent = batch.model_copy(deep=True)  # a shim may change its input in place
+        rows, applied, _ = await self.apply_shims_counted_async(source_id, batch.rows)
+        done = StandingRepairs(due=len(shims), applied=applied)
+        if isinstance(rows, list) and len(rows) == len(sent.rows):
+            set_transformed_rows(batch, rows)
+            verdict = await asyncio.to_thread(self._standing_verdict, sent, batch)
+            if verdict == "repaired":
+                return done
+            done = StandingRepairs(ended=shims if verdict == "ended" else [])
+            if done.ended:
+                self.set_deployed_shims(source_id, [])
+        else:
+            done.wrong_rows = rows
+        batch.rows, batch.columns, batch.schema_snapshot = sent.rows, sent.columns, sent.schema_snapshot
+        return done
 
     async def apply_new_shim_async(
         self, source_id: str, shim_code: str, rows: List[Dict[str, Any]],

@@ -8,17 +8,12 @@ import { Panel } from '@/components/ui-kit/panel';
 import { Button } from '@/components/ui-kit/button';
 import { EmptyState } from '@/components/ui-kit/empty-state';
 import { cn } from '@/lib/cn';
-import { healingService } from '../../services/api';
-import { testResult } from '../healing';
-
-type Recovery = {
-  id: string; drift_event_id: string; source_id: string | null;
-  diagnosis: string | null;
-  validation_passed: boolean | null; post_kl_divergence: number | null;
-};
+import { healingService, type PendingRecovery } from '../../services/api';
+import { decisionQuestion, testResult } from '../healing';
+import { RepairDetails } from '../RepairDetails';
 
 export default function HealingQueuePanel() {
-  const [pending, setPending] = useState<Recovery[] | null>(null);
+  const [pending, setPending] = useState<PendingRecovery[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // BUG-253: an approved repair changes every later batch, so it takes a second, explicit click.
@@ -26,8 +21,7 @@ export default function HealingQueuePanel() {
 
   const load = useCallback(async () => {
     try {
-      const res = await healingService.pending();
-      setPending(res as Recovery[]);
+      setPending(await healingService.pending());
       setError(null);
     } catch {
       setError('Could not load the healing queue.');
@@ -57,7 +51,7 @@ export default function HealingQueuePanel() {
     <div className="flex flex-col gap-3.5" data-testid="wb-healing-panel">
       <div className="flex items-center gap-3">
         <span className="font-mono text-2xs text-text-tertiary">
-          {pending === null && !error ? 'loading…' : `${count} repair${count === 1 ? '' : 's'} waiting for a decision`}
+          {pending === null && !error ? 'loading…' : `${count} waiting for a decision`}
         </span>
         <div className="flex-1" />
         <Button variant="outline" size="sm" onClick={load}>
@@ -79,27 +73,32 @@ export default function HealingQueuePanel() {
           <div key={r.id} className={cn('flex flex-col gap-2 px-4 py-2.5', i > 0 && 'border-t border-border')}>
             <div className="flex items-center gap-2.5">
               <span className="size-1.5 shrink-0 bg-warn" />
-              <span className="text-sm font-semibold text-card-foreground">{r.source_id || r.drift_event_id}</span>
+              <span className="text-sm font-semibold text-card-foreground wrap-anywhere">{r.source_id || r.drift_event_id}</span>
             </div>
             {r.diagnosis && <div className="text-xs leading-snug text-text-secondary">{r.diagnosis}</div>}
-            <div className="font-mono text-2xs text-text-tertiary">
-              {testResult(r.validation_passed)}
-              {typeof r.post_kl_divergence === 'number' && ` · shift score after the repair ${r.post_kl_divergence.toFixed(2)}`}
-            </div>
+            <div className="text-xs text-text-primary"><RepairDetails {...r} /></div>
+            {r.changes_data && (
+              <div className="font-mono text-2xs text-text-tertiary">
+                {testResult(r.validation_passed)}
+                {typeof r.post_kl_divergence === 'number' && ` · shift score after the repair ${r.post_kl_divergence.toFixed(2)}`}
+              </div>
+            )}
             {armed?.id === r.id ? (
               <div className="flex flex-wrap items-center gap-2" role="group" aria-label={`Confirm ${armed.kind === 'approve' ? 'approval' : 'rejection'} of ${r.source_id || r.drift_event_id}`}>
                 <span className="text-xs text-text-secondary">
-                  {armed.kind === 'approve' ? 'Run this repair on every new batch from this source?' : 'Drop this repair and leave the data as it is?'}
+                  {decisionQuestion(armed.kind === 'approve', r.changes_data)}
                 </span>
                 <Button size="xs" variant={armed.kind === 'approve' ? 'default' : 'destructive'} onClick={() => act(r.id, armed.kind)} disabled={busy === r.id}>
-                  {armed.kind === 'approve' ? 'Confirm approve' : 'Confirm reject'}
+                  {armed.kind === 'approve' ? 'Confirm approve' : r.changes_data ? 'Confirm reject' : 'Confirm dismiss'}
                 </Button>
                 <Button variant="ghost" size="xs" onClick={() => setArmed(null)}>Cancel</Button>
               </div>
             ) : (
               <div className="flex gap-2">
-                <Button size="xs" onClick={() => setArmed({ id: r.id, kind: 'approve' })} disabled={busy === r.id}>Approve</Button>
-                <Button variant="outline" size="xs" className="text-danger" onClick={() => setArmed({ id: r.id, kind: 'reject' })} disabled={busy === r.id}>Reject</Button>
+                {r.changes_data && <Button size="xs" onClick={() => setArmed({ id: r.id, kind: 'approve' })} disabled={busy === r.id}>Approve</Button>}
+                <Button variant="outline" size="xs" className={cn(r.changes_data && 'text-danger')} onClick={() => setArmed({ id: r.id, kind: 'reject' })} disabled={busy === r.id}>
+                  {r.changes_data ? 'Reject' : 'Dismiss'}
+                </Button>
               </div>
             )}
           </div>
