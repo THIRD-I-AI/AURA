@@ -79,6 +79,9 @@ def gateway(tmp_path, monkeypatch):
         monkeypatch.setattr(module, "_engine", None)
         monkeypatch.setattr(module, "_session_factory", None)
     monkeypatch.setattr(persistence, "_schema_initialized", False)
+    # A pool that another test file opened belongs to that file's event loop.
+    monkeypatch.setattr(queries, "_pg_pool_registry", {})
+    monkeypatch.setattr(queries, "_pg_pool_lru", [])
     reset_storage_backend()
     app = FastAPI()
     app.include_router(connections.router)
@@ -86,6 +89,7 @@ def gateway(tmp_path, monkeypatch):
     register_exception_handlers(app)
     with TestClient(app) as client:  # one event loop for all requests; this app has no lifespan to start
         yield client
+        client.portal.call(queries.close_all_pg_pools)
         client.portal.call(persistence.close_database)
         if metadata_db._engine is not None:
             client.portal.call(metadata_db._engine.dispose)
