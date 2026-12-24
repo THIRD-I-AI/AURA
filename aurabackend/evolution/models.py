@@ -11,10 +11,10 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from metadata_store.db import Base
+from metadata_store.db import Base, NaiveUTCDateTime
 
 
 class ImprovementStatus(str, Enum):
@@ -50,9 +50,9 @@ class ExecutionPattern(Base):
     success_count: Mapped[int] = mapped_column(Integer, default=1)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
     avg_duration_ms: Mapped[float] = mapped_column(Float, default=0.0)
-    last_used_at: Mapped[datetime] = mapped_column(DateTime,
+    last_used_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime,
                                                     default=lambda: datetime.now(timezone.utc))
-    created_at: Mapped[datetime] = mapped_column(DateTime,
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime,
                                                   default=lambda: datetime.now(timezone.utc))
 
 
@@ -72,9 +72,9 @@ class ImprovementProposal(Base):
                                          default=ImprovementStatus.PROPOSED.value, index=True)
     confidence_score: Mapped[float] = mapped_column(Float, default=0.0)
     test_results: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime,
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime,
                                                   default=lambda: datetime.now(timezone.utc))
-    deployed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    deployed_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
 
 
 class SystemEvolutionLog(Base):
@@ -90,7 +90,7 @@ class SystemEvolutionLog(Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     outcome: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime,
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime,
                                                   default=lambda: datetime.now(timezone.utc))
 
 
@@ -110,5 +110,5 @@ class AgentFeedback(Base):
     duration_ms: Mapped[float] = mapped_column(Float, default=0.0)
     user_rating: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # 1-5
     correction: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # user correction
-    created_at: Mapped[datetime] = mapped_column(DateTime,
+    created_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime,
                                                   default=lambda: datetime.now(timezone.utc))

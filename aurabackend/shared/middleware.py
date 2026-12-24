@@ -87,7 +87,8 @@ class AuditLogMiddleware(BaseHTTPMiddleware):
     (token issue/exchange) are kept since TRAIGA wants identity events.
     """
 
-    _SKIP = {"/health", "/healthz", "/ready", "/metrics"}
+    # /uasr/metrics: the gateway asks UASR for it every five seconds, 2.4 GB of trail in a year.
+    _SKIP = {"/health", "/healthz", "/ready", "/metrics", "/uasr/metrics"}
 
     async def dispatch(self, request: Request, call_next: Callable):
         try:

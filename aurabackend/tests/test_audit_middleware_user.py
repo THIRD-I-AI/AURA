@@ -1,4 +1,6 @@
 """BUG-206: the audit trail must record who made the request."""
+import inspect
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -38,6 +40,21 @@ def test_unauthenticated_request_is_audited_with_no_user(monkeypatch):
     resp = TestClient(app).get("/api/v1/things")
     assert resp.status_code == 401
     assert [c["user"] for c in calls] == [""]
+
+
+def test_what_the_gateway_asks_uasr_every_five_seconds_is_not_recorded(monkeypatch):
+    """BUG-669: once UASR kept a trail, this poll alone would have filled it with 17,280 lines a day."""
+    from api_gateway import main as gateway
+    from uasr import service
+
+    app, calls = _app(monkeypatch)
+    polled = "/uasr/metrics"
+    assert polled in inspect.getsource(gateway._uasr_metrics_poller)
+    assert polled in {route.path for route in service.app.routes}
+    client = TestClient(app)
+    client.get(polled)
+    client.post("/uasr/heal")
+    assert [c["path"] for c in calls] == ["/uasr/heal"]
 
 
 def test_the_audit_write_does_not_run_on_the_event_loop(monkeypatch):

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import timezone
 from pathlib import Path
 from typing import AsyncGenerator
 
-from sqlalchemy import text
+from sqlalchemy import DateTime, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.types import TypeDecorator
 
 
 def _default_sqlite_path() -> str:
@@ -22,6 +24,27 @@ ECHO_SQL = os.getenv("METADATA_SQL_ECHO", "false").lower() == "true"
 
 class Base(DeclarativeBase):
     pass
+
+
+class NaiveUTCDateTime(TypeDecorator):
+    """A TIMESTAMP WITHOUT TIME ZONE column that also accepts aware datetimes.
+
+    BUG-463: the model defaults and the write paths use ``datetime.now(timezone.utc)``,
+    and asyncpg refuses an aware value for a naive column, so on the Postgres stack
+    every drift event and recovery record insert (and every approve/reject) failed.
+    BUG-670: so did registering an account, for the tables in ``metadata_store``.
+    Same fix as BUG-356 in the scheduler. Values are stored and read back as naive
+    UTC, as before, so there is no migration and readers (e.g. the approval reaper,
+    which compares against a naive now) are unchanged.
+    """
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None and value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
 
 
 _engine: AsyncEngine | None = None
