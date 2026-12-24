@@ -6290,3 +6290,54 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** a copy is called `<connection>__<table>.parquet`, and every character outside `A-Z a-z 0-9 _ . -` became `_`: "Order Items" and "Order_Items" were one file, and all names without a Latin letter were `x`. Two connections may have had the same name. On the server `Orders` and `orders` are two files, but DuckDB compares table names without capitals, so the second one loaded replaced the first.
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
+
+## BUG-698: A clean load is held because its UUIDs, object ids, phone numbers or exact times look different
+- **Status:** fixed
+- **Found by:** clean loads of 117 kinds of ordinary columns, sent through a pipeline's own heal step, 2026-12-24 (11,232 made-up tables in all; `aurabackend/tests/test_clean_real_tables_bug698.py` is the short form). `aurabackend/uasr/drift_detector.py`.
+- **Severity:** high (a held load does not arrive)
+- **Root cause:** BUG-698 to BUG-703 together: before, 68 of the 117 kinds raised an alarm on clean loads, 49 were held in full at least once, and 36 of those also after a first load of 300 rows or more. This one is about formats. A value's format was its letters and digits with equal neighbours merged. A hexadecimal id then has as many formats as its letters and digits alternate; ids made in one go differ in a few places only, so a first load showed at most three formats and the next one had others. A time lost the trailing zeros of its fraction (`10:00:00.5`). And one row in the new load with a format the first load did not happen to have (a phone extension, `1.4.0-rc1`) was enough to hold all of it.
+- **Failure scenario:** a table has a `timestamp` column with microseconds, which text writes with five digits when the sixth is a zero. Of the made-up tables whose first load had 300 rows, half had one of their next three loads held in full: "Value format changed in columns: created_at".
+- **Fix:** where letters and digits alternate three times or more, chance decides, and the run counts as "mixed"; a UUID is one format; a time has one format with and without a fraction and at any offset. New formats are a finding only when there are more of them than chance explains (1e-6). Formats stored with an older baseline are read the same way. After the fixes 116 of the 117 kinds raise nothing; the last one is described in BUG-702.
+
+## BUG-699: A number that counts a table's rows is held for growing
+- **Status:** fixed; two limits remain, see below
+- **Found by:** clean loads of 117 kinds of ordinary columns, sent through a pipeline's own heal step, 2026-12-24. `aurabackend/uasr/drift_detector.py`, `aurabackend/pipeline/heal.py`.
+- **Severity:** high
+- **Root cause:** BUG-573 recognises an id by its values, from 20 values on when they count up and from 100 on when they have gaps. After a smaller first load it was a measurement, and the next load's ids lay past its range. So was every id that arrives as text: a text column, PostgreSQL's `numeric`, DuckDB's HUGEINT and wide DECIMAL. An id that names rows of another, growing table (`customer_id`, `parent_id`) repeats, which no id was allowed to do. And the baseline of a large first load is one page of 2,000 rows, too few of 200,000 to show that a number counts them.
+- **Failure scenario:** a shop starts with 15 orders, ids 1 to 15. The second load brings 16 to 600 and is held in full, and so is every later one. With account numbers kept as text this happens at any size.
+- **Fix:** whole numbers are read as numbers when they arrive as text too. A counter is recognised by the equal pairs a measurement would show. An id may repeat when its name, type, declared key or a leading zero says that it names rows and new values keep coming; it may grow by 100,000 ids at their average distance, or by 10 million after a first load under 100 rows. A pipeline looks at all rows of a large first load itself and tells UASR which columns count them (`metadata.counters`).
+- **Limits:** an id multiplied by ten is not found while the result is one the column could grow to. A whole number with wide gaps and no telling name stays a measurement once the first load has 100 rows (BUG-576): declare it in `key_columns`.
+
+## BUG-700: "No repeat so far" is taken as proof that a column never repeats
+- **Status:** fixed
+- **Found by:** clean loads of 117 kinds of ordinary columns, sent through a pipeline's own heal step, 2026-12-24. `aurabackend/uasr/drift_detector.py`.
+- **Severity:** medium (an alert that is not true; the rows arrive)
+- **Root cause:** a text column without a repeat in the first load became an id, and a repeat, a missing value or two equal rows in a later load were exact proof of a fault. Among 40 customer codes, addresses, barcodes, prices or times of day there is rarely a repeat; among 600 there always is.
+- **Failure scenario:** the first load has 40 orders of 40 customers. The next has 560 orders, and 26 of them repeat a customer. UASR reports repeated ids, and the run is marked DEGRADED.
+- **Fix:** the baseline records whether it proves uniqueness (`unique`), which only a counter does. For any other id a repeat has to be more frequent than the first load explains, and a missing value is tested as in every column.
+
+## BUG-701: What a load brings of its own is held as a change: its file name, its month, its date as a number
+- **Status:** fixed; running totals remain, see below
+- **Found by:** clean loads of 117 kinds of ordinary columns, sent through a pipeline's own heal step, 2026-12-24. `aurabackend/uasr/drift_detector.py`, `aurabackend/uasr/recovery_loop.py`.
+- **Severity:** high
+- **Root cause:** a load's own label (`orders_2026-01-05.csv`, `2026-Q1`, `March`) is new every time, and a year, a month, `20260105` or the seconds since 1970 move on with every load. They were compared with the first load's as labels or measurements.
+- **Failure scenario:** a nightly load has a column `source_file`. Every load after the first is held in full.
+- **Fix:** a column of such numbers records the range of possible ones (`expected_range`), and a load inside it is compared like a date, not at all; with one value outside, the column is a measurement again, whose unit faults are found and repaired. Labels that differ only in their numbers, months or weekdays count as one where a load brings a new one.
+- **Limit:** a running total (a meter, an account balance) looks like a measurement and is still held once it has moved on.
+
+## BUG-702: One NaN, one infinity or one very long number fails every load of a table
+- **Status:** fixed; one case remains, see below
+- **Found by:** clean loads of 117 kinds of ordinary columns, sent through a pipeline's own heal step, 2026-12-24, and 780 odd tables made at random. `aurabackend/uasr/drift_detector.py`, `aurabackend/uasr/service.py`, `aurabackend/uasr/actuator_agent.py`.
+- **Severity:** high
+- **Root cause:** a mean and a histogram over NaN or infinity are no numbers, which ended in "ValueError: 'list' argument must have no negative elements"; and the web framework refuses to write such a value into the answer ("Out of range float values are not JSON compliant"). A whole number no float can hold ended in an OverflowError.
+- **Failure scenario:** a `double precision` column has one NaN, which PostgreSQL allows and pandas writes for a missing value. UASR answers 500, and the pipeline's run fails with nothing written, every time.
+- **Fix:** NaN is a missing value. Infinities, and the largest floats, which some systems write for "missing", are counted separately and left out of mean and histogram. The answer gives the caller's rows back in the JSON they came in.
+- **Limit:** an infinity in a later load is still a change when the first load had none (BUG-579). After a very small first load that can be a false alarm; it is the one kind of the 117 that still raises one.
+
+## BUG-703: One value of another kind changes the kind of the whole column
+- **Status:** fixed
+- **Found by:** clean loads of 117 kinds of ordinary columns, sent through a pipeline's own heal step, 2026-12-24. `aurabackend/uasr/drift_detector.py`.
+- **Severity:** medium
+- **Root cause:** a column was one of numbers only if every value was one. One `N/A` or `12345-6789` among 600 numbers written as text turned the load's column into labels; and a load of sizes that happened to have no `XL`, only `38` and `40`, turned labels into numbers. Both read as a change of the whole column.
+- **Failure scenario:** a sensor writes `N/A` once in 100 readings. The first load of 15 rows has none; the second is held in full.
+- **Fix:** a load is read the way its baseline was: against numbers, the few values that are none are left out while chance explains how many there are (1e-6); against labels, numbers are labels.

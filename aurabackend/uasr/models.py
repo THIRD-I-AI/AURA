@@ -219,6 +219,14 @@ class ColumnDistribution(BaseModel):
     # but cannot be told apart from a wide integer measure by its values alone, so
     # a value far past the baseline's range (a x10**n unit bug) still alarms.
     value_bound: Optional[float] = None
+    # BUG-700: whether the baseline proves that an identifier never repeats (it counts
+    # up), rather than merely showing no repeat among its rows. None on a baseline
+    # recorded before this field.
+    unique: Optional[bool] = None
+    # BUG-701: for a year, a month or a moment in time kept as a number: the values it
+    # can take. They move from load to load, so a batch inside the range is compared
+    # like a date, not at all; one value outside it is judged as a measurement's.
+    expected_range: Optional[List[float]] = None
     # BUG-575: the most decimal places any value of a numeric column has (170.3 -> 1),
     # when the column is recorded to a fixed precision; None when its values carry a
     # float's full digits (more than _RECORDED_DECIMALS), which pins nothing down. A

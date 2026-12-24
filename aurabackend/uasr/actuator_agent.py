@@ -26,7 +26,7 @@ import numpy as np
 
 from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent, Severity
 from agents.params import ActuatorAgentParams
-from uasr.drift_detector import _NO_DISTRIBUTION, DriftDetector
+from uasr.drift_detector import _NO_DISTRIBUTION, DriftDetector, _missing
 from uasr.models import NO_CHANGE, ColumnDistribution, DiagnosisResult, DriftType, ShimResult
 
 logger = logging.getLogger("uasr.actuator")
@@ -574,7 +574,7 @@ def _is_number(v: Any) -> bool:
     if isinstance(v, bool):
         return False
     if isinstance(v, int):
-        return True
+        return abs(v) <= sys.float_info.max
     return isinstance(v, float) and math.isfinite(v)
 
 
@@ -639,11 +639,11 @@ def location_shift(values: List[Any], dist: Optional[ColumnDistribution]) -> Opt
     # string ("112.50") counts as the number it is.
     try:
         arr = np.asarray(values, dtype=float)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if arr.ndim != 1 or not np.isfinite(arr).all():
+    if arr.ndim != 1:
         return None
-    return DriftDetector._rank_shift(arr.tolist(), dist)
+    return DriftDetector._rank_shift(arr[np.isfinite(arr)].tolist(), dist)
 
 
 def _fits_baseline(values: List[float], dist: ColumnDistribution) -> Tuple[float, bool]:
@@ -690,7 +690,7 @@ def prove_cast_values(values: List[Any], dist: Optional[ColumnDistribution]) -> 
     if _baseline_range(dist) is not None:
         try:
             arr = np.asarray(values, dtype=float)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False, "the cast values are not numeric, but the baseline column is"
         inside, ok = _fits_baseline(arr.tolist(), dist)
         if ok:
@@ -755,7 +755,7 @@ def prove_renames(
     fits >= 90%. Returns ``({new: (old, proof)}, reasons)``, one reason per removed
     column left unpaired. A new column left unpaired is simply a new column.
     """
-    values = {a: [r.get(a) for r in rows if r.get(a) is not None] for a in added}
+    values = {a: [v for r in rows if not _missing(v := r.get(a))] for a in added}
     matches: Dict[str, Dict[str, Dict[str, Any]]] = {a: {} for a in added}
     close: Dict[str, set] = {a: set() for a in added}
     for a in added:
@@ -824,13 +824,13 @@ def _exact_float(s: str) -> Optional[float]:
 def cast_losslessly(value: Any, target: str) -> Tuple[bool, Any]:
     """Cast ``value`` back to ``target`` only if the cast round-trips exactly (ADR-002).
 
-    Returns ``(True, cast_value)`` or ``(False, None)``. None stays None: a missing
-    value is the null-rate check's business, not a cast. Text with more than one
+    Returns ``(True, cast_value)`` or ``(False, None)``. A missing value (None, NaN)
+    stays as it is: that is the null-rate check's business, not a cast. Text with more than one
     reading ("yes" or "1" for a bool, "007" or "+5" for an int) does not round-trip,
     so it is never cast.
     """
-    if value is None:
-        return True, None
+    if _missing(value):
+        return True, value
     if target == "int":
         if _is_number(value) and isinstance(value, int):
             return True, value

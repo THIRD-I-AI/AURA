@@ -32,6 +32,27 @@
 
 LLM-written fixes are never applied automatically. They can be proposed in the log.
 
+## Columns whose values move on
+
+Comparing a load with the first one means something only where both draw from the same values.
+Three kinds of column do not, and a clean load must not be held for it (BUG-573, BUG-698..703):
+
+- **Identifiers.** Whole numbers, also as text, without a repeat where a measurement would show
+  one; whole numbers that a declared key, a type, a name (`customer_id`) or a leading zero says are
+  ids; text in a stable format with digits (`ORD-0001234`, a UUID). Still a finding: a new format, a
+  value far past any the column can grow to, a missing value or a repeat. The last two are exact
+  only where the first load proves that the column counts up. "No repeat so far" proves nothing.
+- **Dates and moments**, also as whole numbers: `20260105`, `202601`, seconds or milliseconds since
+  1970, and a year, quarter, month, week, day or hour with that word in its name. While every value
+  is a possible one they are not compared; one that is not, and the column is a measurement again.
+- **Labels of a load's own**, such as `orders_2026-01-05.csv`, `2026-Q1` or `March`: labels that
+  differ only in their numbers, months or weekdays count as one where a load brings a new one.
+
+What this cannot do: a running total (a meter, an account balance) looks like a measurement and is
+held once it has moved on. An id multiplied by ten is not found while the result is one the column
+could grow to. A whole number with wide gaps and no telling name stays a measurement once the first
+load has 100 rows (BUG-576); declare it in `key_columns`.
+
 ## Safety net
 
 Every applied fix goes through these four steps.
