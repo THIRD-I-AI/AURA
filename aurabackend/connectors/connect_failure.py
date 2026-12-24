@@ -62,5 +62,6 @@ def why_connect_failed(exc: BaseException, *, encrypted: bool) -> str:
         return _PLAIN_ONLY if encrypted else "What answers at this address is not a PostgreSQL server."
     if isinstance(exc, ConnectionError):
         return _HUNG_UP
-    code = getattr(exc, "sqlstate", None) or next(iter(exc.args), None)
-    return _BY_CODE.get(str(code), UNKNOWN)
+    # MySQL's own number first: its driver gives an SQL state too since PyMySQL 1.2, a vaguer one ("HY000" for most).
+    codes = str(next(iter(exc.args), None)), str(getattr(exc, "sqlstate", None))
+    return next((_BY_CODE[code] for code in codes if code in _BY_CODE), UNKNOWN)
