@@ -129,8 +129,10 @@ async def test_mysql_starts_encryption_before_the_login_when_the_server_offers_i
     async def offering(logins, reader, writer):
         await _mysql(logins, reader, writer, offers=_MYSQL_SSL)
 
-    [request] = await _logins_seen(offering, _connection("mysql"), {"tls_mode": "require"})
-    assert b"alice" not in request and len(request) == 4 + 32  # the short packet that asks to go on in TLS
+    [sent] = await _logins_seen(offering, _connection("mysql"), {"tls_mode": "require"})
+    asks_for_tls, after_it = sent[:4 + 32], sent[4 + 32:]  # one read may return both
+    assert asks_for_tls[:4] == b"\x20\x00\x00\x01" and after_it[:2] in (b"", b"\x16\x03")
+    assert b"alice" not in sent
 
 
 @pytest.mark.asyncio
