@@ -109,8 +109,9 @@ test.describe('workbench grids get their own columns (BUG-639)', () => {
   });
 });
 
-/* Runs in the page: text under WCAG AA contrast (4.5:1, or 3:1 from 24 px) on what its ancestors paint behind it. */
-function paleText(): string[] {
+/* Runs in the page: text under 11 px, or under WCAG AA contrast (4.5:1, or 3:1 from 24 px) on what its ancestors
+   paint behind it. */
+function hardToRead(): string[] {
   const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
   const rgba = (color: string): number[] => {
     context.clearRect(0, 0, 1, 1);
@@ -130,31 +131,48 @@ function paleText(): string[] {
     return color[3] === 1 ? color.slice(0, 3) : over(color, background(element.parentElement));
   };
 
-  const pale: string[] = [];
+  const found: string[] = [];
   const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (texts.nextNode()) {
     const text = texts.currentNode.textContent!.trim();
     const element = texts.currentNode.parentElement!;
     if (!text || !element.checkVisibility() || element.closest('svg, :disabled, [aria-hidden="true"], [role="img"]')) continue;
     const { color, fontSize } = getComputedStyle(element);
+    if (parseFloat(fontSize) < 11) found.push(`${fontSize} "${text.slice(0, 40)}"`);
     const ground = background(element);
     const [lighter, darker] = [luminance(over(rgba(color), ground)), luminance(ground)].sort((a, b) => b - a);
     const ratio = (lighter + 0.05) / (darker + 0.05);
-    if (ratio < (parseFloat(fontSize) >= 24 ? 3 : 4.5)) pale.push(`${ratio.toFixed(2)}:1 "${text.slice(0, 40)}"`);
+    if (ratio < (parseFloat(fontSize) >= 24 ? 3 : 4.5)) found.push(`${ratio.toFixed(2)}:1 "${text.slice(0, 40)}"`);
   }
-  return pale;
+  return found;
 }
 
-test.describe('text stands out from its background (BUG-640)', () => {
+test.describe('classes do what they say (BUG-641)', () => {
+  test('text-base is a size, and a form label follows its own classes', async ({ page }) => {
+    await page.goto('/login');
+    const drawn = await page.evaluate(() => {
+      const box = document.body.appendChild(document.createElement('div'));
+      box.style.fontSize = '30px';
+      box.innerHTML = '<p class="text-base">x</p><label class="flex text-base">x</label><p class="text-2xl">x</p>';
+      return [...box.children].map((element) => {
+        const { fontSize, display, textTransform } = getComputedStyle(element);
+        return `${fontSize} ${display} ${textTransform}`;
+      });
+    });
+    expect(drawn).toEqual(['14px block none', '14px flex none', '22px block none']);
+  });
+});
+
+test.describe('text is large enough and stands out from its background (BUG-640)', () => {
   test.use({ reducedMotion: 'reduce' });
 
   for (const theme of ['light', 'dark']) {
     test(`on every screen in the ${theme} theme`, async ({ page }) => {
       await page.addInitScript((value) => window.localStorage.setItem('aura-theme', value), theme);
-      const pale: Record<string, string[]> = {};
+      const problems: Record<string, string[]> = {};
       const look = async (screen: string) => {
-        const found = await page.evaluate(paleText);
-        if (found.length > 0) pale[screen] = found;
+        const found = await page.evaluate(hardToRead);
+        if (found.length > 0) problems[screen] = found;
       };
 
       for (const path of ['/', '/login', '/signup', '/audit/new', '/verify/unknown']) {
@@ -176,7 +194,7 @@ test.describe('text stands out from its background (BUG-640)', () => {
         await look(`workbench: ${await views.nth(i).innerText()}`);
       }
 
-      expect(pale).toEqual({});
+      expect(problems).toEqual({});
     });
   }
 });

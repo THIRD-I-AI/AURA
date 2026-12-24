@@ -47,10 +47,10 @@ export function UploadStep({ file, columns, previewRows, types, uploading, error
         }}
         className={cn(
           'my-4 py-7 px-5 text-center cursor-pointer border-[1.5px] border-dashed rounded-none transition-[border-color,background-color] duration-150 ease-out',
-          dragOver ? 'border-signal bg-signal/10' : 'border-border bg-[var(--card-bg)]',
+          dragOver ? 'border-primary bg-primary/10' : 'border-border bg-[var(--card-bg)]',
         )}
       >
-        <div aria-hidden="true" className="text-2xl mb-2 text-signal">↑</div>
+        <div aria-hidden="true" className="text-2xl mb-2 text-primary">↑</div>
         {file ? (
           <p className="m-0 font-semibold">{file.name}</p>
         ) : (

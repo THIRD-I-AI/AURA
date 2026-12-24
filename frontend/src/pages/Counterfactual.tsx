@@ -181,7 +181,7 @@ export default function Counterfactual() {
         onChange={e => setQueryText(e.target.value)}
         spellCheck={false}
         aria-label="Counterfactual query (JSON)"
-        className="h-72 w-full resize-y rounded-none border border-border bg-card p-3 font-mono text-xs text-card-foreground focus:border-signal focus:outline-none"
+        className="h-72 w-full resize-y rounded-none border border-border bg-card p-3 font-mono text-xs text-card-foreground focus:border-primary focus:outline-none"
       />
 
       <div className="flex items-center gap-3">
@@ -209,7 +209,7 @@ export default function Counterfactual() {
               href={pdfUrl}
               downloadAs={`counterfactual-${recordHash.slice(0, 12)}.pdf`}
               data-testid="download-pdf"
-              className="text-info underline underline-offset-2 hover:text-signal"
+              className="text-info underline underline-offset-2 hover:text-primary"
             >
               ↓ Download PDF report
             </AuthenticatedLink>
@@ -218,7 +218,7 @@ export default function Counterfactual() {
             <AuthenticatedLink
               href={replayUrl}
               data-testid="open-replay-json"
-              className="text-info underline underline-offset-2 hover:text-signal"
+              className="text-info underline underline-offset-2 hover:text-primary"
             >
               ⤴ Open persisted artifact (JSON)
             </AuthenticatedLink>
@@ -227,7 +227,7 @@ export default function Counterfactual() {
             <AuthenticatedLink
               href={verifyUrl}
               data-testid="verify-signature"
-              className="text-info underline underline-offset-2 hover:text-signal"
+              className="text-info underline underline-offset-2 hover:text-primary"
             >
               ✓ Verify ED25519 signature
             </AuthenticatedLink>

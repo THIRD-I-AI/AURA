@@ -120,7 +120,7 @@ export default function AskAuraPanel() {
                     </div>
                   )}
                   {m.sql && (
-                    <pre className="overflow-x-auto whitespace-pre-wrap border border-border bg-secondary px-2.5 py-2 font-mono text-xs text-signal">{m.sql}</pre>
+                    <pre className="overflow-x-auto whitespace-pre-wrap border border-border bg-secondary px-2.5 py-2 font-mono text-xs text-card-foreground">{m.sql}</pre>
                   )}
                   {m.chartSpec && m.chartSpec.type !== 'table' && m.data && m.data.length > 0 && (
                     <RechartsVisualization data={m.data} chartSpec={m.chartSpec} height={280} />

@@ -64,7 +64,7 @@
      so every existing className written against the documented short names
      was silently a no-op utility (no matching CSS rule at all, not even a
      specificity loss) until these aliases existed. */
-  --color-base: var(--bg-base);
+  --background-color-base: var(--bg-base); /* not --color-base: that turns `text-base` into a colour (BUG-641) */
   --color-surface: var(--bg-surface);
   --color-surface-2: var(--bg-surface-2);
   --color-sunken: var(--bg-sunken);

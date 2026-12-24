@@ -48,9 +48,9 @@
   display: flex; align-items: center; gap: 10px;
   padding: 13px 16px; border-bottom: 1px solid var(--hair);
 }
-.aw .aw-panel-title { font-size: 13.5px; font-weight: 600; }
+.aw .aw-panel-title { font-size: var(--font-base); font-weight: 600; }
 .aw .aw-chip {
-  font: 500 9.5px 'JetBrains Mono', monospace; border-radius: 0; padding: 2px 8px;
+  font: 500 var(--font-2xs) var(--font-mono); border-radius: 0; padding: 2px 8px;
 }
 .aw .aw-pill-accent { color: var(--accent); background: var(--accent-dim); }
 .aw .aw-pill-outline { color: var(--text3); border: 1px solid var(--border); }
@@ -77,16 +77,16 @@
   background-size: 800px 100%; animation: awshimmer 1.1s linear infinite;
 }
 .aw .aw-nav-item {
-  padding: 7px 12px; font-size: 12.5px; border-radius: 0; cursor: pointer;
+  padding: 7px 12px; font-size: var(--font-sm); border-radius: 0; cursor: pointer;
   display: flex; justify-content: space-between; align-items: center;
 }
 .aw .aw-nav-item:hover { background: var(--raised); }
 .aw .aw-nav-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .aw .aw-table-head {
-  font: 600 9.5px 'JetBrains Mono', monospace; color: var(--text3);
+  font: 600 var(--font-2xs) var(--font-mono); color: var(--text3);
   letter-spacing: .05em; background: var(--raised);
 }
-.aw .aw-cell { padding: 7px 12px; font: 400 11px 'JetBrains Mono', monospace; }
+.aw .aw-cell { padding: 7px 12px; font: 400 var(--font-2xs) var(--font-mono); }
 
 /* ────────────────────────────────────────────────────────────────────
    Visual elevation + responsive shell.
@@ -129,7 +129,7 @@
   .aw-burger {
     display: grid; place-items: center; cursor: pointer; flex: none;
     width: 34px; height: 30px; border: 1px solid var(--border); border-radius: 0;
-    color: var(--text2); background: var(--surface); font-size: 15px; line-height: 1;
+    color: var(--text2); background: var(--surface); font-size: var(--font-md); line-height: 1;
   }
   .aw .aw-burger:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .aw-nav {

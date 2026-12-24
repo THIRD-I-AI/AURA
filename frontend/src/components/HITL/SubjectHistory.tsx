@@ -8,7 +8,7 @@ import { Button } from '@/components/ui-kit/button';
 import { financialAuditService, type SubjectHistory as SubjectHistoryData } from '../../services/api';
 
 const INPUT =
-  'w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-signal focus:outline-none';
+  'w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-primary focus:outline-none';
 
 function shortHash(h: string | null): string {
   return h ? `${h.slice(0, 12)}…` : '—';
@@ -99,7 +99,7 @@ export function SubjectHistory() {
                         <a
                           href={`/certificate/${encodeURIComponent(a.cert_hash)}`}
                           title={a.cert_hash}
-                          className="!text-signal underline underline-offset-2"
+                          className="!text-primary underline underline-offset-2"
                         >
                           {shortHash(a.cert_hash)}
                         </a>

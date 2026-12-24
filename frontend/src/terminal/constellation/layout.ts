@@ -59,7 +59,7 @@ export function computeConstellationLayout(
     .force('charge', forceManyBody().strength(-340))
     .force('link', forceLink(simLinks).id((d) => (d as SimNode).id).distance(130))
     .force('center', forceCenter(0, 0))
-    .force('collide', forceCollide(52))
+    .force('collide', forceCollide(62)) // a label is up to 120 px wide
     .stop()
     .tick(320); // settle synchronously — deterministic, no async loop
 

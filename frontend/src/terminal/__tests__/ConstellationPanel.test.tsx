@@ -17,7 +17,6 @@ vi.mock('@xyflow/react', () => ({
   },
   ReactFlowProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   Background: () => null,
-  MiniMap: () => null,
   Controls: () => null,
   Handle: () => null,
   Position: { Top: 'top', Bottom: 'bottom' },

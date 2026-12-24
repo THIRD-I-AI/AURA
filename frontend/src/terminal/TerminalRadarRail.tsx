@@ -12,8 +12,9 @@ import { SystemRadar, useSystemPulse } from '../components/radar';
  * renders synchronously) never evaluates the pulse hook.
  */
 export default function TerminalRadarRail() {
-  const [open, setOpen] = useState(true);
-  const model = useSystemPulse(10000, open); // pause polling while collapsed
+  // Closed at first: open, it covers the panel below it. The line stays true meanwhile, on a slower poll.
+  const [open, setOpen] = useState(false);
+  const model = useSystemPulse(open ? 10_000 : 60_000);
   const down = model.services.filter((s) => s.up === false).length;
   const drifting = model.sources.filter((s) => s.severity !== 'none').length;
 
@@ -22,6 +23,7 @@ export default function TerminalRadarRail() {
       <button
         className="terminal-radar-toggle"
         onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
         title={open ? 'Collapse system radar' : 'Expand system radar'}
       >
         <span
@@ -37,9 +39,9 @@ export default function TerminalRadarRail() {
         />
         <span className="terminal-radar-label">SYSTEM RADAR</span>
         <span className="terminal-radar-meta">
-          {model.services.length}·{model.sources.length}
-          {down > 0 ? ` · ${down}↓` : ''}
-          {drifting > 0 ? ` · ${drifting}⚠` : ''}
+          {model.gatewayUp === null ? 'checking' : model.gatewayUp ? `${model.services.length} services` : 'offline'}
+          {down > 0 ? ` · ${down} down` : ''}
+          {drifting > 0 ? ` · ${drifting} drifting` : ''}
         </span>
         <span className="terminal-radar-caret">{open ? '▾' : '▸'}</span>
       </button>

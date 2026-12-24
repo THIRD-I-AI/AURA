@@ -11,7 +11,7 @@
                     honest state (gatewayUp=false, empty sources) and never
                     throws into the render tree
      • honest     — unknown health is null (awaiting), never a fake green */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ROOT_BASE_URL, healingService, streamingService } from '../../services/api';
 import type { SystemRadarModel, RadarSource, Severity } from './types';
 
@@ -27,17 +27,16 @@ function severityFrom(kl: number | null, validationPassed: boolean | null): Seve
   return 'low';
 }
 
-export function useSystemPulse(intervalMs = 10000, enabled = true): SystemRadarModel {
+export function useSystemPulse(intervalMs = 10000): SystemRadarModel {
   const [model, setModel] = useState<SystemRadarModel>(EMPTY);
-  const inFlight = useRef(false);
 
   useEffect(() => {
-    if (!enabled) return;
     let alive = true;
+    let inFlight = false; // per interval: a pulse of the last one must not make this one wait a full turn
 
     const pulse = async () => {
-      if (!alive || inFlight.current) return;
-      inFlight.current = true;
+      if (!alive || inFlight) return;
+      inFlight = true;
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 8000);
       try {
@@ -97,7 +96,7 @@ export function useSystemPulse(intervalMs = 10000, enabled = true): SystemRadarM
         if (alive) setModel({ core: 'AURA', gatewayUp, services, sources });
       } finally {
         clearTimeout(timer);
-        inFlight.current = false;
+        inFlight = false;
       }
     };
 
@@ -106,7 +105,7 @@ export function useSystemPulse(intervalMs = 10000, enabled = true): SystemRadarM
     const onVis = () => { if (document.visibilityState === 'visible') pulse(); };
     document.addEventListener('visibilitychange', onVis);
     return () => { alive = false; clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
-  }, [intervalMs, enabled]);
+  }, [intervalMs]);
 
   return model;
 }

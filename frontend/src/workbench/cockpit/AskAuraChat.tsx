@@ -127,26 +127,26 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
   return (
     <div className="aw-panel flex flex-col" data-testid="wb-chat">
       <div className="aw-panel-head" style={{ padding: '14px 18px' }}>
-        <div className="text-[14px] font-semibold">Ask AURA</div>
+        <div className="text-base font-semibold">Ask AURA</div>
         <div className="aw-chip aw-pill-outline">generator ⇄ critic</div>
         <div className="aw-chip aw-pill-accent">DPC cross-check</div>
         <div className="flex-1" />
-        <div className="text-[11px] text-[var(--text3)]">DuckDB lake</div>
+        <div className="text-2xs text-[var(--text3)]">DuckDB lake</div>
       </div>
       <div className="py-4 px-[18px] flex flex-col gap-3.5 max-h-[560px] overflow-y-auto">
         {messages.length === 0 && !thinking && (
-          <div className="text-[12.5px] text-[var(--text3)] leading-[1.7] py-2.5 px-0">
+          <div className="text-sm text-[var(--text3)] leading-[1.7] py-2.5 px-0">
             No conversation yet. Ask about your loaded datasets — the commander generates SQL,
             executes it in the sandbox, and streams the verified answer here.
           </div>
         )}
         {messages.map((m, i) => (
           <div key={i} className="flex flex-col gap-2.5 animate-[awup_.25s_ease]">
-            <div className="self-end max-w-[70%] bg-[var(--raised)] border border-[var(--border)] rounded-[10px_10px_3px_10px] py-[9px] px-3.5 text-[13px]">{m.q}</div>
-            {m.sql && <div className="aw-mono bg-[var(--sunken)] border border-[var(--hair)] rounded-none py-3 px-3.5 text-[11.5px] leading-[1.65] text-[var(--text2)] whitespace-pre-wrap">{m.sql}</div>}
-            {m.critic && <div className="text-[11px] text-[var(--text3)]">{m.critic}</div>}
+            <div className="self-end max-w-[70%] bg-[var(--raised)] border border-[var(--border)] rounded-[10px_10px_3px_10px] py-[9px] px-3.5 text-sm">{m.q}</div>
+            {m.sql && <div className="aw-mono bg-[var(--sunken)] border border-[var(--hair)] rounded-none py-3 px-3.5 text-xs leading-[1.65] text-[var(--text2)] whitespace-pre-wrap">{m.sql}</div>}
+            {m.critic && <div className="text-2xs text-[var(--text3)]">{m.critic}</div>}
             {m.verification?.status === 'mismatch' && (
-              <div className="aw-mono border border-[var(--warn)] bg-[var(--sunken)] rounded-none py-2.5 px-3.5 text-[11.5px] leading-[1.5] text-[var(--warn)]">
+              <div className="aw-mono border border-[var(--warn)] bg-[var(--sunken)] rounded-none py-2.5 px-3.5 text-xs leading-[1.5] text-[var(--warn)]">
                 ⚠ DPC cross-check disagreed with this answer{m.verification.reason ? `: ${m.verification.reason}` : ''}
               </div>
             )}
@@ -155,18 +155,18 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
             )}
             {m.columns && m.rows && (
               <div className="border border-[var(--hair)] rounded-none overflow-hidden">
-                <div className="flex bg-[var(--raised)]">{m.columns.map((c) => <div key={c} className="aw-mono flex-1 py-[7px] px-3.5 text-[10px] font-semibold text-[var(--text3)] tracking-[0.06em]">{c}</div>)}</div>
-                {m.rows.map((r, ri) => <div key={ri} className="flex border-t border-[var(--hair)]">{r.map((cell, ci) => <div key={ci} className="aw-mono flex-1 py-[7px] px-3.5 text-[11.5px]">{cell}</div>)}</div>)}
+                <div className="flex bg-[var(--raised)]">{m.columns.map((c) => <div key={c} className="aw-mono flex-1 py-[7px] px-3.5 text-2xs font-semibold text-[var(--text3)] tracking-[0.06em]">{c}</div>)}</div>
+                {m.rows.map((r, ri) => <div key={ri} className="flex border-t border-[var(--hair)]">{r.map((cell, ci) => <div key={ci} className="aw-mono flex-1 py-[7px] px-3.5 text-xs">{cell}</div>)}</div>)}
               </div>
             )}
-            {m.answer && <div className="text-[13px] leading-[1.55]">{m.answer}</div>}
+            {m.answer && <div className="text-sm leading-[1.55]">{m.answer}</div>}
           </div>
         ))}
-        {thinking && <div className="aw-mono flex items-center gap-2.5 text-[11px] font-medium text-[var(--text3)]"><span className="aw-spinner" />{thinking}</div>}
+        {thinking && <div className="aw-mono flex items-center gap-2.5 text-2xs font-medium text-[var(--text3)]"><span className="aw-spinner" />{thinking}</div>}
       </div>
       <div className="pt-3 px-[18px] pb-4 border-t border-[var(--hair)] flex gap-2">
-        <input ref={chatInput} aria-label="Ask AURA" onKeyDown={(e) => e.key === 'Enter' && ask()} placeholder="Ask anything about your data — SQL is generated, checked, and signed" className="aw-input flex-1 py-2.5 px-3.5 text-[13px]" />
-        <button onClick={ask} disabled={thinking !== null} aria-busy={thinking !== null} className="aw-btn-accent text-[12.5px] py-2.5 px-[18px] disabled:opacity-50 disabled:pointer-events-none">Ask</button>
+        <input ref={chatInput} aria-label="Ask AURA" onKeyDown={(e) => e.key === 'Enter' && ask()} placeholder="Ask anything about your data — SQL is generated, checked, and signed" className="aw-input flex-1 py-2.5 px-3.5 text-sm" />
+        <button onClick={ask} disabled={thinking !== null} aria-busy={thinking !== null} className="aw-btn-accent text-sm py-2.5 px-[18px] disabled:opacity-50 disabled:pointer-events-none">Ask</button>
       </div>
     </div>
   );

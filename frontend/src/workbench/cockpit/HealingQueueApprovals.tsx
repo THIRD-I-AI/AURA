@@ -11,7 +11,7 @@ type Props = {
   decideHeal: (id: string, ok: boolean) => void;
 };
 
-const ACTION_CLASS = 'cursor-pointer text-[11px] font-semibold rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50';
+const ACTION_CLASS = 'cursor-pointer text-2xs font-semibold rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50';
 
 export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Props) {
   // BUG-143: a decision is a signed, WORM-logged override (approve also deploys
@@ -35,13 +35,13 @@ export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Pro
         {healing.map((h) => (
           <div key={h.id} className="py-[11px] border-b border-[var(--hair)]">
             <div className="flex items-center gap-2">
-              <div className="aw-mono text-[11.5px] font-medium">{h.title}</div>
-              <div className={cn('aw-mono text-[9px] font-bold rounded-none py-px px-[7px] border', h.safe ? 'text-[var(--accent)] bg-[var(--accent-dim)] border-[var(--accent)]' : 'text-[var(--warn)] bg-[var(--warn-dim)] border-[var(--warn)]')}>{h.method}</div>
+              <div className="aw-mono text-xs font-medium">{h.title}</div>
+              <div className={cn('aw-mono text-2xs font-bold rounded-none py-px px-[7px] border', h.safe ? 'text-[var(--accent)] bg-[var(--accent-dim)] border-[var(--accent)]' : 'text-[var(--warn)] bg-[var(--warn-dim)] border-[var(--warn)]')}>{h.method}</div>
             </div>
-            <div className="mt-[5px] text-[11px] text-[var(--text3)]">{h.sub}</div>
+            <div className="mt-[5px] text-2xs text-[var(--text3)]">{h.sub}</div>
             {h.state === 'pending' && armed?.id === h.id && (
               <div className="mt-2 flex flex-wrap items-center gap-[7px]" role="group" aria-label={`Confirm ${armed.ok ? 'approval' : 'rejection'} of ${h.title}`}>
-                <span className="text-[11px] text-[var(--text2)]">
+                <span className="text-2xs text-[var(--text2)]">
                   {armed.ok ? 'Deploy this shim and sign the override?' : 'Reject this recovery and sign the override?'}
                 </span>
                 <button
@@ -68,23 +68,23 @@ export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Pro
                 <button
                   type="button"
                   onClick={() => setArmed({ id: h.id, ok: true })}
-                  className="cursor-pointer text-[11px] font-semibold text-[var(--accent)] bg-[var(--accent-dim)] border border-[var(--accent-bd)] rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  className="cursor-pointer text-2xs font-semibold text-[var(--accent)] bg-[var(--accent-dim)] border border-[var(--accent-bd)] rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
                 >
                   Approve &amp; deploy
                 </button>
                 <button
                   type="button"
                   onClick={() => setArmed({ id: h.id, ok: false })}
-                  className="cursor-pointer text-[11px] font-semibold text-[var(--danger)] bg-[var(--danger-dim)] border border-[var(--danger)] rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  className="cursor-pointer text-2xs font-semibold text-[var(--danger)] bg-[var(--danger-dim)] border border-[var(--danger)] rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
                 >
                   Reject
                 </button>
               </div>
             )}
-            {h.resolution && <div className={cn('aw-mono mt-2 text-[10.5px] font-medium', h.state === 'deployed' ? 'text-[var(--accent)]' : 'text-[var(--danger)]')}>{h.resolution}</div>}
+            {h.resolution && <div className={cn('aw-mono mt-2 text-2xs font-medium', h.state === 'deployed' ? 'text-[var(--accent)]' : 'text-[var(--danger)]')}>{h.resolution}</div>}
           </div>
         ))}
-        <div className="pt-2.5 text-[10.5px] text-[var(--text3)]">every approve/reject is a signed override in the WORM audit log</div>
+        <div className="pt-2.5 text-2xs text-[var(--text3)]">every approve/reject is a signed override in the WORM audit log</div>
       </div>
     </div>
   );

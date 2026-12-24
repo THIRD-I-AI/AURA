@@ -5912,6 +5912,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** in the light theme 493 of 1,379 texts on the signed-in screens are below 4.5:1 (the grey labels 2.1:1, the terminal's dataset sizes 1.5:1), and 8 of 172 on the public pages.
 - **Fix:** PR #839. Both stylesheets take every colour from `tokens.css`, the light theme's text colours are deeper, and app panels are lighter than the page, as they are in the dark theme. `e2e/render-smoke.spec.ts` opens every screen in both themes and fails on any text under 4.5:1.
 
+## BUG-641: Some style classes do nothing: `text-base` sets a colour, `text-2xl` is 28 px, and form labels ignore every class
+- **Status:** fixed (PR #840)
+- **Found by:** putting the signed-in app's text on one type scale, 2026-12-23.
+- **Severity:** low (looks only)
+- **Root cause:** three. `tailwind.css` called the page background `--color-base`, so `text-base` compiled to `color: var(--bg-base)` and set no size. `design-system.css` still held a "legacy alias" that made `--font-2xl` equal to `--font-3xl`. And `components.css` styled `label` with a plain rule, which beats every utility because those are in `@layer utilities` (the same trap as BUG-639).
+- **Failure scenario:** on the Pipelines screen "Use Kafka source" is in capitals and touches its checkbox; on the Exception Queue whole sentences are in capitals because they are labels.
+- **Fix:** PR #840. The background is `--background-color-base`, the alias is gone and `label` is in `@layer base`. `e2e/render-smoke.spec.ts` checks what the three classes draw, and now also fails on any text under 11 px.
+
 ## BUG-634: UASR's diagnosis step could send a summary of a drift to an external AI provider
 - **Status:** fixed (PR #830)
 - **Found by:** a side agent's note on the PR #829 review, 2026-12-01; the owner's decision: UASR has zero dependency on external AIs.
