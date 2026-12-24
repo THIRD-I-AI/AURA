@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -160,6 +161,40 @@ def test_streaming_output_held_rows_and_checkpoints_are_on_the_volume():
     env = _compose()["services"]["api_gateway"]["environment"]
     for name in ("AURA_STREAMING_OUTPUT_ROOT", "AURA_CHECKPOINT_DIR"):
         assert str(env.get(name, "")).startswith("/data/"), f"{name} must be set to a folder on the /data volume"
+
+
+# What the code keeps below its own source folder unless a setting moves it.
+_NAMES_A_FOLDER = re.compile(r"""["'](?:\./)?data/([a-z_]+)|["']data["'] ?[,/] ?["']([a-z_]+)""")
+_MOVED_BY = {
+    "uploads": "AURA_UPLOADS_ROOT", "processed": "AURA_PIPELINE_OUTPUT_ROOT", "keys": "AURA_SIGNING_KEY_DIR",
+    "webhooks": "AURA_WEBHOOK_DIR", "streaming_output": "AURA_STREAMING_OUTPUT_ROOT",
+    "checkpoints": "AURA_CHECKPOINT_DIR", "uasr_lake": "UASR_DUCKDB_PATH", "uasr_parquet": "UASR_PARQUET_DIR",
+    "uasr_state": "UASR_STATE_PATH",
+}
+_NEEDS_NO_VOLUME = {
+    "demo_artifacts": "a cache of the example audits",
+    "synthetic": "switched off here (AURA_DISABLED_ROUTERS)",
+    "scheduler": "this stack runs no scheduler",
+    "streaming": "a hint in a form: the file goes to the streaming output folder",
+    "compas_two_year": "a file of the image",
+    "file": "words the pipeline parser knows",
+}
+
+
+def test_every_folder_the_code_keeps_data_in_is_on_the_volume():
+    """BUG-637 and BUG-675: a folder with a default inside the container is noticed when a deploy has deleted it.
+    A new one fails here until it is in one of the two lists, and in the first only with its setting set."""
+    named = {a or b for text in _python_sources() for a, b in _NAMES_A_FOLDER.findall(text)}
+    assert named - set(_MOVED_BY) - set(_NEEDS_NO_VOLUME) == set()
+    env = {k: v for service in _PYTHON_SERVICES for k, v in _compose()["services"][service]["environment"].items()}
+    assert [name for name in _MOVED_BY.values() if not str(env.get(name, "")).startswith("/data/")] == []
+
+
+def test_the_setting_moves_the_folder_of_the_batch_pipelines(tmp_path):
+    code = "from pipeline import engine; print(engine.tenant_output_dir('acme').parent)"
+    run = subprocess.run([sys.executable, "-c", code], cwd=_BACKEND, capture_output=True, text=True, encoding="utf-8",
+                         env={**os.environ, "AURA_PIPELINE_OUTPUT_ROOT": str(tmp_path / "out"), "PYTHONUTF8": "1"})
+    assert run.stdout.strip().splitlines()[-1:] == [str(tmp_path / "out")], run.stderr[-1500:]
 
 
 def test_the_nightly_backup_covers_every_folder_and_database_on_the_volume():

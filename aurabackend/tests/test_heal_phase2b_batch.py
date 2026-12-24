@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import shutil
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -552,14 +551,9 @@ async def test_a_run_longer_than_the_token_lifetime_still_heals_every_page(tmp_p
 # used to COPY its source straight to the destination file without ever calling UASR.
 
 @pytest.fixture
-def etl_tenant():
-    """A tenant of its own: /etl/execute writes under aurabackend/data/processed/<tenant>."""
-    from api_gateway.routers import etl as etl_router
-
+def etl_tenant(tmp_path):
     tenant = f"etl{uuid.uuid4().hex[:8]}"
-    out = Path(etl_router.__file__).resolve().parents[2] / "data" / "processed" / tenant_slug(tenant)
-    yield tenant, out
-    shutil.rmtree(out, ignore_errors=True)
+    return tenant, tmp_path / "processed" / tenant_slug(tenant)
 
 
 def _put_parquet(tmp_path, tenant: str, name: str, rows: List[Dict[str, Any]]) -> None:
