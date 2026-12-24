@@ -71,7 +71,7 @@ from .runtime_config import (
     s18_1_flags,
 )
 from .semantic_gateway import ReferenceContextMatrix, SemanticGateway
-from .tenancy import SEPARATOR, caller_tenant, owns_source, scoped_source, source_tenant
+from .tenancy import SEPARATOR, caller_tenant, owned_by, owns_source, scoped_source, source_tenant
 
 logger = get_logger("uasr.service")
 
@@ -1415,7 +1415,7 @@ def _owned(request: Request, column: Any) -> Any:
     tenant = caller_tenant(request)
     if tenant is None:
         return None
-    own = column.startswith(tenant + SEPARATOR, autoescape=True)
+    own = owned_by(tenant, column)
     if _is_admin(request):
         return or_(own, ~column.contains(SEPARATOR, autoescape=True))
     return own

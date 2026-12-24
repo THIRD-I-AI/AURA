@@ -50,7 +50,7 @@ from sqlalchemy import select, update
 
 from .db import get_session_factory
 from .models import RecoveryStatus, RepairWatch
-from .tenancy import SEPARATOR, owns_source
+from .tenancy import owned_by, owns_source
 
 logger = logging.getLogger("uasr.repair_canary")
 
@@ -667,12 +667,11 @@ async def _persist(watches: List[Watch]) -> Optional[List[Watch]]:
 
 async def load_watches(source_id: Optional[str] = None,
                        tenant: Optional[str] = None) -> List[RepairWatch]:
-    """The persisted watches, oldest first: of one source, of one tenant's sources
-    (``tenant + SEPARATOR`` prefix, LIKE wildcards escaped), or all."""
+    """The persisted watches, oldest first: of one source, of one tenant's sources, or all."""
     async with get_session_factory()() as db:
         stmt = select(RepairWatch).order_by(RepairWatch.created_at.asc())
         if source_id is not None:
             stmt = stmt.where(RepairWatch.source_id == source_id)
         if tenant is not None:
-            stmt = stmt.where(RepairWatch.source_id.startswith(tenant + SEPARATOR, autoescape=True))
+            stmt = stmt.where(owned_by(tenant, RepairWatch.source_id))
         return list((await db.execute(stmt)).scalars().all())

@@ -211,7 +211,18 @@ def map_org(claims: Dict[str, Any]) -> str:
     ``email_verified: true``, the login is refused rather than letting a
     self-asserted email place the user inside another company's tenant.
     Operators of shared/multi-tenant IdPs should set AURA_OIDC_ORG_CLAIM.
+
+    A name with ``::`` in it is refused (BUG-652): workspaces and UASR sources are
+    called ``<tenant>::<name>``, so tenant ``a::b`` would live inside tenant ``a``.
     """
+    from shared.exceptions import AuthenticationError
+    tenant = _claimed_org(claims)
+    if "::" in tenant:
+        raise AuthenticationError("IdP returned a tenant identifier that contains '::', which AURA reserves")
+    return tenant
+
+
+def _claimed_org(claims: Dict[str, Any]) -> str:
     from shared.exceptions import AuthenticationError
     configured = getattr(settings, "oidc_org_claim", "org_id") or "org_id"
     for key in (configured, "tid", "hd"):

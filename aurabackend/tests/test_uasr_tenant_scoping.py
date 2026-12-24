@@ -144,6 +144,23 @@ async def test_lists_show_only_the_callers_tenant():
     assert {mine, theirs} <= {r["id"] for r in everyone["pending"]}  # unauthenticated: unscoped
 
 
+@pytest.mark.parametrize("role", ["member", "admin"])
+async def test_a_tenant_whose_name_differs_only_in_letter_case_is_another_tenant(role):
+    # The lists matched the prefix with LIKE, which SQLite compares without regard to case.
+    name = uuid.uuid4().hex[:6]
+    mine, theirs = await _recovery(f"acme::{name}"), await _recovery(f"Acme::{name}")
+
+    async with get_session_factory()() as db:
+        me = _as("acme", role=role)
+        pending = await service.pending_approvals(me, limit=500, db=db)
+        history = await service.list_recoveries_for_event(f"{theirs}_drift", me, limit=500, db=db)
+        drift = await service.drift_status(me, source_id=None, limit=500, db=db)
+        waiting = {r["id"] for r in pending["pending"]}
+        assert mine in waiting and theirs not in waiting
+        assert history["count"] == 0
+        assert {e["source_id"] for e in drift["events"] if e["source_id"].endswith(name)} == {f"acme::{name}"}
+
+
 @pytest.mark.asyncio
 async def test_another_tenants_recovery_looks_like_a_missing_one():
     theirs = await _recovery(f"acme::orders_{uuid.uuid4().hex[:6]}")
@@ -178,6 +195,22 @@ async def test_a_tenant_cannot_approve_or_reject_another_tenants_recovery():
     async with get_session_factory()() as db:
         out = await service.approve_recovery(held, service.ApprovalRequest(approver="x"), _as("acme"), db=db)
     assert out["status"] == "approved" and service._loop.get_deployed_shims(source) == [SHIM]
+
+
+@pytest.mark.parametrize("role", ["member", "admin"])
+async def test_a_refused_decision_leaves_the_repair_of_a_tenant_spelled_in_another_case_waiting(role):
+    # The claim is an UPDATE with the same condition, committed before the answer: the caller got
+    # "not found" and the other tenant's repair was approved.
+    source = f"Acme::orders_{uuid.uuid4().hex[:6]}"
+    held = await _recovery(source)
+
+    for decide, body in ((service.approve_recovery, service.ApprovalRequest(approver="x")),
+                         (service.reject_recovery, service.RejectionRequest(approver="x", reason="no"))):
+        async with get_session_factory()() as db:
+            with pytest.raises(HTTPException) as exc:
+                await decide(held, body, _as("acme", role=role), db=db)
+        assert exc.value.status_code == 404
+        assert await _status(held) == RecoveryStatus.PENDING_APPROVAL.value
 
 
 # ── the shared worker ─────────────────────────────────────────────────────
