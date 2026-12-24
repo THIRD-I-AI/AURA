@@ -5927,3 +5927,11 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-662: The UASR client's own tests never ran in CI, and one of them never exits
+- **Status:** fixed (PR #852)
+- **Found by:** running the client's tests while finishing PR #842, 2026-12-23: the run was still there after 15 minutes.
+- **Severity:** medium (the package design partners install could break without any check noticing)
+- **Root cause:** no workflow runs `uasr_sdk/tests`. `tests/test_integration_real_service.py` started the service's lifespan, which leaves its database engine open when it stops; the driver's thread is not a daemon, so pytest printed "1 passed" and then waited for ever (the hang `.claude/rules/backend.md` warns about). It also skipped itself when the service could not be imported, so a broken import would have passed.
+- **Failure scenario:** a change to the service's answers breaks the client; every check is green, and the first to notice is a partner.
+- **Fix:** the test creates the tables and closes both databases itself, and skips only when there is no backend folder beside the package. The "Streaming Tests" job runs the client's tests after the UASR ones. Measured: 11 tests, 5 seconds, and the process ends.
