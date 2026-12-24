@@ -37,6 +37,29 @@ def discard_audit_pool(pool: Optional[ProcessPoolExecutor]) -> None:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+def run_demo_subprocess(scenario_id: str) -> Dict[str, Any]:
+    """One of the shipped example audits, signed. It has no tenant: the data is the same
+    for everyone, and so is the result."""
+    from .demo_scenarios import get_scenario
+    from .engine import run_job
+    from .main import _DEMO_METHODS
+    from .renderers import render
+
+    scenario = get_scenario(scenario_id)
+    query = scenario.query()
+    artifact = asyncio.run(run_job(query, df=scenario.build_dataset(), methods=_DEMO_METHODS,
+                                   critic_timeout=_critic_timeout()))
+    artifact.rendered = render(artifact, query.audience)
+    return artifact.model_dump(mode="json")
+
+
+def _critic_timeout() -> float:
+    """Bound the LLM adversarial critic so a numeric audit never blocks on a
+    slow/rate-limited provider (the COMPAS run hung here). Deterministic
+    checks still run; the skip is surfaced in the artifact warnings."""
+    return float(os.getenv("AURA_AUDIT_CRITIC_TIMEOUT_S", "8"))
+
+
 def run_audit_subprocess(payload: Dict[str, Any]) -> Dict[str, Any]:
     """resolve → clean → build query → run_job → attach honesty layer. Returns the
     signed artifact dict plus identification / sensitivity_headline / data_quality."""
@@ -58,15 +81,11 @@ def run_audit_subprocess(payload: Dict[str, Any]) -> Dict[str, Any]:
     query = build_query_from_mapping(clean_df, eff)
     methods = select_methods(eff.get("instrument"))
 
-    # Bound the LLM adversarial critic so a numeric audit never blocks on a
-    # slow/rate-limited provider (the COMPAS run hung here). Deterministic
-    # checks still run; the skip is surfaced in the artifact warnings.
-    critic_timeout = float(os.getenv("AURA_AUDIT_CRITIC_TIMEOUT_S", "8"))
     # BUG-096: the tenant is part of the critic-cache key (engine._request_hash). It was
     # dropped here, so this path always hashed as tenant=None and two tenants auditing
     # structurally identical data could be served each other's cached critique.
     artifact = asyncio.run(run_job(query, df=clean_df, methods=methods,
-                                   critic_timeout=critic_timeout,
+                                   critic_timeout=_critic_timeout(),
                                    tenant=payload.get("tenant_id") or None))
     artifact.rendered = render(artifact, query.audience)
 

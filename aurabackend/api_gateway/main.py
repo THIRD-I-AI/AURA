@@ -224,19 +224,17 @@ async def _lifespan(app) -> AsyncGenerator[None, None]:
     from counterfactual_service import signing
     signing.validate_signing_config()
 
-    # S31b: LOAD pre-computed demo artifacts (instant, CPU-free) so the first
-    # /api/v1/counterfactual/demo/{id} call serves the cached certificate. We
-    # deliberately do NOT compute audits here: the gateway mounts the
-    # counterfactual service in-process, and a GIL-bound dowhy audit would
-    # starve this event loop. Artifacts are produced out-of-process by
-    # `python -m counterfactual_service.warm_demos` at deploy time.
+    # S31b: LOAD pre-computed demo artifacts (instant, CPU-free), if this deployment
+    # ran `python -m counterfactual_service.warm_demos`. We deliberately do NOT
+    # compute audits here: five of them would slow every start. A scenario without
+    # one is computed when it is first asked for (BUG-645).
     try:
         from counterfactual_service.main import load_persisted_demo_artifacts
         loaded = load_persisted_demo_artifacts()
         if loaded:
             logger.info("Loaded %d pre-computed demo artifact(s)", loaded)
         else:
-            logger.info("No pre-computed demo artifacts (run warm_demos to enable instant /demo)")
+            logger.info("No pre-computed demo artifacts; each demo is computed when first asked for")
     except Exception as exc:
         logger.warning("Could not load demo artifacts (non-fatal): %s", exc)
 
