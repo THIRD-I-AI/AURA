@@ -152,15 +152,15 @@ def test_etl_execute_runs_blocking_calls_off_the_event_loop(tmp_path, monkeypatc
 
     monkeypatch.setattr(data_utils_module, "smart_load_file", tracking_smart_load_file)
 
-    import api_gateway.routers.etl as etl_module
+    from pipeline.engine import PipelineEngine
 
-    orig_build_transform_sql = etl_module._build_transform_sql
+    orig_build_select = PipelineEngine.build_select
 
-    def tracking_build_transform_sql(*args, **kwargs):
-        call_threads["build_transform_sql"] = threading.current_thread()
-        return orig_build_transform_sql(*args, **kwargs)
+    def tracking_build_select(*args, **kwargs):
+        call_threads["build_select"] = threading.current_thread()
+        return orig_build_select(*args, **kwargs)
 
-    monkeypatch.setattr(etl_module, "_build_transform_sql", tracking_build_transform_sql)
+    monkeypatch.setattr(PipelineEngine, "build_select", tracking_build_select)
 
     client = _client(tmp_path, monkeypatch)
     r = client.post("/api/v1/etl/execute", json={
@@ -178,11 +178,11 @@ def test_etl_execute_runs_blocking_calls_off_the_event_loop(tmp_path, monkeypatc
     assert body["output"]["file"], "expected a destination file to have been written"
 
     assert "smart_load_file" in call_threads, "smart_load_file was never called"
-    assert "build_transform_sql" in call_threads, "_build_transform_sql was never called"
+    assert "build_select" in call_threads, "build_select was never called"
     assert call_threads["smart_load_file"] is not main_thread, (
         "smart_load_file ran on the event-loop thread -- it must be wrapped in asyncio.to_thread"
     )
-    assert call_threads["build_transform_sql"] is not main_thread, (
-        "_build_transform_sql (which drives CREATE TABLE/DESCRIBE/COPY) ran on the "
+    assert call_threads["build_select"] is not main_thread, (
+        "build_select (which drives CREATE TABLE/DESCRIBE/COPY) ran on the "
         "event-loop thread -- it must be wrapped in asyncio.to_thread"
     )

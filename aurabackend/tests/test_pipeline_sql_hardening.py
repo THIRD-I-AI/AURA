@@ -8,7 +8,6 @@ from __future__ import annotations
 import duckdb
 import pytest
 
-from api_gateway.routers.etl import ETLTransformStep, _build_transform_sql, _fill_literal
 from pipeline.engine import PipelineEngine
 from pipeline.models import (
     PipelineSink,
@@ -28,7 +27,7 @@ def con():
 
 
 def _etl(con, steps):
-    sql = _build_transform_sql("source_data", steps, con=con)
+    sql = PipelineEngine().build_select(con, "source_data", steps)[0]
     con.execute(f"CREATE TABLE _out AS {sql}")
     rows = con.execute("SELECT * FROM _out ORDER BY 1 NULLS LAST").fetchall()
     con.execute("DROP TABLE _out")
@@ -37,44 +36,35 @@ def _etl(con, steps):
 
 # ── BUG-185: fill_value ─────────────────────────────────────────────────────
 
-def test_fill_literal_renders_numbers_and_quotes_everything_else():
-    assert _fill_literal("7") == "7.0"
-    assert _fill_literal("x'); DROP TABLE t; --") == "'x''); DROP TABLE t; --'"
-
-
 def test_etl_single_column_fill_value_is_not_executed(con):
     payload = "0) AS x, (SELECT 1337) AS pwned --"
-    steps = [ETLTransformStep(id="s", type="fill_missing", config={"column": "amt", "value": payload})]
-    try:
-        _etl(con, steps)  # may error (a string is not a valid INTEGER fill) -- that is fine
-    except duckdb.Error:
-        pass
-    cols = [d[0] for d in con.execute("DESCRIBE source_data").fetchall()]
-    assert "pwned" not in cols
+    steps = [ProcessingStep(id="s", type="fill_missing", config={"column": "amt", "value": payload})]
+    with pytest.raises(ValueError, match="is not a number"):
+        _etl(con, steps)
 
 
 def test_etl_numeric_fill_value_still_fills(con):
-    steps = [ETLTransformStep(id="s", type="fill_missing", config={"column": "amt", "value": "5"})]
+    steps = [ProcessingStep(id="s", type="fill_missing", config={"column": "amt", "value": "5"})]
     assert (5, "b") in _etl(con, steps)
 
 
 def test_etl_star_fill_ignores_a_non_numeric_value_on_numeric_columns(con):
-    steps = [ETLTransformStep(id="s", type="fill_missing", config={"column": "*", "value": "1) AS pwned, (SELECT 1"})]
-    sql = _build_transform_sql("source_data", steps, con=con)
+    steps = [ProcessingStep(id="s", type="fill_missing", config={"column": "*", "value": "1) AS pwned, (SELECT 1"})]
+    sql = PipelineEngine().build_select(con, "source_data", steps)[0]
     assert "pwned" not in sql
 
 
 # ── BUG-187: cast_type ──────────────────────────────────────────────────────
 
 def test_etl_cast_type_refuses_an_unknown_type(con):
-    steps = [ETLTransformStep(id="s", type="cast_type",
-                              config={"column": "amt", "to_type": "INTEGER) AS x, (SELECT 1337) AS pwned --"})]
-    sql = _build_transform_sql("source_data", steps, con=con)
-    assert "pwned" not in sql
+    steps = [ProcessingStep(id="s", type="cast_type",
+                            config={"column": "amt", "to_type": "INTEGER) AS x, (SELECT 1337) AS pwned --"})]
+    with pytest.raises(ValueError, match="unsupported type"):
+        PipelineEngine().build_select(con, "source_data", steps)
 
 
 def test_etl_cast_type_allows_a_known_type_case_insensitively(con):
-    steps = [ETLTransformStep(id="s", type="cast_type", config={"column": "amt", "to_type": "double"})]
+    steps = [ProcessingStep(id="s", type="cast_type", config={"column": "amt", "to_type": "double"})]
     assert (10.0, "a") in _etl(con, steps)
 
 

@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
 import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
+from pipeline import fill_missing
 from pipeline.models import (
+    STEP_SETTINGS,
     Pipeline,
     PipelineRun,
     PipelineSink,
@@ -73,6 +74,22 @@ _PG_SINK_BATCH_ROWS = 10_000
 _active_runs: Dict[Optional[str], int] = {}
 
 _SERVER_PATH = re.compile(r"""(?:[A-Za-z]:[\\/]|/(?=[\w.\-]+/))[^\s'"]*""")
+
+
+async def run_steps(conn: Any, transform: Callable[[], str]) -> str:
+    """Build and run the steps' SQL in a thread, for ``TRANSFORM_TIMEOUT_SECONDS`` at most.
+
+    The deployment runs one uvicorn worker: on the event loop either half would freeze every
+    concurrent request (a fill step scans its input while the SQL is built).
+    """
+    from shared.duckdb_factory import run_interruptible
+
+    try:
+        return await run_interruptible(conn, transform, TRANSFORM_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        raise ValueError(
+            f"The pipeline's steps ran for more than {TRANSFORM_TIMEOUT_SECONDS:.0f} seconds and were stopped"
+        ) from None
 
 
 def _client_error(exc: BaseException) -> str:
@@ -154,12 +171,14 @@ from shared.sql_expression_guard import validate_sql_expression as _validate_exp
 from shared.sql_identifiers import quote_identifier as _q  # noqa: E402
 from shared.sql_identifiers import quote_literal  # noqa: E402
 
-# Aggregates PIVOT ... USING may apply (BUG-184). Anything else is refused, not spliced.
 _MAX_SOURCE_ROWS = 100_000
 
-_PIVOT_AGG_FUNCTIONS = frozenset({
-    "SUM", "AVG", "COUNT", "MIN", "MAX", "MEDIAN", "FIRST", "LAST", "ANY_VALUE",
-    "STDDEV", "STDDEV_SAMP", "STDDEV_POP", "VARIANCE", "VAR_SAMP", "VAR_POP",
+# What an aggregate or pivot step may call. The name stands where quoting cannot protect it,
+# so anything else is refused, not spliced (BUG-122, BUG-184).
+_AGGREGATE_FUNCTIONS = frozenset({
+    "SUM", "AVG", "COUNT", "MIN", "MAX", "MEDIAN", "MODE",
+    "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
+    "FIRST", "LAST", "ANY_VALUE", "STRING_AGG", "ARRAY_AGG", "BOOL_AND", "BOOL_OR",
 })
 from shared.storage.base import tenant_slug  # noqa: E402
 
@@ -327,16 +346,7 @@ class PipelineEngine:
             # connection under its own table name before the CTE chain
             # references it -- loading is async/blocking I/O, so it can't
             # happen inside the (sync) SQL-building pass below.
-            join_tables: Dict[str, str] = {}
-            for step in pipeline.steps:
-                if step.type == StepType.JOIN and step.join_source is not None:
-                    join_source = PipelineSource(**step.join_source.model_dump())
-                    join_table_name = f"join_src_{_sanitize_id(step.id)}"
-                    join_tables[step.id] = await self._load_source(
-                        conn, join_source, tenant=tenant, table_name=join_table_name,
-                    )
-                    if healer is not None:
-                        await healer.heal_table(join_tables[step.id], join_tables[step.id])
+            join_tables = await self.load_join_sources(conn, pipeline.steps, tenant, healer)
 
             # BUG-276: every table the run needs is now materialised in `conn`, and what
             # runs next is step SQL written by the caller or an LLM. The expression
@@ -348,27 +358,15 @@ class PipelineEngine:
             await asyncio.to_thread(lock_down_connection, conn)
 
             # ── 3. BUILD PROCESSING SQL ───────────────────────────────
-            final_table, sql, steps_run, steps_skip = self._build_processing_sql(
-                conn, source_table, pipeline.steps, join_tables
-            )
-            run.sql_generated = sql
-            run.steps_executed = steps_run
-            run.steps_skipped = steps_skip
+            def _transform() -> str:
+                table, run.sql_generated, run.steps_executed, run.steps_skipped = self._build_processing_sql(
+                    conn, source_table, pipeline.steps, join_tables
+                )
+                logger.info(f"[Pipeline:{pipeline.id}] SQL:\n{run.sql_generated}")
+                conn.execute(run.sql_generated)
+                return table
 
-            logger.info(f"[Pipeline:{pipeline.id}] SQL:\n{sql}")
-
-            # Execute the transform chain (CPU-bound DuckDB work — the
-            # deployment runs one uvicorn worker, so running this inline
-            # would freeze every concurrent request for its duration).
-            # wait_for alone would only abandon the worker thread; interrupt() is what
-            # actually stops the query.
-            try:
-                await asyncio.wait_for(asyncio.to_thread(conn.execute, sql), TRANSFORM_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError:
-                conn.interrupt()
-                raise ValueError(
-                    f"The pipeline's steps ran for more than {TRANSFORM_TIMEOUT_SECONDS:.0f} seconds and were stopped"
-                ) from None
+            final_table = await run_steps(conn, _transform)
 
             # Get output metadata
             out_count = (await asyncio.to_thread(
@@ -706,6 +704,21 @@ class PipelineEngine:
                 side.close()
         return table_name
 
+    async def load_join_sources(
+        self, conn: Any, steps: Sequence[ProcessingStep], tenant: Optional[str], healer: Any,
+    ) -> Dict[str, str]:
+        """step.id -> the table that JOIN step's second source was loaded into (BUG-084)."""
+        tables: Dict[str, str] = {}
+        for step in steps:
+            if step.type == StepType.JOIN and step.join_source is not None:
+                tables[step.id] = await self._load_source(
+                    conn, PipelineSource(**step.join_source.model_dump()), tenant=tenant,
+                    table_name=f"join_src_{_sanitize_id(step.id)}",
+                )
+                if healer is not None:
+                    await healer.heal_table(tables[step.id], tables[step.id])
+        return tables
+
     # ── Processing SQL Builder ────────────────────────────────────────
 
     def _build_processing_sql(
@@ -715,47 +728,41 @@ class PipelineEngine:
         steps: List[ProcessingStep],
         join_tables: Optional[Dict[str, str]] = None,
     ) -> Tuple[str, str, int, int]:
+        """Returns (final_table_name, full_sql, steps_executed, steps_skipped)."""
+        select, executed, skipped = self.build_select(conn, source_table, steps, join_tables)
+        return "pipeline_output", f"CREATE TABLE pipeline_output AS {select}", executed, skipped
+
+    def build_select(
+        self,
+        conn: Any,
+        source_table: str,
+        steps: Sequence[ProcessingStep],
+        join_tables: Optional[Dict[str, str]] = None,
+    ) -> Tuple[str, int, int]:
         """
         Build a CTE chain from processing steps.
-        Returns (final_table_name, full_sql, steps_executed, steps_skipped).
+        Returns (select_sql, steps_executed, steps_skipped).
 
         ``join_tables``: step.id -> already-loaded DuckDB table name for that
         JOIN step's ``join_source`` (loaded by ``execute()`` before this is
         called, since loading is async/blocking I/O and this method is not).
         """
-        join_tables = join_tables or {}
-        if not steps:
-            # No transforms — create output as passthrough
-            sql = f"CREATE TABLE pipeline_output AS SELECT * FROM {_q(source_table)}"
-            return "pipeline_output", sql, 0, 0
-
         ctes: List[str] = []
         prev = source_table
-        step_num = 0
         skipped = 0
-
         for step in steps:
-            clause = self._step_to_sql(conn, step, prev, join_tables)
+            clause = self._step_to_sql(conn, step, prev, join_tables, ctes)
             if clause is None:
                 skipped += 1
                 continue
-            step_num += 1
-            alias = f"step_{step_num}"
-            ctes.append(f"{alias} AS (\n  {clause}\n)")
-            prev = alias
-
-        if not ctes:
-            sql = f"CREATE TABLE pipeline_output AS SELECT * FROM {_q(source_table)}"
-            return "pipeline_output", sql, 0, skipped
-
-        cte_sql = "WITH " + ",\n".join(ctes)
-        sql = f"{cte_sql}\nCREATE TABLE pipeline_output AS SELECT * FROM {_q(prev)}"
-        # DuckDB needs CREATE TABLE ... AS WITH ... format:
-        sql = f"CREATE TABLE pipeline_output AS {cte_sql} SELECT * FROM {_q(prev)}"
-        return "pipeline_output", sql, step_num, skipped
+            prev = f"step_{len(ctes) + 1}"
+            ctes.append(f"{prev} AS (\n  {clause}\n)")
+        chain = "WITH " + ",\n".join(ctes) + "\n" if ctes else ""
+        return f"{chain}SELECT * FROM {_q(prev)}", len(ctes), skipped
 
     def _step_to_sql(
         self, conn: Any, step: ProcessingStep, prev: str, join_tables: Optional[Dict[str, str]] = None,
+        ctes: Sequence[str] = (),
     ) -> Optional[str]:
         """Convert a processing step to a SQL SELECT clause.
 
@@ -764,24 +771,41 @@ class PipelineEngine:
         type or function outside its allowlist, raises: it used to be skipped -- or, for
         a filter operator, rewritten to '=' -- and the run still reported SUCCESS on
         rows the step never touched (BUG-281).
+
+        ``ctes``: the steps before this one. ``prev`` is a table only for the first step;
+        after that it exists nowhere but in the chain being built.
         """
         # BUG-286: a column a step refers to is quoted exactly as named. These references
         # used to go through _sanitize_id, which rewrites every character outside
         # [A-Za-z0-9_] -- so "Order Date" became "Order_Date", a column that does not
-        # exist (or, worse, a different column that does). _sanitize_id is now only for
-        # names this method invents: aliases and the _cast / _filled columns.
+        # exist (or, worse, a different column that does). The same holds for a name the
+        # caller gives a new column: the next step refers to it as given (BUG-713).
+        # _sanitize_id is only for names this method invents.
         cfg = step.config
         t = step.type
 
         def _bad(reason: str) -> ValueError:
             return ValueError(f"Pipeline step {t.value!r} is misconfigured: {reason}")
 
+        unknown = [k for k in cfg if k not in STEP_SETTINGS.get(t, cfg)]
+        if unknown:
+            raise _bad(f"unknown setting {unknown[0]!r} (it takes: {', '.join(STEP_SETTINGS[t])})")
+
+        chain = f"WITH {', '.join(ctes)} " if ctes else ""
+
+        def _columns() -> Dict[str, str]:
+            return {r[0]: r[1] for r in conn.execute(f"DESCRIBE {chain}SELECT * FROM {_q(prev)}").fetchall()}
+
         if t == StepType.FILTER:
+            condition = str(cfg.get("condition") or "").strip()
+            if condition:
+                _validate_expression(condition)
+                return f"SELECT * FROM {_q(prev)} WHERE {condition}"
             col = cfg.get("column", "")
             op = cfg.get("operator", "=")
             val = cfg.get("value", "")
             if not col:
-                raise _bad("no column")
+                raise _bad("no column or condition")
             allowed_ops = {"=", "!=", "<>", ">", "<", ">=", "<=", "LIKE", "NOT LIKE", "IN", "NOT IN", "IS NULL", "IS NOT NULL"}
             if str(op).upper() not in allowed_ops:
                 raise _bad(f"unsupported operator {op!r}")
@@ -819,13 +843,10 @@ class PipelineEngine:
 
         elif t == StepType.RENAME_COLUMNS:
             mapping = cfg.get("mapping", {})
-            renames = ", ".join(
-                f'{_q(old)} AS "{_sanitize_id(new)}"'
-                for old, new in mapping.items() if old and new
-            )
+            renames = ", ".join(f"{_q(old)} AS {_q(new)}" for old, new in mapping.items() if old and new)
             if not renames:
                 raise _bad("no column mapping")
-            return f"SELECT {renames}, * EXCLUDE ({', '.join(_q(old) for old in mapping if old)}) FROM {_q(prev)}"
+            return f"SELECT * RENAME ({renames}) FROM {_q(prev)}"
 
         elif t == StepType.ADD_COLUMN:
             name = cfg.get("name", "")
@@ -838,7 +859,10 @@ class PipelineEngine:
             # verbatim, letting it use read_csv_auto/ATTACH/httpfs against
             # the shared, unrestricted DuckDB connection.
             _validate_expression(expression)
-            return f'SELECT *, ({expression}) AS "{_sanitize_id(name)}" FROM {_q(prev)}'
+            # A second column of the same name would become "amount_1", which no later step refers to.
+            if name.lower() in map(str.lower, _columns()):
+                return f"SELECT * REPLACE (({expression}) AS {_q(name)}) FROM {_q(prev)}"
+            return f"SELECT *, ({expression}) AS {_q(name)} FROM {_q(prev)}"
 
         elif t == StepType.CAST_TYPE:
             col = cfg.get("column", "")
@@ -848,83 +872,37 @@ class PipelineEngine:
             allowed_types = {"INTEGER", "VARCHAR", "DOUBLE", "BOOLEAN", "DATE", "TIMESTAMP", "BIGINT", "FLOAT", "TEXT"}
             if str(new_type).upper() not in allowed_types:
                 raise _bad(f"unsupported type {new_type!r} (allowed: {', '.join(sorted(allowed_types))})")
-            return f'SELECT *, CAST({_q(col)} AS {new_type.upper()}) AS "{_sanitize_id(col)}_cast" FROM {_q(prev)}'
+            return f"SELECT * REPLACE (CAST({_q(col)} AS {new_type.upper()}) AS {_q(col)}) FROM {_q(prev)}"
 
         elif t == StepType.FILL_MISSING:
-            col = cfg.get("column", "")
-            value = cfg.get("fill_value", "")
-            strategy = cfg.get("strategy", "value")
+            col = str(cfg.get("column") or "")
+            value = "" if cfg.get("fill_value") is None else str(cfg["fill_value"])
+            strategy = str(cfg.get("strategy") or "value").strip().lower()
             if not col:
                 raise _bad("no column")
-
-            # ── Fill ALL columns when column is "*" ──
+            if strategy not in fill_missing.STRATEGIES:
+                raise _bad(f"unsupported strategy {strategy!r} (allowed: {', '.join(fill_missing.STRATEGIES)})")
+            types = _columns()
             if col == "*":
-                try:
-                    schema = conn.execute(f'DESCRIBE {_q(prev)}').fetchall()
-                except Exception:
-                    return None
-
-                # Detect whether the user's fill value looks numeric
-                _val_is_numeric = False
-                if value:
-                    try:
-                        float(str(value))
-                        _val_is_numeric = True
-                    except ValueError:
-                        pass
-
-                # ── Optimisation: only touch columns that actually have NULLs ──
-                try:
-                    null_count_exprs = ", ".join(
-                        f'SUM(CASE WHEN {_q(c)} IS NULL THEN 1 ELSE 0 END) AS {_q(c)}'
-                        for c, *_ in schema
-                    )
-                    null_row = conn.execute(
-                        f'SELECT {null_count_exprs} FROM {_q(prev)}'
-                    ).fetchone()
-                    cols_with_nulls = {schema[j][0] for j, cnt in enumerate(null_row) if cnt and cnt > 0}
-                except Exception:
-                    cols_with_nulls = None  # fallback: fill all
-
-                replaces = []
-                for c_name, c_type, *_ in schema:
-                    # Skip columns that have no NULLs (when we could detect)
-                    if cols_with_nulls is not None and c_name not in cols_with_nulls:
-                        continue
-                    is_numeric = any(t in c_type.upper() for t in ("INT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "REAL"))
-                    if strategy == "mean" and is_numeric:
-                        replaces.append(f'COALESCE({_q(c_name)}, AVG({_q(c_name)}) OVER ()) AS {_q(c_name)}')
-                    elif strategy == "median" and is_numeric:
-                        replaces.append(f'COALESCE({_q(c_name)}, MEDIAN({_q(c_name)}) OVER ()) AS {_q(c_name)}')
-                    elif strategy in ("mean", "median") and not is_numeric:
-                        if value and not _val_is_numeric:
-                            safe = str(value).replace("'", "''")
-                            replaces.append(f"COALESCE({_q(c_name)}, '{safe}') AS {_q(c_name)}")
-                        # else: skip text cols for mean/median
-                    elif is_numeric and value and _val_is_numeric:
-                        # BUG-185: only a value that parsed as a number, re-rendered from the
-                        # parsed float -- never the caller's raw string.
-                        _num = float(value)
-                        # BUG-497: repr() of NaN/inf is a bare nan/inf, which SQL binds as a column.
-                        _lit = repr(_num) if math.isfinite(_num) else f"CAST({quote_literal(repr(_num))} AS DOUBLE)"
-                        replaces.append(f'COALESCE({_q(c_name)}, {_lit}) AS {_q(c_name)}')
-                    elif is_numeric and not value:
-                        replaces.append(f'COALESCE({_q(c_name)}, 0) AS {_q(c_name)}')
-                    elif not is_numeric and value and not _val_is_numeric:
-                        safe = str(value).replace("'", "''")
-                        replaces.append(f"COALESCE({_q(c_name)}, '{safe}') AS {_q(c_name)}")
-                    # else: text column + numeric value → skip
-                if not replaces:
-                    return None
-                return f'SELECT * REPLACE ({", ".join(replaces)}) FROM {_q(prev)}'
-
-            if strategy == "mean":
-                return f'SELECT *, COALESCE({_q(col)}, AVG({_q(col)}) OVER ()) AS "{_sanitize_id(col)}_filled" FROM {_q(prev)}'
-            elif strategy == "median":
-                return f'SELECT *, COALESCE({_q(col)}, MEDIAN({_q(col)}) OVER ()) AS "{_sanitize_id(col)}_filled" FROM {_q(prev)}'
+                # A column without gaps keeps its type, and a table without any is left as it is.
+                counts = ", ".join(f"count(*) > count({_q(c)})" for c in types)
+                # Read to the end: after a PIVOT in the chain, a result left open makes DuckDB
+                # refuse the next statement on the locked connection.
+                gaps = conn.execute(f"{chain}SELECT {counts} FROM {_q(prev)}").fetchall()[0]
+                types = {c: kind for (c, kind), gap in zip(types.items(), gaps) if gap}
             else:
-                safe_val = str(value).replace("'", "''")
-                return f"SELECT *, COALESCE({_q(col)}, '{safe_val}') AS \"{_sanitize_id(col)}_filled\" FROM {_q(prev)}"
+                types = {c: kind for c, kind in types.items() if c.lower() == col.lower()}
+                if not types:
+                    raise _bad(f"there is no column {col!r}")
+            fills = []
+            for c, kind in types.items():
+                try:
+                    fill = fill_missing.fill_value(conn, c, kind, strategy, value, named=col != "*")
+                except ValueError as exc:
+                    raise _bad(str(exc)) from None
+                if fill is not None:
+                    fills.append(f"COALESCE({_q(c)}, {fill}) AS {_q(c)}")
+            return f"SELECT * REPLACE ({', '.join(fills)}) FROM {_q(prev)}" if fills else None
 
         elif t == StepType.DEDUPLICATE:
             columns = cfg.get("columns", [])
@@ -941,14 +919,13 @@ class PipelineEngine:
             gb_cols = ", ".join(f'{_q(c)}' for c in group_by if c)
             agg_parts = []
             for agg in aggregations:
-                func = agg.get("function", "COUNT").upper()
+                func = str(agg.get("function") or "").strip().upper()
                 col = agg.get("column", "*")
-                alias = agg.get("alias", f"{func}_{col}")
-                allowed_funcs = {"COUNT", "SUM", "AVG", "MIN", "MAX", "MEDIAN", "STDDEV"}
-                if func not in allowed_funcs:
+                alias = agg.get("alias") or _sanitize_id(f"{func}_{col}")
+                if func not in _AGGREGATE_FUNCTIONS:
                     raise _bad(f"unsupported aggregate function {func!r}")
                 col_ref = f'{_q(col)}' if col != "*" else "*"
-                agg_parts.append(f'{func}({col_ref}) AS "{_sanitize_id(alias)}"')
+                agg_parts.append(f"{func}({col_ref}) AS {_q(alias)}")
             return f"SELECT {gb_cols}, {', '.join(agg_parts)} FROM {_q(prev)} GROUP BY {gb_cols}"
 
         elif t == StepType.JOIN:
@@ -967,7 +944,7 @@ class PipelineEngine:
                 raise _bad("no join_source to join against")
             if not left_key or not right_key:
                 raise _bad("left_key and right_key are both required")
-            allowed_joins = {"INNER", "LEFT", "RIGHT", "FULL", "CROSS"}
+            allowed_joins = {"INNER", "LEFT", "RIGHT", "FULL"}
             if join_type not in allowed_joins:
                 raise _bad(f"unsupported join type {join_type!r}")
             return (
@@ -978,21 +955,27 @@ class PipelineEngine:
 
         elif t == StepType.WINDOW:
             function = cfg.get("function", "ROW_NUMBER").upper()
+            col = cfg.get("column", "")
             partition_by = cfg.get("partition_by", [])
             order_by = cfg.get("order_by", "")
-            alias = cfg.get("alias", "window_result")
+            alias = cfg.get("alias") or "window_result"
             if not order_by:
                 raise _bad("no order_by")
-            allowed_win = {"ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD", "SUM", "AVG", "COUNT", "MIN", "MAX", "NTILE"}
-            if function not in allowed_win:
+            if function in ("ROW_NUMBER", "RANK", "DENSE_RANK"):
+                argument = ""
+            elif function in ("SUM", "AVG", "MIN", "MAX", "LAG", "LEAD", "COUNT"):
+                if not col and function != "COUNT":
+                    raise _bad(f"no column for {function}")
+                argument = _q(col) if col else "*"
+            else:
                 raise _bad(f"unsupported window function {function!r}")
             partition_clause = ""
             if partition_by:
                 pb = ", ".join(f'{_q(c)}' for c in partition_by if c)
                 partition_clause = f"PARTITION BY {pb} " if pb else ""
             return (
-                f'SELECT *, {function}() OVER ({partition_clause}ORDER BY {_q(order_by)}) '
-                f'AS "{_sanitize_id(alias)}" FROM {_q(prev)}'
+                f'SELECT *, {function}({argument}) OVER ({partition_clause}ORDER BY {_q(order_by)}) '
+                f'AS {_q(alias)} FROM {_q(prev)}'
             )
 
         elif t == StepType.PIVOT:
@@ -1000,7 +983,7 @@ class PipelineEngine:
             pivot_col = cfg.get("pivot_column", "")
             agg_func = str(cfg.get("agg_function", "SUM")).strip().upper()
             # BUG-184: this used to be spliced raw into `USING <agg>(...)`.
-            if agg_func not in _PIVOT_AGG_FUNCTIONS:
+            if agg_func not in _AGGREGATE_FUNCTIONS:
                 raise _bad(f"unsupported aggregate function {agg_func!r}")
             if not values_col or not pivot_col:
                 raise _bad("values_column and pivot_column are both required")
@@ -1017,8 +1000,11 @@ class PipelineEngine:
             return f"UNPIVOT {_q(prev)} ON {cols} INTO NAME variable VALUE value"
 
         elif t == StepType.LIMIT:
-            n = cfg.get("count", 100)
-            return f"SELECT * FROM {_q(prev)} LIMIT {int(n)}"
+            try:
+                n = int(cfg["count"])
+            except (KeyError, TypeError, ValueError):
+                raise _bad("count must be a whole number") from None
+            return f"SELECT * FROM {_q(prev)} LIMIT {n}"
 
         elif t == StepType.CUSTOM_SQL:
             expression = cfg.get("expression", "").strip()

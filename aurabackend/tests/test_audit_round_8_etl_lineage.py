@@ -15,7 +15,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api_gateway.persistence import _extract_tables  # noqa: E402
-from api_gateway.routers.etl import ETLTransformStep, _build_transform_sql  # noqa: E402
 from pipeline.engine import PipelineEngine  # noqa: E402
 from pipeline.models import ProcessingStep, StepType  # noqa: E402
 
@@ -34,27 +33,27 @@ def con():
 
 
 def _etl_rows(con, steps):
-    sql = _build_transform_sql("src", steps, con=con)
+    sql = PipelineEngine().build_select(con, "src", steps)[0]
     return con.execute(f"SELECT status, score FROM ({sql}) ORDER BY score NULLS FIRST").fetchall()
 
 
 def test_bug497_single_column_nan_fill_in_text_column(con):
-    rows = _etl_rows(con, [ETLTransformStep(id="s1", type="fill_missing",
-                                            config={"column": "status", "value": "NaN"})])
+    rows = _etl_rows(con, [ProcessingStep(id="s1", type="fill_missing",
+                                          config={"column": "status", "value": "NaN"})])
     assert rows[0][0] == "NaN"
 
 
 def test_bug497_single_column_inf_fill_does_not_bind_to_inf_column(con):
-    rows = _etl_rows(con, [ETLTransformStep(id="s1", type="fill_missing",
-                                            config={"column": "score", "value": "inf"})])
+    rows = _etl_rows(con, [ProcessingStep(id="s1", type="fill_missing",
+                                          config={"column": "score", "value": "inf"})])
     filled = [r[1] for r in rows]
     assert 7.0 not in filled, "fill bound to the column named inf"
     assert math.inf in filled
 
 
 def test_bug497_star_fill_inf_does_not_bind_to_inf_column(con):
-    rows = _etl_rows(con, [ETLTransformStep(id="s1", type="fill_missing",
-                                            config={"column": "*", "value": "inf"})])
+    rows = _etl_rows(con, [ProcessingStep(id="s1", type="fill_missing",
+                                          config={"column": "*", "value": "inf"})])
     filled = [r[1] for r in rows]
     assert 7.0 not in filled
     assert math.inf in filled
@@ -63,8 +62,8 @@ def test_bug497_star_fill_inf_does_not_bind_to_inf_column(con):
 def test_bug497_star_fill_nan_into_integer_column(con):
     con.execute("CREATE TABLE ints (n INTEGER)")
     con.execute("INSERT INTO ints VALUES (NULL), (3)")
-    sql = _build_transform_sql("ints", [ETLTransformStep(
-        id="s1", type="fill_missing", config={"column": "*", "value": "NaN"})], con=con)
+    sql = PipelineEngine().build_select(con, "ints", [ProcessingStep(
+        id="s1", type="fill_missing", config={"column": "*", "value": "NaN"})])[0]
     vals = [r[0] for r in con.execute(f"SELECT n FROM ({sql})").fetchall()]
     assert any(isinstance(v, float) and math.isnan(v) for v in vals)
     assert 3 in vals
@@ -77,8 +76,8 @@ def test_bug497_single_column_non_finite_fill_by_column_type(con, col_type, fill
     # DECIMAL column rejects; it must promote to DOUBLE like the star path.
     con.execute(f"CREATE TABLE typed (v {col_type})")
     con.execute("INSERT INTO typed VALUES (NULL), ('3')")
-    sql = _build_transform_sql("typed", [ETLTransformStep(
-        id="s1", type="fill_missing", config={"column": "v", "value": fill})], con=con)
+    sql = PipelineEngine().build_select(con, "typed", [ProcessingStep(
+        id="s1", type="fill_missing", config={"column": "v", "value": fill})])[0]
     vals = [r[0] for r in con.execute(f"SELECT v FROM ({sql})").fetchall()]
     if col_type == "VARCHAR":
         assert sorted(vals) == sorted([fill, "3"])
@@ -90,8 +89,8 @@ def test_bug497_single_column_non_finite_fill_by_column_type(con, col_type, fill
 
 
 def test_bug497_finite_values_still_render_as_numbers(con):
-    rows = _etl_rows(con, [ETLTransformStep(id="s1", type="fill_missing",
-                                            config={"column": "score", "value": "2.5"})])
+    rows = _etl_rows(con, [ProcessingStep(id="s1", type="fill_missing",
+                                          config={"column": "score", "value": "2.5"})])
     assert sorted(r[1] for r in rows) == [1.5, 2.5]
 
 
@@ -158,7 +157,7 @@ def test_bug497_non_finite_fill_matches_the_column_case_insensitively(con):
     # Review: DuckDB resolves "amount" to column "Amount", so the type lookup must too.
     con.execute('CREATE TABLE mixed ("Amount" INTEGER)')
     con.execute("INSERT INTO mixed VALUES (NULL), (3)")
-    sql = _build_transform_sql("mixed", [ETLTransformStep(
-        id="s1", type="fill_missing", config={"column": "amount", "value": "NaN"})], con=con)
+    sql = PipelineEngine().build_select(con, "mixed", [ProcessingStep(
+        id="s1", type="fill_missing", config={"column": "amount", "value": "NaN"})])[0]
     vals = [r[0] for r in con.execute(f"SELECT * FROM ({sql})").fetchall()]
     assert any(isinstance(v, float) and math.isnan(v) for v in vals) and 3 in vals

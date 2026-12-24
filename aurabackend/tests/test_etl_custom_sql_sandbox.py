@@ -20,15 +20,14 @@ from __future__ import annotations
 import os
 import sys
 
+import duckdb
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from api_gateway.routers.etl import (  # noqa: E402
-    ETLTransformStep,
-    _build_transform_sql,
-    _validate_custom_sql,
-)
+from pipeline.engine import PipelineEngine  # noqa: E402
+from pipeline.models import ProcessingStep  # noqa: E402
+from shared.sql_expression_guard import validate_sql_expression as _validate_custom_sql  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -71,26 +70,26 @@ def test_validate_custom_sql_allows_plain_computation():
 
 
 def test_build_transform_sql_rejects_malicious_custom_sql_step():
-    """End-to-end through _build_transform_sql, the function ETL execute
+    """End-to-end through build_select, the function ETL execute
     actually calls -- proves the check is wired in, not just defined."""
     steps = [
-        ETLTransformStep(
+        ProcessingStep(
             id="s1", type="custom_sql",
             config={"sql": "SELECT * FROM read_csv_auto('/etc/passwd')"},
         )
     ]
     with pytest.raises(ValueError):
-        _build_transform_sql("source_data", steps)
+        PipelineEngine().build_select(None, "source_data", steps)[0]
 
 
 def test_build_transform_sql_allows_benign_custom_sql_step():
     steps = [
-        ETLTransformStep(
+        ProcessingStep(
             id="s1", type="custom_sql",
             config={"sql": "SELECT * FROM {{input}} WHERE 1=1"},
         )
     ]
-    sql = _build_transform_sql("source_data", steps)
+    sql = PipelineEngine().build_select(None, "source_data", steps)[0]
     assert "read_csv" not in sql.lower()
     assert "source_data" in sql
 
@@ -103,47 +102,48 @@ def test_build_transform_sql_rejects_malicious_add_column_step():
     verbatim with no guard call -- the exact vector BUG-053/082/083 closed
     for custom_sql, left wide open here."""
     steps = [
-        ETLTransformStep(
+        ProcessingStep(
             id="s1", type="add_column",
             config={"name": "leaked", "expression": "(SELECT column0 FROM read_csv_auto('/etc/passwd'))"},
         )
     ]
     with pytest.raises(ValueError):
-        _build_transform_sql("source_data", steps)
+        PipelineEngine().build_select(None, "source_data", steps)[0]
 
 
 def test_build_transform_sql_rejects_malicious_filter_step():
     """The filter step's `condition` reached `WHERE {condition}` verbatim
     with no guard call."""
     steps = [
-        ETLTransformStep(
+        ProcessingStep(
             id="s1", type="filter",
             config={"condition": "1=1) UNION SELECT * FROM read_csv_auto('/etc/passwd') --"},
         )
     ]
     with pytest.raises(ValueError):
-        _build_transform_sql("source_data", steps)
+        PipelineEngine().build_select(None, "source_data", steps)[0]
 
 
 def test_build_transform_sql_allows_benign_add_column_step():
     steps = [
-        ETLTransformStep(
+        ProcessingStep(
             id="s1", type="add_column",
             config={"name": "doubled", "expression": "score * 2"},
         )
     ]
-    sql = _build_transform_sql("source_data", steps)
-    assert "read_csv" not in sql.lower()
-    assert '"doubled"' in sql
+    conn = duckdb.connect(":memory:")
+    conn.execute("CREATE TABLE source_data AS SELECT 21 AS score")
+    sql = PipelineEngine().build_select(conn, "source_data", steps)[0]
+    assert conn.execute(sql).fetchall() == [(21, 42)]
 
 
 def test_build_transform_sql_allows_benign_filter_step():
     steps = [
-        ETLTransformStep(
+        ProcessingStep(
             id="s1", type="filter",
             config={"condition": "score > 50"},
         )
     ]
-    sql = _build_transform_sql("source_data", steps)
+    sql = PipelineEngine().build_select(None, "source_data", steps)[0]
     assert "read_csv" not in sql.lower()
     assert "score > 50" in sql

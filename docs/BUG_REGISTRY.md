@@ -6290,3 +6290,59 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** a copy is called `<connection>__<table>.parquet`, and every character outside `A-Z a-z 0-9 _ . -` became `_`: "Order Items" and "Order_Items" were one file, and all names without a Latin letter were `x`. Two connections may have had the same name. On the server `Orders` and `orders` are two files, but DuckDB compares table names without capitals, so the second one loaded replaced the first.
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
+
+## BUG-710: "Fill all gaps" does nothing after another step, and turns whole numbers into decimals
+- **Status:** fixed
+- **Found by:** reading the two step builders side by side, 2026-12-24. `aurabackend/pipeline/engine.py`, `aurabackend/api_gateway/routers/etl.py`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** to find the columns with gaps, the engine asked DuckDB to describe the previous step as if it were a table. It is one only for the first step; after that it exists nowhere but inside the query being built, so the question failed and the failure meant "nothing to fill". `/etl/execute` had its own copy of the code, which fell back to the source file's columns. Both wrote the value 0 as `0.0`.
+- **Failure scenario:** a pipeline pivots sales by region and fills the gaps with 0. The gaps stay, and the run is a success. From the Visual Builder, the same step after a rename fails with an internal error. An `id` column with a gap comes out as `1.0, 2.0`. One column with "Mean" got the fallback value instead of the mean, or nothing. A word as the value failed the run when a date column had a gap.
+- **Fix:** the step looks at the chain built so far, and an error there is an error. The value is written as the number or the text that was given, and only into columns it fits; a named column that it does not fit is an error that says so (`pipeline/fill_missing.py`). The scan runs in the worker thread and no longer holds up every other request. Tests in `test_pipeline_step_semantics.py`.
+
+## BUG-713: The Visual Builder's run skips a step it cannot read and reports success
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/etl.py`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** BUG-281 made the pipeline engine refuse a step without usable settings. `/etl/execute` had a step builder of its own that still counted such a step as skipped, in the server log only. A setting under another name was ignored by both: a limit of `{"rows": 10}` kept 100 rows.
+- **Failure scenario:** `/etl/natural-language` told the AI the names of the steps but not of their settings. The AI guessed, `/etl/execute` skipped the steps, and the caller got the untouched file as a success. "Deduplicate by columns" also left a column `_rn` in the output, and `COUNT(*)`, the form's own example, failed.
+- **Fix:** one step builder, the engine's, for both. A step has a list of the settings it reads (`STEP_SETTINGS`); any other name, a missing one or an unknown step type is an error that names the step, and the caller sees it instead of "an internal error". The AI is given the names. Tests in `test_pipeline_step_semantics.py`, among them one that runs every step type through both endpoints, first in the chain and later.
+
+## BUG-715: A pipeline saved from the Visual Builder does something else when it is run from "Saved"
+- **Status:** fixed for running; the screen itself still opens an AI pipeline's steps in forms that read other names (next change)
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/models.py`, `frontend/src/pages/PipelinesPanel.tsx`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** the two builders called the same settings by different names (`order` and `direction`, `func` and `function`, `to_type` and `new_type`, ...). Saving stored the one, running read the other.
+- **Failure scenario:** sort by amount, descending, save, run from "Saved": the smallest amounts come first. A sum comes out as a count. Filters, casts, fills and custom SQL fail, and a pipeline with a rename cannot be saved at all.
+- **Fix:** `ProcessingStep` reads both names and keeps one, so pipelines that were saved before work too. Test `test_the_etl_names_of_the_settings_work_in_both`.
+
+## BUG-716: Steps after a cast or a fill still read the old column
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/engine.py`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** a cast wrote a new column `price_cast` and a fill of one column wrote `price_filled`. Nothing told the user, the AI or the next step. Names given to new columns were changed too: "Total sales" became `Total_sales`. A column added under an existing name became `amount_1`.
+- **Failure scenario:** "fill empty prices with 0, then average the price per shop" averages without the filled prices. "Make price a number, then sum it" fails, because the sum still reads text. "Add up the sales as Total sales and sort by it" fails, because there is no such column.
+- **Fix:** each step changes the column it names, and a new column gets the name it was given. **Changed on purpose:** a saved pipeline that refers to `..._cast` or `..._filled` now fails and says that there is no such column. Tests in `test_pipeline_step_semantics.py`.
+
+## BUG-717: 7 of the 11 window functions can never run
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/engine.py`, `aurabackend/pipeline/generator.py`.
+- **Severity:** medium
+- **Root cause:** the step had no setting for the column to work on, so `SUM`, `AVG`, `MIN`, `MAX`, `LAG`, `LEAD` and `NTILE` were called without one. A `CROSS` join was offered as well and got an `ON` that it cannot have.
+- **Failure scenario:** "add a running total of sales by date" always fails.
+- **Fix:** the step takes a `column`, and the AI is told about it. `NTILE` and `CROSS`, which never worked, are no longer on the lists. Test `test_every_window_function_runs`.
+
+## BUG-719: A run of the Visual Builder has no time limit
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/etl.py`.
+- **Severity:** medium
+- **Root cause:** BUG-288 stopped a pipeline's steps after 300 seconds; `/etl/execute` was not part of it.
+- **Failure scenario:** a custom SQL step that multiplies a table by itself keeps the server's processors busy until the gateway restarts, and anyone may register.
+- **Fix:** both run their steps through `run_steps`. Test `test_steps_that_run_too_long_are_stopped`.
+
+## BUG-721: The gateway's Python client covers half of its API
+- **Status:** open
+- **Found by:** checking which API descriptions BUG-713 changes, 2026-12-24. `aurabackend/openapi.json`, `.github/workflows/ci.yml`.
+- **Severity:** low
+- **Root cause:** the other services' descriptions are written anew from the running code in CI ("SDK Codegen Sync"). The gateway's is a file from an early version: 85 paths, while the gateway has 173. The check compares the client with that file, so it is always green.
+- **Failure scenario:** someone installs `aura_gateway_client` and finds nothing for audits, self-healing or saved questions.
+- **Fix:** not yet. Write the gateway's description in `scripts/regen_all_sdks.py` like the others'.
