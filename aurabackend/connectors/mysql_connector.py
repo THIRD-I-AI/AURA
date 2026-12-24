@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import aiomysql
+from pymysql.constants import CLIENT, CR
 
 from connectors.sql_limit import with_row_limit  # noqa: E402
 from shared.db_tls import build_ssl_context
@@ -16,6 +17,19 @@ from shared.sql_identifiers import quote_mysql_identifier  # BUG-546: not the AN
 from .base import BaseConnector, ConnectorConfig
 
 logger = logging.getLogger("aura.connectors.mysql")
+
+_request_authentication = aiomysql.Connection._request_authentication
+
+
+async def _request_authentication_as_asked(self: aiomysql.Connection) -> None:
+    # BUG-679: given an ssl context, aiomysql still logs in without encryption when the server's greeting offers
+    # none. Nothing protects that greeting: anyone on the path can take the offer out of it.
+    if self._ssl_context and not self.server_capabilities & CLIENT.SSL:
+        raise aiomysql.OperationalError(CR.CR_SSL_CONNECTION_ERROR, "The server offers no encrypted connection")
+    await _request_authentication(self)
+
+
+aiomysql.Connection._request_authentication = _request_authentication_as_asked
 
 
 class MySQLConnector(BaseConnector):
