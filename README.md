@@ -2,9 +2,10 @@
 
 # AURA
 
-### Auditable Causal Analytics Platform
+### Data work you can check
 
-**Ask questions about your data in plain English and get answers you can re-derive, verify, and defend.**
+**Ask questions of your data in plain English, have every batch a pipeline loads checked, and test
+whether one thing caused another. Each result shows the query, the repair or the method behind it.**
 
 [![CI](https://github.com/THIRD-I-AI/AURA/actions/workflows/ci.yml/badge.svg)](https://github.com/THIRD-I-AI/AURA/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -12,9 +13,11 @@
 
 </div>
 
-AURA is a FastAPI microservices platform behind a single API gateway, driven by a React cockpit.
-Natural-language questions become executed-and-critiqued SQL; causal and forensic-financial audits are
-ED25519-signed and appended to a hash-chained ledger; and a MAPE-K worker watches ingestion for drift.
+AURA does the work of three roles in one app. The **analyst** asks a question and gets SQL that ran, its
+rows and a chart. The **engineer's** pipelines have each batch compared with its source's own history, and
+repaired only where the batch proves the repair. The **scientist's** causal tests come with checks that try
+to break them, and end in a signed certificate anyone can verify. It is a FastAPI backend behind one API
+gateway, with a React app in front.
 
 > **Read this first.** This README aims to be accurate rather than flattering. Several capabilities
 > below are real and verified end-to-end; several are partial and marked as such. The
@@ -27,31 +30,35 @@ ED25519-signed and appended to a hash-chained ledger; and a MAPE-K worker watche
 
 | Capability | State | What that actually means |
 |---|---|---|
-| NL → SQL chat over your uploads | ✅ Working | Executed on DuckDB, returns rows + chart + narrative. Independent-verification cross-check (DPC) exists but is **off by default** on chat (`AURA_DPC_CHAT_ENABLED=0`) — see [Known gaps](#known-gaps-we-are-not-papering-over). |
-| Causal / counterfactual engine | ✅ Working | 7 estimators + refuters + E-value sensitivity; results replay byte-for-byte. `double_ml` silently falls back to plain linear regression if `econml` isn't installed, with no signal to the caller. |
+| NL → SQL chat over your uploads | ✅ Working | Executed on DuckDB, returns the SQL, its rows, a chart and a narrative. A second calculation in pandas (DPC) works the answer out again and says `verified`, `mismatch` or `skipped`; `AURA_DPC_CHAT_ENABLED=0` turns it off. |
+| Causal / counterfactual engine | ✅ Working | 7 estimators + refuters + E-value sensitivity; results replay byte-for-byte. Without `econml` installed, `double_ml` runs as plain linear regression and its estimate says `degraded: true`. |
 | Forensic financial audit (PCAOB-aligned) | ✅ Working | Benford / three-way match / expectation analytics; signed AS-1215 completion doc. |
 | Signed, tamper-evident audit ledger | ✅ Working | Hash chain + Merkle root; `/audit/ledger/verify` returns an `ok` flag the UI trusts. |
 | Public certificate verification | ✅ Working | Anyone can verify a signed certificate by hash without an account. |
-| Drift **detection** (UASR) | ✅ Working | Schema, statistical (KL + Wasserstein martingale), and semantic drift, live. |
-| Drift **repair** (UASR auto-heal) | ✅ Working | Demonstrated end-to-end on live production (2026-09-09/10): a Kafka bootstrap that permanently disabled itself after one failure, and failed heals silently reported as successful, were both root-caused and fixed. **Auto-deploy is unconditional by default** (`UASR_RISK_TIERED=false`) — the human-approval gate is opt-in, not the default. See [Self-healing](#self-healing-what-is-and-is-not-automatic). |
+| Drift **detection** (UASR) | ✅ Working | Schema, statistical and semantic drift, on every batch that a pipeline, an ETL job or a stream loads. |
+| Drift **repair** (UASR) | ✅ Working, for what a batch proves | Four repairs, each applied only when the batch's own values prove it. Rows no proof covers are held back with the reason and never written; repeated ids and extra empty cells are reported. In the seeded benchmark: no wrong repair in 10,857 repaired batches, and about half the faults on public datasets come back right on their own. See [Self-healing](#self-healing-what-is-and-is-not-automatic). |
 | Multi-tenant isolation | 🟡 Partial | Enforced on uploads, files, query history, workspaces, semantic models, synthetic jobs, collab rooms, streaming topics, HITL decisions. **Not** on several metadata tables, and JWT/tenant enforcement itself is off by default outside a recognized production environment — see [Tenancy](#tenancy-exactly-what-is-scoped). |
-| Human-in-the-loop approval queues | ✅ Working | Exception queue and Healing Queue; approve/reject decisions are themselves signed. A separate, older job-approval REST pair (`/jobs/{id}/approve|cancel`) always 404s — kept only so the published OpenAPI contract stays valid, and approves nothing. |
-| Deployment | 🟡 Single-node | Runs live on one small EC2 instance via `deploy/aws-free-tier/`. No HA, no autoscaling, single uvicorn worker. |
-| Backups | 🟡 Script only | `deploy/aws-free-tier/backup.sh` exists; no scheduled off-box retention is configured for you. |
+| Human-in-the-loop approval queues | ✅ Working | Exception queue: decisions are signed and kept. Healing Queue: proposals no batch can prove wait for a person; those decisions are stored with who made them, but **not signed**. A separate, older job-approval REST pair (`/jobs/{id}/approve|cancel`) always 404s — kept only so the published OpenAPI contract stays valid, and approves nothing. |
+| Deployment | 🟡 Single-node | Runs live on one small EC2 instance via `deploy/aws-free-tier/`: the gateway, UASR, the frontend and Caddy. The gateway opens database connections and runs the schedules of saved queries itself; the other services are not there, and no screen needs them. No HA, no autoscaling, single uvicorn worker. |
+| Backups | ✅ Nightly on the live server | `deploy/aws-free-tier/backup.sh` runs from cron, copies the backup off the box to S3, and `/health` reports when the last good one is too old. A new server needs the cron line added by hand: see that folder's README. |
 
 <details>
 <summary><b>Known gaps we are not papering over</b></summary>
 
 - **Tenant columns are missing on some metadata tables** (`data_sources`, `documents`,
-  `document_embeddings`, `schema_columns`, `dar_insights`, `dataset_profiles`). Reads over those
-  tables are not tenant-filtered. `semantic_models` had the same defect and is now scoped.
-- **The internal pub/sub bus is tenant-blind** — `webhook_dispatcher` subscribes with `"*"`.
+  `document_embeddings`, `schema_columns`, `dar_insights`). Reads over those tables are not
+  tenant-filtered. `semantic_models` and `dataset_profiles` had the same defect and are now scoped.
+- **The internal pub/sub bus carries every tenant's events.** `webhook_dispatcher` listens to all of them
+  and delivers each only to webhooks of the workspace it belongs to; the bus itself does not enforce that.
 - **One uvicorn worker.** Any blocking call inside an async handler stalls every concurrent request.
   Blocking work is offloaded with `asyncio.to_thread`, but that is a discipline, not an enforced
   boundary.
-- **UASR repair state is in-memory.** A restart drops deployed shims silently.
-- **`docker-compose.prod.yml` host-publishes internal service ports.** The live free-tier stack does
-  not use that file; do not deploy it as-is on a public host.
+- **The Healing Queue asks for approval without showing what a proposal does.** Its code comes from a
+  template and runs on that source's later batches once approved, so read it first
+  (`shim_code` in `GET /api/v1/uasr/recovery/pending`). The decision leaves no signed record.
+- **`docker-compose.prod.yml` and the Helm chart keep no volume for UASR's receipt keys or for stream
+  output.** A redeploy there starts a new signing key and drops the files a stream wrote. The live
+  single-node stack keeps both.
 - **JWT/audit/auth-mode enforcement is off by default outside a recognized production environment.**
   `config.py`'s production check is an inverted allowlist (only explicit dev/test/local/demo names
   count as non-production); anything else is treated as production and hard-fails startup if these
@@ -60,8 +67,6 @@ ED25519-signed and appended to a hash-chained ledger; and a MAPE-K worker watche
 - **PII masking middleware is implemented but not wired into the shared service factory**
   (`shared/service_factory.py::create_service()`) that every microservice's middleware stack is built
   from — it does not run on the standard request/response path.
-- **`UASR_RISK_TIERED` defaults to `false`.** Validated self-heal shims auto-deploy unconditionally by
-  default; the human-approval gate is opt-in, not the default posture.
 
 </details>
 
@@ -91,16 +96,15 @@ Most "chat with your data" tools trust an LLM's SQL because it parses, produce a
 reconstruct later, and break the moment an upstream column is renamed. AURA attacks those three
 failure modes directly:
 
-1. **Verified, not merely generated.** Generated SQL executes against a real engine (DuckDB), is
-   critiqued by a second agent, and — for causal work — cross-checked by an independent computational
-   paradigm (a sandboxed pandas re-solve, "DPC").
-2. **Everything consequential is signed.** Audits serialize to canonical JSON, hash (SHA-256), sign
-   (ED25519), and append to a hash-chained ledger with a Merkle root. A decision can be replayed and
-   verified by someone who does not trust you.
-3. **Drift is detected, not discovered in a quarterly review.** The UASR worker watches ingestion for
-   schema, statistical, and semantic drift instead of letting pipelines silently produce wrong
-   numbers. What it does *after* detection is scoped honestly
-   [below](#self-healing-what-is-and-is-not-automatic).
+1. **Checked, not merely generated.** Generated SQL runs on a real engine (DuckDB), and where it can, a second
+   calculation in pandas works out the same answer from the same tables. The reply says whether the two
+   agree. A causal estimate comes from more than one method and faces checks that try to break it.
+2. **Audits and repairs leave a signed record.** An audit serializes to canonical JSON, is hashed (SHA-256)
+   and signed (ED25519), and joins a hash-chained ledger with a Merkle root. Every batch UASR heals returns
+   a signed receipt. Someone who does not trust you can verify either. Chat answers are not signed.
+3. **Drift is caught before the data lands.** Each batch is compared with its source's own history before
+   your steps run. What the batch proves is repaired; the rest is held with the reason
+   ([below](#self-healing-what-is-and-is-not-automatic)).
 
 The platform ships as one authenticated web app — the **Workbench cockpit** — plus a public audit
 front door where anyone can verify a signed certificate by its hash.
@@ -150,7 +154,10 @@ front door where anyone can verify a signed certificate by its hash.
   instruction, with sources/sinks/transforms rendered from backend schemas.
 - **Connectors** for PostgreSQL, MySQL, BigQuery, and DuckDB behind a registry the UI renders
   generically; optional Kafka source and HMAC-signed inbound/outbound webhooks.
-- **UASR drift watch** on incoming micro-batches — see the dedicated section below.
+- **A heal step on every load.** Each source's rows go through UASR before the first transform. Rows it holds
+  go to the pipeline's own quarantine table with the reason — see the dedicated section below.
+- **The same check for pipelines outside AURA.** `POST /api/v1/uasr/heal`, or the Python client in
+  `uasr_sdk/` — [`docs/UASR_QUICKSTART.md`](docs/UASR_QUICKSTART.md).
 
 </details>
 
@@ -231,8 +238,8 @@ Canonical ports are below. **Local dev may differ:** `aurabackend/start_all.ps1`
 
 `GET /system/health` polls seven of these plus itself, so a fully-up local stack reports **8 healthy
 services**; orchestration (8006) is not in the roll-up. The single-node cloud deploy runs a reduced
-stack (gateway, UASR, Redis, frontend, Caddy), so `/system/health` there reports only what it can
-reach — expect fewer than 8.
+stack (gateway, UASR, frontend, Caddy), so `/system/health` there reports only what it can reach —
+expect fewer than 8.
 
 ---
 
@@ -249,10 +256,10 @@ Tracing a plain-English question through `aurabackend/api_gateway/routers/chat.p
    `audit`. Conversational replies short-circuit; `pipeline` builds and saves a real ETL pipeline;
    `audit` runs the forensic auditor and returns a signed certificate.
 4. **NL → SQL.** `run_orchestrator` (LangGraph) generates SQL through `shared/llm_provider`
-   (Groq → Gemini → Ollama → OpenAI auto-detection with fallback and response caching); a critic
-   reviews it; DPC optionally re-solves the question with a sandboxed pandas program and compares.
-5. **Execution.** SQL runs on DuckDB. Rows, columns, an optional chart spec, and a conclusion are
-   collected into a typed response. Errors are humanized rather than leaked verbatim.
+   (Groq → Gemini → Ollama → OpenAI auto-detection with fallback and response caching).
+5. **Execution and second calculation.** SQL runs on DuckDB. DPC then re-solves the question with a pandas
+   expression over the same tables and compares the two results. Rows, columns, an optional chart spec, and
+   a conclusion are collected into a typed response. Errors are humanized rather than leaked verbatim.
 6. **Persistence + signing.** The query is recorded in tenant-scoped history. For audits, the
    completion document is built, ED25519-signed, and persisted to the ledger; `/verify/<hash>` then
    checks the signature independently of the app that produced it.
@@ -261,48 +268,57 @@ Tracing a plain-English question through `aurabackend/api_gateway/routers/chat.p
 
 ## Self-healing: what is and is not automatic
 
-This is the most over-claimed idea in the category, so here is the precise state.
+This is the most over-claimed idea in the category, so here is the precise state. The rules are in
+[ADR-002](docs/design/ADR-002-autonomous-self-healing-pipelines.md).
 
-**Verified working.** The MAPE-K loop runs live. It detects schema drift, statistical drift (KL
-divergence, plus a Wasserstein martingale detector), and semantic drift on incoming micro-batches,
-diagnoses a cause, synthesizes a candidate repair shim, and validates it before anything is deployed.
-Proposals can be routed to a **Healing Queue** for signed human approval
-(`/api/v1/uasr/recovery/pending|approve|reject`), and `Hᵤ` healing metrics are exposed.
+**When it runs.** Every source a batch pipeline or an ETL job loads, and every micro-batch of a stream, goes
+through UASR's `/uasr/heal` before any transform reads it. The first load of a source becomes its baseline.
+If UASR cannot answer, nothing is written.
 
-**Demonstrated end-to-end**, live: a staged-deployment schema-rename drift was detected, diagnosed,
-repaired, and auto-deployed with zero residual KL divergence, and a synthetic numeric unit-scale bug
-against real NYC taxi data auto-deployed the same way (see [Proven on real data](#proven-on-real-data)
-below). **Still not demonstrated for arbitrary drift**, though — two concrete gaps remain, both in the
-code:
+**What happens to a batch.**
 
-- The actuator only emits a real transform when `max_kl > zeta * 5`
-  (`aurabackend/uasr/actuator_agent.py:300`). On observed drift of `max_kl ≈ 3.43` against an adaptive
-  `zeta ≈ 1.65` (threshold 8.25), it emits a **no-op monitor shim**, which then fails validation by
-  construction. The band is tuned to avoid false repairs; the cost is that ordinary drift is detected
-  and reported rather than repaired.
-- Clipping — the current repair primitive — is the wrong operation for a distribution **location
-  shift**: applying it can leave `post_kl > pre_kl`. Validation catches that, so nothing bad ships, but
-  it means the repair library is narrower than the detector.
+| What arrived | What AURA does |
+|---|---|
+| A column under a new name | Renames it back when only case or separators differ, or when at least 99% of its values fit the missing column and no other column comes close |
+| Numbers sent as text | Casts them back when every value survives the round trip; a cell that cannot (`N/A`) holds its row, and the rest load |
+| A column in another unit | Restores it only when exactly one power of ten fits and every value comes back exact. **Dollars that switch to integer cents are usually held, not repaired** |
+| A new column | Keeps it |
+| A missing column, values far from their history, anything else | Holds the batch |
+| Repeated ids, more empty cells than usual | Raises an alert and loads the rows as sent |
 
-**Also true:** risk-tiered auto-deploy is **opt-in and off by default** (`UASR_RISK_TIERED=false`,
-`aurabackend/uasr/service.py:98`). Deployed shims are applied from a process-local, in-memory registry,
-but it is rehydrated from the DB's `DEPLOYED` `RecoveryRecord` rows on every startup
-(`service.py:220-258`, `hydrate_deployed_shims`), so a restart or a second replica does not silently
-stop healing previously-healed sources.
+**Held rows are never lost and never written to the destination.** They go to the pipeline's own quarantine
+table with the reason and the original row, and the run is marked `degraded`.
 
-One sentence for a slide: *AURA reliably tells you the pipeline drifted, proposes a repair, and will
-not deploy one it cannot validate.*
+**After a repair**, the next three batches are checked against the baseline. If they contradict the repair it
+is rolled back and not applied again for a while.
 
-### Proven on real data
+**What a person decides.** For a fault nothing proves, UASR writes a proposal from a template and puts it in the
+**Healing Queue** (`/api/v1/uasr/recovery/pending|approve|reject`). It touches no data until someone approves it;
+then its code runs on that source's later batches until it is rolled back.
 
-Not a synthetic-random-numbers demo: `scripts/uasr_benchmark_nyc_taxi.py` runs UASR against real NYC
-TLC taxi trip records, including a real, dated drift event (New York's congestion surcharge — enacted
-2019-01-01, collection actually began 2019-02-02 after a court injunction lifted; the
-`congestion_surcharge` column is 100% null in TLC's January 2019 file and populated starting February).
-Reproducible end to end with `python scripts/uasr_benchmark_nyc_taxi.py` — no docker, no LLM key, no
-staging access. Full numbers, including one honest negative result (the real event's downstream signal
-didn't cross the detector's threshold at this benchmark's sample size), are in
-[`docs/UASR_BENCHMARK_RESULTS.md`](docs/UASR_BENCHMARK_RESULTS.md).
+**The record.** Every answer carries a receipt signed with ED25519 and chained into the tenant's audit ledger, or says
+why it has none. A receipt holds counts, names and digests, never a cell value.
+
+**No outside AI.** Checking and repairing use rules and statistics only. A test fails the build if UASR gains a path
+to a model provider.
+
+### How often it is right
+
+A seeded benchmark in CI injects faults into data with known answers and compares every returned row. A change
+that repairs worse, or misses more, fails the build.
+
+| Lane | Batches with a fault | Came back right on their own | Repaired wrongly | Missed |
+|---|---|---|---|---|
+| Synthetic data | 7,500 | 70.7% | 0 | 0 |
+| Public datasets | 8,950 | 52.4% | 0 | 569 |
+| A stream over time | 977 | 79.0% | 0 | 9 |
+
+The rest were held for a person. Most of the 569 are repeated rows on tables with no declared key. One wrong-value
+case is open: in a batch that also holds a proven repair, a single value 100 times too large in a small-count
+column can pass as healed (BUG-621). Your data will differ.
+
+`docs/UASR_BENCHMARK_RESULTS.md` records an older benchmark on New York taxi trips, from when the recovery loop still
+deployed its own repairs.
 
 ---
 
@@ -320,8 +336,9 @@ single-user dev, unsafe in production, and the production config validators hard
 | Workspaces, approvals, audit ledger records | ✅ |
 | Semantic models (`semantic_models`) | ✅ (migration `c3e4f5a6b7c8`) |
 | `data_sources`, `documents`, `document_embeddings` | ❌ no tenant column yet |
-| `schema_columns`, `dar_insights`, `dataset_profiles` | ❌ no tenant column yet |
-| Internal pub/sub bus (`webhook_dispatcher`) | ❌ subscribes `"*"` |
+| Dataset profiles (`dataset_profiles`) | ✅ |
+| `schema_columns`, `dar_insights` | ❌ no tenant column yet |
+| Internal pub/sub bus | ❌ carries every tenant's events; `webhook_dispatcher` filters by workspace on delivery |
 
 The unscoped tables are tracked work, not an oversight being hidden. Treat a multi-tenant deployment as
 **not production-ready** until they carry a tenant column.
@@ -339,12 +356,12 @@ curl http://localhost:8000/system/health
 ```
 
 **The single-node cloud deploy is a different stack.** `deploy/aws-free-tier/docker-compose.yml`
-runs five containers (gateway, UASR, Redis, frontend, Caddy) and publishes only `80`/`443` through
-Caddy, so it wants a real domain and its own env file (`deploy/aws-free-tier/.env.example` — every
+runs four containers (gateway, UASR, frontend, Caddy) and publishes only `80`/`443` through Caddy, so it wants a real domain and its own env file (`deploy/aws-free-tier/.env.example` — every
 `AURA_*` value there is required, and `shared/config.py` refuses to boot without them). That folder
-also carries `bootstrap.sh` (fresh-box provisioning), the `Caddyfile`, and `backup.sh` (state
-snapshot). Do not use `docker-compose.prod.yml` on a public host: it host-publishes internal service
-ports.
+also carries `bootstrap.sh` (fresh-box provisioning), the `Caddyfile`, `backup.sh` (state snapshot) and
+a restore drill. `docker-compose.prod.yml` runs every service with PostgreSQL and publishes the frontend
+(80) and the gateway (8000); read its volume gap under
+Known gaps in the [status section](#status-at-a-glance) first.
 
 ### Option B — Local dev stack
 
@@ -452,6 +469,7 @@ Data-Analyst-Agent/
 │     └─ components/ui-kit/ — shadcn/ui primitives (the design system)
 ├─ sdk/                   — hand-written aura-counterfactual SDK
 ├─ sdk_clients/           — auto-generated per-service typed clients
+├─ uasr_sdk/              — Python client, CLI and demo for healing your own pipeline's batches
 ├─ scripts/               — codegen + dev helpers
 └─ docs/                  — SPRINTS.md, DEPLOYMENT.md, REPO_MAP.md, INVESTOR_DEMO.md, …
 ```
@@ -495,6 +513,8 @@ pre-push protocol.
 
 ## Further reading
 
+- **[`docs/UASR_QUICKSTART.md`](docs/UASR_QUICKSTART.md)** — attach UASR to a pipeline of your own: modes, limits, receipts.
+- **[ADR-002](docs/design/ADR-002-autonomous-self-healing-pipelines.md)** — the rules a repair must meet, and how they are measured.
 - **`ARCHITECTURE.md`** — deeper service topology.
 - **`ENTERPRISE.md`** — production hardening + compliance checklist.
 - **`STREAMING_FOUNDATIONS.md`** — formal math behind the streaming/self-healing primitives.

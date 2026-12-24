@@ -14,6 +14,11 @@ AURA is architected for the production shape that defeats those wrappers. It add
 
 ## Pillar 1 — Autonomous Runtime Self-Healing (UASR)
 
+> **Repairs work differently today ([ADR-002](docs/design/ADR-002-autonomous-self-healing-pipelines.md)).** This section describes the original design. Every load
+> now goes through `/uasr/heal`, which applies only repairs the batch itself proves and holds the rest. A generated
+> repair waits for a person, UASR calls no AI model, and the live server runs no Kafka. The README's
+> [Self-healing](README.md#self-healing-what-is-and-is-not-automatic) section has the current rules.
+
 ### The Global Industry Problem
 
 Modern enterprises lose billions in operational velocity to **schema and semantic data drift**. When an upstream data model modifies an identifier, introduces a syntax edge case (unquoted special characters, ampersands, four-byte unicode, regional date formats), or shifts the distribution of a column the downstream pipeline depends on, traditional pipelines crash with a fatal exception. Corporate metrics go stale; on-call data engineers triage manually; mean-time-to-recovery is measured in hours; the business loses the decision window the data was supposed to inform.

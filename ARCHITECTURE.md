@@ -162,6 +162,11 @@ pipelines are made self-healing — detailed below.
 
 ## UASR — where self-healing happens
 
+> **Repairs work differently today ([ADR-002](docs/design/ADR-002-autonomous-self-healing-pipelines.md)).** This section describes the original design. Every load
+> now goes through `/uasr/heal`, which applies only repairs the batch itself proves and holds the rest. A generated
+> repair waits for a person, UASR calls no AI model, and the live server runs no Kafka. The README's
+> [Self-healing](README.md#self-healing-what-is-and-is-not-automatic) section has the current rules.
+
 UASR sits **between the Kafka spine and the analytics lake**. Every micro-batch passes through a MAPE-K (Monitor–Analyze–Plan–Execute–Knowledge) loop; nothing reaches the lake unexamined, and nothing drifted reaches it unhealed.
 
 ```mermaid
