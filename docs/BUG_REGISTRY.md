@@ -5927,3 +5927,11 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-671: An empty SECRET_KEY passes the production check, and anyone can then sign an admin login
+- **Status:** fixed (PR #854)
+- **Found by:** testing the deployment guide's sentence "boot fails closed without the first four [secrets]", 2026-12-24.
+- **Severity:** critical for an installation whose `.env` has the line as both templates ship it (`SECRET_KEY=`). The live site is not affected: a token signed with the empty key, and one signed with the default, both got 401 there on 2026-12-24.
+- **Root cause:** the validator in `aurabackend/shared/config.py` refused only the literal default `change-me-in-production`. An empty value is a value, so it passed, and PyJWT signs and verifies with an empty key.
+- **Failure scenario:** `cp aurabackend/.env.prod.example .env`, one of the four secrets forgotten, `docker compose up`. Every service starts and reports healthy. `GET /api/v1/files` without a token answers 401; with a token that anyone makes as `jwt.encode({"sub": "x", "role": "admin", "org_id": "<any tenant>"}, "")` it answers 200.
+- **Fix:** production refuses an empty or blank `SECRET_KEY` like the default one, and the error says so. `tests/test_config.py` has both cases; they fail on the code before.

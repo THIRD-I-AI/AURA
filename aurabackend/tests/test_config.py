@@ -54,13 +54,14 @@ class TestAuraSettings:
         assert dev.is_production is False
         assert prod.is_production is True
 
-    def test_production_rejects_default_secret_key(self):
+    @pytest.mark.parametrize("known_to_everyone", ["change-me-in-production", "", "  "])
+    def test_production_rejects_a_secret_key_that_is_no_secret(self, known_to_everyone):
         from shared.config import AuraSettings
         with pytest.raises(ValueError, match="SECRET_KEY must be set in production"):
             AuraSettings(
                 _env_file=None,
                 ENVIRONMENT="production",
-                SECRET_KEY="change-me-in-production",
+                SECRET_KEY=known_to_everyone,
                 **self._PROD_VALID,
             )
 
