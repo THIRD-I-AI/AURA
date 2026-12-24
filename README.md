@@ -489,7 +489,7 @@ Vitest + Testing Library + Playwright. The frontend design system is mandatory â
 **Backend** (from `aurabackend/`):
 
 ```bash
-python -m ruff check --fix . --ignore E501,E402,F401,E701,E712
+python -m ruff check --fix .
 python -m pytest tests/<the_file_you_touched>.py --tb=short
 ```
 

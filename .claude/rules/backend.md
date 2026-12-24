@@ -24,9 +24,11 @@ paths:
 
 - The deployment runs **one uvicorn worker**. Anything blocking inside an async
   handler freezes every concurrent request for every tenant until it returns.
-- Offload blocking work with `asyncio.to_thread` — synchronous LLM calls, DuckDB
-  query execution, PDF rendering. `asyncio.wait_for` cannot save you: the loop
-  cannot service its own timer while stuck inside a blocking sync call.
+- Run blocking work with `asyncio.to_thread`. Ruff and `tests/test_code_rules.py` catch
+  a query, file, HTTP or AI call written straight into an async function. They miss one
+  inside a helper it calls, and plain computing such as rendering a PDF.
+  `asyncio.wait_for` cannot save you: the loop cannot service its own timer while
+  stuck inside a blocking sync call.
 - A background task must not write through an engine bound to a different event
   loop. The write fails silently, and so does the error handler if it writes to
   the same database.
@@ -35,10 +37,9 @@ paths:
 
 ## SQL identifiers and literals
 
-- There is **one** quoter: `shared/sql_identifiers.py` (`quote_identifier`,
-  `quote_literal`). It rejects a NUL byte, which can truncate a statement in some
-  drivers. Import it — never hand-roll a local `_q()`.
-- This matters because LLM-generated column names get spliced into raw DDL.
+- Names and values go into SQL through `quote_identifier` and `quote_literal` from
+  `shared/sql_identifiers.py`, never between quotes of your own:
+  `tests/test_code_rules.py` checks it.
 
 ## Service topology
 

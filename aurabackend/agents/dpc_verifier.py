@@ -18,6 +18,8 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel
 
+from shared.sql_identifiers import quote_identifier
+
 
 class VerificationResult(BaseModel):
     status: Literal["verified", "mismatch", "skipped"]
@@ -479,8 +481,7 @@ def extract_columns_rows(res: Any) -> Tuple[List[str], Optional[List[List[Any]]]
 async def materialize_table(table: str, tools: Any, max_rows: int) -> Optional[pd.DataFrame]:
     """Fetch the whole table via execute_sql → DataFrame, or None if too big / unreadable.
 
-    `table` is the sqlglot-extracted identifier (never raw user text); it is
-    re-quoted with double quotes for the SELECT.
+    `table` is the sqlglot-extracted identifier, without its quotes.
     """
     if tools is None:
         return None
@@ -488,7 +489,7 @@ async def materialize_table(table: str, tools: Any, max_rows: int) -> Optional[p
         # BUG-360: bounded in the query. The size check below used to run only after
         # the whole table had been fetched (twice over, as tuples and lists), so a
         # one-row COUNT(*) over a 5M-row table materialised all 5M rows to skip itself.
-        res = await tools.call("execute_sql", query=f'SELECT * FROM "{table}" LIMIT {int(max_rows) + 1}')
+        res = await tools.call("execute_sql", query=f"SELECT * FROM {quote_identifier(table)} LIMIT {int(max_rows) + 1}")
     except Exception:
         return None
     cols, rows = extract_columns_rows(res)
