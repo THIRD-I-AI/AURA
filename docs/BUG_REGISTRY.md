@@ -5927,3 +5927,11 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-663: "Add connection" offers three databases that can never hold a table
+- **Status:** fixed (PR #853)
+- **Found by:** calling the Connectors screen's own endpoints on the live site, 2026-12-23.
+- **Severity:** medium (the preselected choice in the form reports success and does nothing)
+- **Root cause:** the form offered every connector the registry calls available, DuckDB first because the list is sorted by name. An embedded database (DuckDB, DuckDB spatial, FAISS) may open only `:memory:` or a file in the caller's own uploads (BUG-232), and since BUG-477 uploads take only .csv, .xlsx, .json and .parquet, so there is never such a file. FAISS was also listed as available without its library: the registry checked that the connector class exists, and the class imports faiss only when it connects. No server image contains faiss.
+- **Failure scenario:** a new user opens "Add connection", leaves "DuckDB" and ":memory:" as they are, saves, and reads "Connected. Found 0 tables." With FAISS the connection is saved and then fails.
+- **Fix:** the form leaves out embedded databases (PostgreSQL, MySQL and BigQuery remain). The registry reports FAISS as available only where faiss is installed, so `POST /connections` refuses it with that reason. Regression tests: `ConnectorsPanel.test.tsx`, `test_connector_registry.py`; both fail on the old code.

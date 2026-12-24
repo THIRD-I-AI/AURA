@@ -21,6 +21,7 @@ frontend.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import threading
 from dataclasses import asdict, dataclass, field
@@ -260,6 +261,8 @@ def _seed_builtins() -> None:
             else "duckdb driver not installed"
         ),
     ))
+    # The connector imports faiss only when it connects, so its class exists without the library (BUG-663).
+    has_faiss = FAISSConnector is not None and importlib.util.find_spec("faiss") is not None
     register_connector(ConnectorSpec(
         id="faiss",
         name="FAISS (vector)",
@@ -289,9 +292,9 @@ def _seed_builtins() -> None:
             ),
         ],
         factory=(lambda cfg: FAISSConnector(cfg)) if FAISSConnector else None,
-        available=FAISSConnector is not None,
+        available=has_faiss,
         unavailable_reason=(
-            None if FAISSConnector
+            None if has_faiss
             else "faiss-cpu not installed (pip install -r requirements-multimodal.txt)"
         ),
     ))

@@ -6,6 +6,7 @@ get/available API and the entry-point discovery hook used by third-party
 plugins.
 """
 
+import importlib.util
 import json
 import os
 import sys
@@ -281,6 +282,19 @@ def test_create_connection_rejects_unavailable_driver(connections_client, monkey
         unregister_connector("needs-driver")
 
 
+def test_the_vector_store_is_available_only_where_its_library_is_installed(connections_client):
+    """BUG-663: its class exists without the library, so it was offered, saved, and then failed to connect."""
+    installed = importlib.util.find_spec("faiss") is not None
+    spec = get_connector("faiss")
+    assert spec.available is installed
+    resp = connections_client.post("/api/v1/connections", json={"name": "vec", "type": "faiss"})
+    assert resp.status_code == (200 if installed else 400), resp.text
+    if installed:
+        connections_client.delete(f"/api/v1/connections/{resp.json()['connection']['id']}")
+    else:
+        assert "faiss-cpu not installed" in resp.json()["detail"]["reason"]
+
+
 # BUG-165: POST /connections accepted an `extra` dict (and connectors like
 # BigQuery whose required settings live outside host/port/database/username/
 # password/ssl) and returned 200 while storing none of it. Silent data loss:
@@ -293,21 +307,19 @@ def _connection_count(client):
 def test_create_connection_stores_extra_and_never_returns_it(connections_client):
     """BUG-170: connector-specific settings are persisted (encrypted) instead of rejected."""
     resp = connections_client.post("/api/v1/connections", json={
-        "name": "vec", "type": "faiss", "database": "idx.faiss",
-        "extra": {"dimension": 384, "index_type": "zz-marker-hnsw"},
+        "name": "warehouse", "type": "bigquery",
+        "extra": {"project_id": "zz-marker-project", "credentials_json": {"type": "service_account"}},
     })
     assert resp.status_code == 200, resp.text
     conn = resp.json()["connection"]
-    # A distinctive string, not the number 384: the response carries a microsecond
-    # timestamp and "384" matches it about 1 run in 1000 (BUG-181).
-    assert "extra" not in conn and "config_encrypted" not in conn and "zz-marker-hnsw" not in json.dumps(conn)
+    assert "extra" not in conn and "config_encrypted" not in conn and "zz-marker-project" not in json.dumps(conn)
     connections_client.delete(f"/api/v1/connections/{conn['id']}")
 
 
 def test_create_connection_rejects_unknown_extra_keys(connections_client):
     before = _connection_count(connections_client)
     resp = connections_client.post("/api/v1/connections", json={
-        "name": "vec", "type": "faiss", "database": "idx.faiss", "extra": {"not_a_setting": 1},
+        "name": "warehouse", "type": "bigquery", "extra": {"not_a_setting": 1},
     })
     assert resp.status_code == 400
     assert resp.json()["detail"]["unsupported_fields"] == ["not_a_setting"]
