@@ -69,7 +69,7 @@ export default function QueryPanel(_props: IDockviewPanelProps) {
       {result?.final_query && <pre className="query-sql">{result.final_query}</pre>}
       {er?.verification?.status === 'mismatch' && (
         <div className="panel-warn-inline">
-          ⚠ DPC cross-check disagreed with this answer{er.verification.reason ? `: ${er.verification.reason}` : ''}
+          ⚠ A second calculation disagrees with this answer{er.verification.reason ? `: ${er.verification.reason}` : ''}
         </div>
       )}
       {er?.success !== false && er?.chart_spec && (er.chart_spec as ChartSpec).type !== 'table' && er?.data && er.data.length > 0 && (

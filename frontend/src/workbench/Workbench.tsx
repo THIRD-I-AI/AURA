@@ -47,6 +47,7 @@ import { LineageSummaryCard } from './cockpit/LineageSummaryCard';
 import { QueryHistoryTable } from './cockpit/QueryHistoryTable';
 import { SessionEventsFeed } from './cockpit/SessionEventsFeed';
 import type { Heal, FeedEv, HistoryEntry, CfState } from './cockpit/types';
+import { testResult } from './healing';
 import './workbench.css';
 
 const now = () => new Date().toTimeString().slice(0, 5);
@@ -189,9 +190,9 @@ function WorkbenchInner() {
           if (alive) setHealing(pending.map((p) => ({
             id: p.id,
             title: p.source_id || p.drift_event_id,
-            method: (p.generation_method || 'template').toUpperCase(),
+            check: testResult(p.validation_passed),
             safe: p.validation_passed === true,
-            sub: p.diagnosis || 'data-contract drift · awaiting reviewer',
+            sub: p.diagnosis || 'The data changed; no explanation was recorded.',
             state: 'pending' as const,
           })));
           if (alive) setHealingState('ok');
@@ -277,18 +278,18 @@ function WorkbenchInner() {
     }
   };
 
-  /* Real S41 HITL decisions — approve deploys the shim, reject pauses it.
-     Both are recorded server-side (signed override). */
+  /* Real S41 decisions: approve runs the repair on every new batch, reject drops it.
+     Both are saved with the caller's name and the time; neither is signed (BUG-643). */
   const decideHeal = async (id: string, ok: boolean) => {
     try {
       if (ok) await healingService.approve(id, 'workbench-ui'); else await healingService.reject(id, 'workbench-ui', 'rejected from workbench');
       setHealing((hs) => hs.map((h) => h.id === id ? {
         ...h, state: ok ? 'deployed' : 'rejected',
-        resolution: ok ? '✓ approved — shim deploying, override signed' : '✕ rejected — recovery halted',
+        resolution: ok ? '✓ Approved: it runs on every new batch' : '✕ Rejected: the data stays as it is',
       } : h));
-      pushFeed('HEAL', 'var(--warn)', `${ok ? 'approved' : 'rejected'} recovery ${id.slice(0, 10)}`);
-      if (ok) toast.success('Shim approved — deploying upstream');
-      else toast.warning('Healing proposal rejected');
+      pushFeed('HEAL', 'var(--warn)', `${ok ? 'approved' : 'rejected'} a repair for ${healing.find((h) => h.id === id)?.title ?? id.slice(0, 10)}`);
+      if (ok) toast.success('Repair approved');
+      else toast.warning('Repair rejected');
     } catch (e) {
       toast.error('Decision failed', { message: e instanceof Error ? e.message : 'service unreachable' });
     }
@@ -450,7 +451,7 @@ function WorkbenchInner() {
           <div className="grid grid-cols-[repeat(auto-fit,minmax(min(380px,100%),1fr))] gap-4 items-start">
             {showHealing && <HealingQueueApprovals healing={healing} pendingCount={pendingCount} decideHeal={decideHeal} />}
             {showPipes && <PipelinesStreamingPanel pipelines={pipelines} onDefinePipeline={() => setNav('Pipelines')} />}
-            {showLineage && <LineageSummaryCard ledger={ledger} />}
+            {showLineage && <LineageSummaryCard />}
           </div>
 
           {showHistory && <QueryHistoryTable history={history} />}

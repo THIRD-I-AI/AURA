@@ -3,7 +3,7 @@
    feed and query-history table via the callbacks Workbench.tsx passes down. */
 import { useRef, useState } from 'react';
 import { chatService, type VerificationResult } from '../../services/api';
-import { chatOutcome } from '../../services/chatResponse';
+import { chatOutcome, crossCheckNote } from '../../services/chatResponse';
 import RechartsVisualization, { type ChartSpec } from '../../components/RechartsVisualization';
 import type { Msg, HistoryEntry } from './types';
 
@@ -24,9 +24,9 @@ function describeChatError(err: unknown): string {
     return 'Your session has expired — please sign in again to continue.';
   }
   if (status !== null && status >= 500) {
-    return 'Commander is temporarily unavailable (server error) — try again shortly.';
+    return 'AURA is temporarily unavailable (server error). Try again shortly.';
   }
-  return 'Commander offline — showing the workflow with the connected gateway is required for live answers.';
+  return 'Could not reach AURA. Check your connection and try again.';
 }
 
 type Props = {
@@ -44,7 +44,7 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
     if (!q || thinking) return;
     if (chatInput.current) chatInput.current.value = '';
     setMessages((m) => [...m, { q }]);
-    setThinking('generator drafting SQL · critic reviewing…');
+    setThinking('Writing and running the SQL…');
     let sql: string | undefined; let critic: string | undefined; let answer = '';
     let columns: string[] | undefined; let rows: string[][] | undefined;
     let data: Record<string, unknown>[] | undefined; let chartSpec: ChartSpec | null | undefined;
@@ -59,7 +59,7 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
           // describe_table's row_count is the table size, not a query result --
           // and a failed run_sql must clear any earlier critic and surface its error.
           else if (ev.event === 'tool_result' && d.name === 'run_sql') {
-            critic = `verified · ${d.result?.row_count ?? 0} rows · sandboxed`;
+            critic = `ran · ${d.result?.row_count ?? 0} rows · ${crossCheckNote()}`;
             failed = false;
           } else if (ev.event === 'tool_error' && d.name === 'run_sql') {
             critic = `SQL failed: ${d.message ?? 'tool error'}`;
@@ -77,7 +77,6 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
       // a static "offline" message with no SQL, no execution, no answer,
       // in the default configuration. Fall back for real.
       if (err instanceof Error && err.message === 'commander_disabled') {
-        setThinking('commander disabled · falling back to gateway…');
         try {
           const resp = await chatService.sendMessage(q);
           const er = resp.execution_result;
@@ -100,8 +99,8 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
           // never showed a mismatch to the user it protects.
           verification = er?.verification;
           // BUG-389: say when the result was cut off at the server row cap.
-          critic = ok
-            ? `executed · ${er?.truncated ? 'first ' : ''}${er?.row_count ?? 0} rows${er?.truncated ? ' (cut off at the row limit)' : ''}`
+          critic = ok && sql
+            ? `ran · ${er?.truncated ? 'first ' : ''}${er?.row_count ?? 0} rows${er?.truncated ? ' (cut off at the row limit)' : ''} · ${crossCheckNote(verification)}`
             : undefined;
           answer = outcome.answer ?? outcome.error ?? 'Query failed.';
         } catch {
@@ -118,7 +117,7 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
       const last = m[m.length - 1];
       return [...m.slice(0, -1), { ...last, sql, critic, columns, rows, data, chartSpec, verification, answer: answer || '(no answer)' }];
     });
-    pushFeed('QUERY', 'var(--text2)', `commander run: ${q.slice(0, 48)}`);
+    pushFeed('QUERY', 'var(--text2)', `asked: ${q.slice(0, 48)}`);
     // BUG-518: a SQL string existing says nothing about whether it ran -- a
     // failed query must not be logged in history as 'executed'.
     setHistory((h) => [{ time: now(), q: q.length > 52 ? q.slice(0, 52) + '…' : q, engine: 'DuckDB', status: failed ? 'failed' : sql ? 'executed' : 'answered', cost: '—', dur: '—', by: 'you' }, ...h]);
@@ -128,16 +127,14 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
     <div className="aw-panel flex flex-col" data-testid="wb-chat">
       <div className="aw-panel-head" style={{ padding: '14px 18px' }}>
         <div className="text-base font-semibold">Ask AURA</div>
-        <div className="aw-chip aw-pill-outline">generator ⇄ critic</div>
-        <div className="aw-chip aw-pill-accent">DPC cross-check</div>
         <div className="flex-1" />
         <div className="text-2xs text-[var(--text3)]">DuckDB lake</div>
       </div>
       <div className="py-4 px-[18px] flex flex-col gap-3.5 max-h-[560px] overflow-y-auto">
         {messages.length === 0 && !thinking && (
           <div className="text-sm text-[var(--text3)] leading-[1.7] py-2.5 px-0">
-            No conversation yet. Ask about your loaded datasets — the commander generates SQL,
-            executes it in the sandbox, and streams the verified answer here.
+            Ask about the data you have loaded. AURA writes the SQL and runs it, and each
+            answer says whether a second calculation confirmed it.
           </div>
         )}
         {messages.map((m, i) => (
@@ -147,7 +144,7 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
             {m.critic && <div className="text-2xs text-[var(--text3)]">{m.critic}</div>}
             {m.verification?.status === 'mismatch' && (
               <div className="aw-mono border border-[var(--warn)] bg-[var(--sunken)] rounded-none py-2.5 px-3.5 text-xs leading-[1.5] text-[var(--warn)]">
-                ⚠ DPC cross-check disagreed with this answer{m.verification.reason ? `: ${m.verification.reason}` : ''}
+                ⚠ A second calculation disagrees with this answer{m.verification.reason ? `: ${m.verification.reason}` : ''}
               </div>
             )}
             {m.chartSpec && m.chartSpec.type !== 'table' && m.data && m.data.length > 0 && (
@@ -165,7 +162,7 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
         {thinking && <div className="aw-mono flex items-center gap-2.5 text-2xs font-medium text-[var(--text3)]"><span className="aw-spinner" />{thinking}</div>}
       </div>
       <div className="pt-3 px-[18px] pb-4 border-t border-[var(--hair)] flex gap-2">
-        <input ref={chatInput} aria-label="Ask AURA" onKeyDown={(e) => e.key === 'Enter' && ask()} placeholder="Ask anything about your data — SQL is generated, checked, and signed" className="aw-input flex-1 py-2.5 px-3.5 text-sm" />
+        <input ref={chatInput} aria-label="Ask AURA" onKeyDown={(e) => e.key === 'Enter' && ask()} placeholder="Ask a question about your data" className="aw-input flex-1 py-2.5 px-3.5 text-sm" />
         <button onClick={ask} disabled={thinking !== null} aria-busy={thinking !== null} className="aw-btn-accent text-sm py-2.5 px-[18px] disabled:opacity-50 disabled:pointer-events-none">Ask</button>
       </div>
     </div>

@@ -1,4 +1,4 @@
-/* Healing queue — real S41 HITL approve/reject on pending drift recoveries.
+/* Healing queue — approve/reject on repairs that wait for a person (S41).
    `healing` + `decideHeal` stay owned by Workbench.tsx: pendingCount (derived
    from `healing`) also feeds the nav badge, stat tiles, and the radar model. */
 import { useState } from 'react';
@@ -14,8 +14,8 @@ type Props = {
 const ACTION_CLASS = 'cursor-pointer text-2xs font-semibold rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50';
 
 export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Props) {
-  // BUG-143: a decision is a signed, WORM-logged override (approve also deploys
-  // a shim), so the first click only arms it; a second, explicit click commits.
+  // BUG-143: an approved repair changes every later batch from its source, so the
+  // first click only arms the decision; a second, explicit click commits it.
   const [armed, setArmed] = useState<{ id: string; ok: boolean } | null>(null);
   const commit = (id: string, ok: boolean) => { setArmed(null); decideHeal(id, ok); };
   return (
@@ -23,26 +23,26 @@ export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Pro
       <div className="aw-panel-head">
         <div className="aw-panel-title">Healing queue</div>
         {pendingCount > 0
-          ? <div className="aw-chip text-[var(--warn)] bg-[var(--warn-dim)]" style={{ fontWeight: 600 }}>{pendingCount} PENDING_APPROVAL</div>
-          : <div className="aw-chip aw-pill-accent" style={{ fontWeight: 600 }}>QUEUE CLEAR</div>}
+          ? <div className="aw-chip text-[var(--warn)] bg-[var(--warn-dim)]" style={{ fontWeight: 600 }}>{pendingCount} waiting</div>
+          : <div className="aw-chip aw-pill-accent" style={{ fontWeight: 600 }}>nothing waiting</div>}
       </div>
       <div className="pt-1.5 px-4 pb-3.5">
         {healing.length === 0 && (
           <div className="py-3.5 text-xs text-[var(--text3)] leading-[1.6]">
-            No pending recoveries — the MAPE-K loop is nominal. Drift proposals appear here for signed approval.
+            Nothing to decide. A repair AURA can&apos;t prove from the data waits here for a person.
           </div>
         )}
         {healing.map((h) => (
           <div key={h.id} className="py-[11px] border-b border-[var(--hair)]">
             <div className="flex items-center gap-2">
               <div className="aw-mono text-xs font-medium">{h.title}</div>
-              <div className={cn('aw-mono text-2xs font-bold rounded-none py-px px-[7px] border', h.safe ? 'text-[var(--accent)] bg-[var(--accent-dim)] border-[var(--accent)]' : 'text-[var(--warn)] bg-[var(--warn-dim)] border-[var(--warn)]')}>{h.method}</div>
+              <div className={cn('aw-mono text-2xs font-bold rounded-none py-px px-[7px] border', h.safe ? 'text-[var(--accent)] bg-[var(--accent-dim)] border-[var(--accent)]' : 'text-[var(--warn)] bg-[var(--warn-dim)] border-[var(--warn)]')}>{h.check}</div>
             </div>
             <div className="mt-[5px] text-2xs text-[var(--text3)]">{h.sub}</div>
             {h.state === 'pending' && armed?.id === h.id && (
               <div className="mt-2 flex flex-wrap items-center gap-[7px]" role="group" aria-label={`Confirm ${armed.ok ? 'approval' : 'rejection'} of ${h.title}`}>
                 <span className="text-2xs text-[var(--text2)]">
-                  {armed.ok ? 'Deploy this shim and sign the override?' : 'Reject this recovery and sign the override?'}
+                  {armed.ok ? 'Run this repair on every new batch from this source?' : 'Drop this repair and leave the data as it is?'}
                 </span>
                 <button
                   type="button"
@@ -70,7 +70,7 @@ export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Pro
                   onClick={() => setArmed({ id: h.id, ok: true })}
                   className="cursor-pointer text-2xs font-semibold text-[var(--accent)] bg-[var(--accent-dim)] border border-[var(--accent-bd)] rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
                 >
-                  Approve &amp; deploy
+                  Approve
                 </button>
                 <button
                   type="button"
@@ -84,7 +84,7 @@ export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Pro
             {h.resolution && <div className={cn('aw-mono mt-2 text-2xs font-medium', h.state === 'deployed' ? 'text-[var(--accent)]' : 'text-[var(--danger)]')}>{h.resolution}</div>}
           </div>
         ))}
-        <div className="pt-2.5 text-2xs text-[var(--text3)]">every approve/reject is a signed override in the WORM audit log</div>
+        <div className="pt-2.5 text-2xs text-[var(--text3)]">Each decision is saved with your name and the time.</div>
       </div>
     </div>
   );

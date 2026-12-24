@@ -5912,6 +5912,22 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** in the light theme 493 of 1,379 texts on the signed-in screens are below 4.5:1 (the grey labels 2.1:1, the terminal's dataset sizes 1.5:1), and 8 of 172 on the public pages.
 - **Fix:** PR #839. Both stylesheets take every colour from `tokens.css`, the light theme's text colours are deeper, and app panels are lighter than the page, as they are in the dark theme. `e2e/render-smoke.spec.ts` opens every screen in both themes and fails on any text under 4.5:1.
 
+## BUG-643: Screens call decisions and answers signed when nothing signs them
+- **Status:** fixed (PR #843)
+- **Found by:** checking the Healing Queue's wording against the code, 2026-12-23. Live today.
+- **Severity:** medium (false security claims, one of them on the public /audit page; no data is wrong)
+- **Root cause:** wording that was never true. A Healing Queue decision is a database row with a name and a time, plus one line in the request log; the only code that signs is `counterfactual_service/signing.py` (audits) and `uasr/receipts.py` (heal receipts), and nothing on the chat path uses either. The self-healing code never touches NetSuite or Workday: their adapters only map payloads in the ingestion service.
+- **Failure scenario:** the cockpit says "every approve/reject is a signed override in the WORM audit log"; Ask AURA says "SQL is generated, checked, and signed" for every answer, although the check can be skipped; /audit says pipelines repair themselves "across NetSuite, Workday, and Kafka", every override is signed and "nothing crosses the boundary unsigned or unmasked".
+- **Fix:** PR #843. The screens say what is true, in plain words, and each chat answer says whether the second calculation agreed, disagreed or did not run.
+
+## BUG-644: The Healing Queue asks a person to approve a repair without saying what it does
+- **Status:** open (next, stacked on PR #843)
+- **Found by:** the same check, 2026-12-23
+- **Severity:** medium (an approval changes every later batch from that source, on a guess the approver cannot see)
+- **Root cause:** `actuator_agent.py` treats its templates as guesses (a value that will not convert becomes empty, new columns are dropped, columns are renamed by their order, extreme values are cut) and holds them for a person. `GET /uasr/recovery/pending` returns the code, but no screen shows it or says what it does; some of these repairs change nothing at all.
+- **Failure scenario:** a source starts sending a new column; the queue shows "TEMPLATE" in the colour of success and "Approve & deploy"; approving it removes that column from every later batch.
+- **Fix:** return a plain sentence per template with each waiting repair, and show it with the code before the buttons.
+
 ## BUG-642: The cockpit counts the gateway's own checks as services, so it says "all systems verified" while the healing service is down
 - **Status:** fixed (PR #841)
 - **Found by:** naming the dots on the cockpit's radar, 2026-12-23: they were `db` and `data_dir`. Live since the radar shipped (63af4d7c); the live gateway's `/health` lists the same two.

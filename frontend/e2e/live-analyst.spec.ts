@@ -190,7 +190,7 @@ async function ask(page: Page, question: string): Promise<string> {
   await panel.getByRole('button', { name: 'Ask' }).click();
   // The pending row is the panel's own "working" signal; waiting for it to go
   // away is what distinguishes a slow answer from a finished one.
-  await expect(panel.getByText('generating SQL')).toBeHidden({ timeout: ANSWER_TIMEOUT });
+  await expect(panel.getByText('Writing and running the SQL')).toBeHidden({ timeout: ANSWER_TIMEOUT });
 
   const text = (await panel.innerText()).trim();
   expect(text, 'the assistant produced no answer at all').not.toBe('');

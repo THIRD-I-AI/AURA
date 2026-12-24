@@ -18,7 +18,7 @@ import { AskAuraChat } from '../AskAuraChat';
 async function ask(question = 'What is the total revenue?') {
   const user = userEvent.setup();
   render(<AskAuraChat pushFeed={vi.fn()} setHistory={vi.fn()} />);
-  await user.type(screen.getByPlaceholderText(/ask anything about your data/i), question);
+  await user.type(screen.getByPlaceholderText(/ask a question about your data/i), question);
   await user.click(screen.getByRole('button', { name: /ask/i }));
 }
 
@@ -118,7 +118,7 @@ describe('AskAuraChat commander fallback', () => {
     await ask();
 
     await waitFor(() => {
-      expect(screen.getByText(/DPC cross-check disagreed/i)).toBeInTheDocument();
+      expect(screen.getByText(/second calculation disagrees/i)).toBeInTheDocument();
     });
   });
 
@@ -175,7 +175,7 @@ async function askWithHistory(question = 'What is the total revenue?') {
   const setHistory = vi.fn();
   const user = userEvent.setup();
   render(<AskAuraChat pushFeed={vi.fn()} setHistory={setHistory} />);
-  await user.type(screen.getByPlaceholderText(/ask anything about your data/i), question);
+  await user.type(screen.getByPlaceholderText(/ask a question about your data/i), question);
   await user.click(screen.getByRole('button', { name: /ask/i }));
   await waitFor(() => expect(setHistory).toHaveBeenCalled());
   const updater = setHistory.mock.calls[0][0] as (h: { status: string }[]) => { status: string }[];
@@ -201,11 +201,11 @@ describe('AskAuraChat commander stream critic (BUG-516)', () => {
     await ask();
     await waitFor(() => expect(screen.getByText('I could not run that query.')).toBeInTheDocument());
     expect(screen.getByText(/SELECT bad_col FROM orders/)).toBeInTheDocument();
-    expect(screen.queryByText(/verified ·/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^ran ·/)).not.toBeInTheDocument();
     expect(screen.getByText(/Binder Error: column bad_col not found/)).toBeInTheDocument();
   });
 
-  it('still verifies a successful run_sql with its own row count', async () => {
+  it('shows a successful run_sql with its own row count, and claims no check that did not run', async () => {
     streamEvents([
       { event: 'tool_call', data: { name: 'describe_table', arguments: { table: 'orders' } } },
       { event: 'tool_result', data: { name: 'describe_table', result: { table: 'orders', row_count: 5000 } } },
@@ -214,7 +214,7 @@ describe('AskAuraChat commander stream critic (BUG-516)', () => {
       { event: 'text', data: { text: 'One.' } },
     ]);
     await ask();
-    await waitFor(() => expect(screen.getByText('verified · 1 rows · sandboxed')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('ran · 1 rows · not cross-checked')).toBeInTheDocument());
   });
 });
 

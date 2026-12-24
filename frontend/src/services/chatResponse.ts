@@ -26,3 +26,9 @@ export function chatOutcome(resp: QueryResponse): ChatOutcome {
   }
   return { ok, error: er?.error || resp.error_message || resp.message || 'Query failed.' };
 }
+
+/** What the second calculation said about an answer. A skipped check is not a pass. */
+export function crossCheckNote(verification?: { status?: string } | null): string {
+  if (verification?.status === 'verified') return 'cross-checked';
+  return verification?.status === 'mismatch' ? 'cross-check disagrees' : 'not cross-checked';
+}

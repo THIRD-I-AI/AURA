@@ -15,8 +15,8 @@ const recovery = {
   shim_code: null, decided_by: null, decision_note: null, decided_at: null, created_at: '2026-01-01T00:00:00Z',
 };
 
-// BUG-253: Approve/Reject signed a WORM override on one click, without the confirm
-// step the Cockpit's version of the same queue has.
+// BUG-253: Approve/Reject decided on one click, without the confirm step the
+// Cockpit's version of the same queue has.
 describe('HealingQueuePanel decisions need a confirming click (BUG-253)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -43,5 +43,20 @@ describe('HealingQueuePanel decisions need a confirming click (BUG-253)', () => 
     await user.click(screen.getByRole('button', { name: 'Reject' }));
     await user.click(screen.getByRole('button', { name: 'Confirm reject' }));
     await waitFor(() => expect(healingService.reject).toHaveBeenCalledWith('rec-1', 'workbench-operator', 'rejected via workbench'));
+  });
+
+  // BUG-643: a decision is a database row with a name and a time. Nothing signs it.
+  it('claims no signature, with and without a waiting repair', async () => {
+    const user = userEvent.setup();
+    const { container, unmount } = render(<HealingQueuePanel />);
+    await user.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(container).toHaveTextContent('Each decision is saved with your name and the time.');
+    expect(container).not.toHaveTextContent(/\bsign|WORM/i);
+    unmount();
+
+    vi.mocked(healingService.pending).mockResolvedValue([]);
+    const empty = render(<HealingQueuePanel />);
+    expect(await screen.findByText('Nothing to decide')).toBeInTheDocument();
+    expect(empty.container).not.toHaveTextContent(/\bsign|WORM/i);
   });
 });
