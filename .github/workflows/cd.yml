@@ -160,9 +160,11 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           # Production follows `latest`, so only main moves it. A manual run on a branch publishes under the branch's
-          # name: images to try on a server before the change is merged.
+          # name: images to try on a server before the change is merged. Each build of main also keeps its commit's id
+          # as a tag: without one, `latest` moves on and nothing can name the build before a bad one (BUG-711).
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,format=long,prefix=,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' }}
             type=semver,pattern={{version}}
           flavor: |
