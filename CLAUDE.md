@@ -124,8 +124,3 @@ stale.
 `docs/SPRINTS.md` (history up to September 2026).
 Returning after a gap: `docs/HANDOFF_2026-11-27.md`. Its rules on DuckDB, secrets and
 backups hold; its bug numbers and PR lists are from that day.
-
-<!-- SPECKIT START -->
-For additional context about technologies to be used, project structure,
-shell commands, and other important information, read the current plan
-<!-- SPECKIT END -->
