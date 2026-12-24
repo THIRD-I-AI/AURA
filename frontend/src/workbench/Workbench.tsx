@@ -22,13 +22,14 @@ import {
   getCurrentWorkspaceId,
   healingService,
   streamingService,
+  systemService,
   uploadService,
 } from '../services/api';
 import { motion } from 'motion/react';
 import { deckSwitch, maybe } from '../lib/motion';
 import { VIEW_REGISTRY } from './viewRegistry';
 import { ViewHost } from './views';
-import type { SystemRadarModel, Severity } from '../components/radar';
+import { radarServices, type RadarService, type SystemRadarModel, type Severity } from '../components/radar';
 import { NAV_GROUPS } from './navConfig';
 import { WorkbenchTopbar } from './WorkbenchTopbar';
 import { WorkbenchNav } from './WorkbenchNav';
@@ -83,8 +84,7 @@ function WorkbenchInner() {
   const [feed, setFeed] = useState<FeedEv[]>([]);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [ledger, setLedger] = useState<{ no: string; hash: string; intact: boolean } | null>(null);
-  const [health, setHealth] = useState<{ up: number; total: number } | null>(null);
-  const [services, setServices] = useState<Array<{ name: string; up: boolean }> | null>(null);
+  const [services, setServices] = useState<RadarService[] | null>(null);
   const [files, setFiles] = useState<number | null>(null);
   // BUG-398: a failed GET /files left `files` null and the tile skeleton spinning forever.
   const [filesError, setFilesError] = useState(false);
@@ -168,24 +168,17 @@ function WorkbenchInner() {
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 8000);
       try {
-        // Health → gateway up/down + per-service node list for the radar.
+        // Not awaited until the end: with a service down the gateway needs seconds to answer.
+        const servicesRead = systemService.health().then(radarServices).then(
+          (read) => { if (alive) setServices(read); },
+          // Keep the last-known services on the radar, but no longer call them healthy.
+          () => { if (alive) setServices((known) => known && known.map((s) => ({ ...s, up: null }))); },
+        );
+
         try {
           const r = await fetch(`${root}/health`, { signal: ac.signal });
           if (!alive) return;
           setGatewayUp(r.ok);
-          const j = r.ok ? await r.json() : null;
-          if (j) {
-            const src = j.services ?? j.components ?? j.checks;
-            const entries = src && typeof src === 'object' ? Object.entries(src) : [];
-            const svcList = entries.map(([name, v]) => ({
-              name,
-              up: /health|ok|up|pass/i.test(String((v as { status?: string })?.status ?? v)),
-            }));
-            if (svcList.length > 0) {
-              setServices(svcList);
-              setHealth({ up: svcList.filter((s) => s.up).length, total: svcList.length });
-            }
-          }
         } catch (e) {
           if (alive && (e as Error)?.name !== 'AbortError') setGatewayUp(false);
         }
@@ -219,6 +212,8 @@ function WorkbenchInner() {
           // BUG-255: a first poll that failed left `pipelines` null -> skeleton forever.
           if (alive) setPipelinesError(true);
         }
+
+        await servicesRead;
       } finally {
         clearTimeout(timer);
         inFlight = false;
@@ -300,9 +295,16 @@ function WorkbenchInner() {
   };
 
   const pendingCount = healing.filter((h) => h.state === 'pending').length;
+  const unhealthy = (services ?? []).filter((s) => s.up === false).map((s) => s.id);
   const dash = { value: '—', subColor: 'var(--text3)' };
   const stats: Stat[] = [
-    { label: 'Services healthy', value: health ? `${health.up}/${health.total}` : gatewayUp ? '✓' : dash.value, sub: gatewayUp === false ? 'gateway offline' : gatewayUp ? 'gateway up' : 'checking…', subColor: gatewayUp === false ? 'var(--danger)' : gatewayUp ? 'var(--accent)' : 'var(--text3)', loading: gatewayUp === null && health === null },
+    {
+      label: 'Services healthy',
+      value: services?.every((s) => s.up !== null) ? `${services.length - unhealthy.length}/${services.length}` : dash.value,
+      sub: gatewayUp === false ? 'gateway offline' : unhealthy.length > 0 ? `${unhealthy.join(', ')} not healthy` : gatewayUp ? 'gateway up' : 'checking…',
+      subColor: gatewayUp === false || unhealthy.length > 0 ? 'var(--danger)' : gatewayUp ? 'var(--accent)' : 'var(--text3)',
+      loading: gatewayUp === null && services === null,
+    },
     { label: 'Datasets loaded', value: files != null ? String(files) : dash.value, sub: filesError ? 'unavailable' : 'workspace uploads', subColor: filesError ? 'var(--warn)' : 'var(--text3)', loading: files == null && !filesError },
     { label: 'Ledger records', value: ledger ? ledger.no.replace('#', '') : dash.value, sub: ledger ? `chain ${ledger.intact ? 'intact' : 'BROKEN'}` : ledgerDown ? ledgerNote : 'verifying…', subColor: ledger?.intact === false ? 'var(--danger)' : ledgerDown ? 'var(--warn)' : 'var(--accent)', loading: !ledger && !ledgerDown },
     { label: 'Recent queries', value: String(history.length), sub: 'this workspace', subColor: 'var(--text3)', loading: false },
@@ -315,8 +317,9 @@ function WorkbenchInner() {
   const systemStatus: { label: string; tone: 'ok' | 'warn' | 'danger' | 'idle' } =
     gatewayUp === false ? { label: 'GATEWAY OFFLINE', tone: 'danger' }
     : ledger?.intact === false ? { label: 'LEDGER CHAIN BROKEN', tone: 'danger' }
-    : ledgerDown ? { label: 'LEDGER OFFLINE', tone: 'warn' }
-    : gatewayUp && ledger?.intact ? { label: 'ALL SYSTEMS VERIFIED', tone: 'ok' }
+    : unhealthy.length > 0 ? { label: `${unhealthy.length} SERVICE${unhealthy.length > 1 ? 'S' : ''} NOT HEALTHY`, tone: 'danger' }
+    : ledgerDown ? { label: 'LEDGER NOT VERIFIED', tone: 'warn' }
+    : gatewayUp && ledger?.intact && services?.every((s) => s.up) ? { label: 'ALL SYSTEMS VERIFIED', tone: 'ok' }
     : { label: 'VERIFYING…', tone: 'idle' };
   const statusColor = systemStatus.tone === 'ok' ? 'var(--accent)' : systemStatus.tone === 'danger' ? 'var(--danger)' : systemStatus.tone === 'warn' ? 'var(--warn)' : 'var(--text3)';
   const statusBg = systemStatus.tone === 'ok' ? 'var(--accent-dim)' : systemStatus.tone === 'danger' ? 'var(--danger-dim)' : systemStatus.tone === 'warn' ? 'var(--warn-dim)' : 'transparent';
@@ -339,11 +342,7 @@ function WorkbenchInner() {
     return {
       core: 'AURA',
       gatewayUp,
-      services: (services ?? []).map((s) => ({
-        id: s.name,
-        label: s.name.replace(/[_-]?service$/i, '').slice(0, 12),
-        up: s.up,
-      })),
+      services: services ?? [],
       sources: (pipelines ?? []).map((p) => {
         const drift = sevFor(p.name);
         const runSev = runToSev[p.status.toLowerCase()];
