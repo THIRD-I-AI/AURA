@@ -43,6 +43,7 @@ from .drift_detector import DriftDetector
 from .mapek_worker import MAPEKConfig, MAPEKWorker, QueueItem, _numeric_column_samples
 from .metrics import HealingMetricTracker
 from .models import (
+    NO_CHANGE,
     BatchPayload,
     DriftDetectionResult,
     DriftEvent,
@@ -53,11 +54,19 @@ from .models import (
     RecoveryMode,
     RecoveryRecord,
     RecoveryStatus,
-    set_transformed_rows,
+    StandingRepairs,
+    shim_effect,
 )
 from .receipts import issue_receipt, rows_sha256_async
 from .recovery_loop import RecoveryLoop, RecoveryLoopConfig
-from .recovery_persistence import load_deployed_shims, mark_shim_rolled_back, standing_shim_filter
+from .recovery_persistence import (
+    close_answered,
+    end_standing_shims,
+    file_recovery,
+    load_deployed_shims,
+    mark_shim_rolled_back,
+    standing_shim_filter,
+)
 from .repair_canary import RepairCanary, RollbackNotPersisted
 from .runtime_config import (
     approval_timeout_seconds,
@@ -551,6 +560,30 @@ async def _sync_shims(source_id: str) -> None:
         _loop.set_deployed_shims(source_id, await load_deployed_shims(source_id))
 
 
+async def _apply_standing_shims(batch: BatchPayload) -> Tuple[StandingRepairs, List[Dict[str, Any]]]:
+    """Run this source's approved repairs on ``batch``, in place, with an alert if they ended here (BUG-657).
+    Call under ``_canary.lock``."""
+    await _sync_shims(batch.source_id)
+    standing = await _loop.apply_standing_shims(batch)
+    if not standing.ended:
+        return standing, []
+    reason = await end_standing_shims(_loop, batch, standing)
+    return standing, [{"type": "repair_ended", "severity": "low", "affected_columns": [],
+                       "details": f"An approved repair has ended. {reason}"}]
+
+
+async def _has_approved_repair(batch: BatchPayload) -> bool:
+    """Whether the repairs a person approved for this source would make a faulty ``batch`` right."""
+    await _sync_shims(batch.source_id)
+    if not _loop.get_deployed_shims(batch.source_id):
+        return False
+    repaired = batch.model_copy(deep=True)
+    standing = await _loop.apply_standing_shims(repaired)
+    if standing.applied < standing.due or standing.wrong_rows is not None:
+        return False
+    return await asyncio.to_thread(_loop.fits_baseline, repaired)
+
+
 async def _sync_canary(source_id: str) -> None:
     """Bring one source's canary state up to date. Call under ``_canary.lock``.
 
@@ -688,6 +721,10 @@ def _serialize_drift_event(ev: DriftEvent) -> Dict[str, Any]:
     }
 
 
+def _changes_data(shim_code: Optional[str]) -> bool:
+    return not (shim_effect(shim_code) or "").startswith(NO_CHANGE)
+
+
 def _serialize_recovery(rec: RecoveryRecord) -> Dict[str, Any]:
     return {
         "id": rec.id,
@@ -696,6 +733,9 @@ def _serialize_recovery(rec: RecoveryRecord) -> Dict[str, Any]:
         "status": rec.status,
         "diagnosis": rec.diagnosis,
         "shim_code": rec.shim_code,
+        # What a person decides on (BUG-644): null when the code does not say what it does.
+        "effect": shim_effect(rec.shim_code),
+        "changes_data": _changes_data(rec.shim_code),
         "generation_method": rec.generation_method,
         "validation_passed": rec.validation_passed,
         "post_kl_divergence": rec.post_kl_divergence,
@@ -735,18 +775,20 @@ async def _attempt_cross_source_heal(
 async def _prove_or_propose(drift_result, batch: BatchPayload):
     """ADR-002: apply only proven repairs; anything unproven gets a proposal, not a fix.
 
-    The recovery loop (diagnosis, templates, LLM) runs only when some fault could not
+    The recovery loop (diagnosis, templates) runs only when some fault could not
     be proven, and what it produces is held for review -- it is never applied. A batch
-    the proven rules fully explain needs no proposal, so no LLM call is made for it.
+    the proven rules fully explain needs no proposal, and neither does one whose repair
+    is approved already but not applied here: /uasr/ingest returns no rows and
+    quarantine_only changes none, so both asked again on every batch (BUG-633).
     A repair the canary rolled back for this source is not proven again.
     """
     plan = await _loop.prove_repairs(drift_result, batch, _canary.blocked(batch.source_id))
-    if plan.unproven:
+    if plan.unproven and not await _has_approved_repair(batch):
         return plan, await _loop.run(drift_result, batch)
     return plan, RecoveryLoopResult(
         drift_event_id=batch.batch_id,
         recovery_id=uuid.uuid4().hex[:16],
-        status=RecoveryStatus.DEPLOYED if plan.repairs else RecoveryStatus.DETECTED,
+        status=RecoveryStatus.DEPLOYED if plan.repairs and not plan.unproven else RecoveryStatus.DETECTED,
     )
 
 
@@ -840,8 +882,7 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
         # PENDING_APPROVAL holds stay open (no completed_at) until a human acts.
         completed_at=None if loop_result.status == RecoveryStatus.PENDING_APPROVAL else datetime.now(timezone.utc),
     )
-    db.add(recovery_rec)
-    await db.commit()
+    recovery_id = (await file_recovery(db, recovery_rec)).id  # the one to approve or reject
 
     # Update in-memory metrics tracker
     _tracker.record_from_loop_result(batch.source_id, loop_result, drift_result)
@@ -852,7 +893,7 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
     if loop_result.status == RecoveryStatus.FAILED and _CORRELATION_AUTO_HEAL:
         healed = await _attempt_cross_source_heal(drift_result, batch, recovery_rec, db)
         if healed is not None:
-            loop_result = healed
+            loop_result, recovery_id = healed, healed.recovery_id
             cross_healed = True
 
     return {
@@ -861,7 +902,7 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
         "drift_type": drift_result.drift_type.value if drift_result.drift_type else None,
         "severity": drift_result.severity.value if drift_result.severity else None,
         "drift_event_id": event_id,
-        "recovery_id": loop_result.recovery_id,
+        "recovery_id": recovery_id,
         "shim_deployed": loop_result.shim.deployed if loop_result.shim else False,
         "post_kl": loop_result.shim.post_kl_divergence if loop_result.shim else None,
         "latency_seconds": round(loop_result.total_latency_seconds, 3),
@@ -874,12 +915,13 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
 
 
 def _standing_shim_changed_row_count(
-    batch: BatchPayload, sent_rows: List[Dict[str, Any]], shim_rows: Any, standing: int,
+    batch: BatchPayload, standing: StandingRepairs, ended: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """/uasr/heal's answer when the standing shims returned a different number of rows."""
+    shim_rows = standing.wrong_rows
     got = len(shim_rows) if isinstance(shim_rows, list) else type(shim_rows).__name__
     reason = (
-        f"the deployed shim(s) for this source turned {len(sent_rows)} row(s) into {got}; "
+        f"the deployed shim(s) for this source turned {len(batch.rows)} row(s) into {got}; "
         "a shim must not drop, add or merge rows, so the batch is held aside as sent"
     )
     logger.error("UASR heal: source=%s %s", batch.source_id, reason)
@@ -888,16 +930,16 @@ def _standing_shim_changed_row_count(
         "healed": False,
         "degraded": True,
         "shims_applied": 0,
-        "standing_shims": standing,
+        "standing_shims": standing.due,
         "reason": reason,
         "drift_detected": None,
         "rows": [],
         "quarantined_rows": [
             QuarantinedRow(index=i, row=row, reason=reason).model_dump()
-            for i, row in enumerate(sent_rows)
+            for i, row in enumerate(batch.rows)
         ],
         "repairs": [],
-        "alerts": [],
+        "alerts": ended,
         "batch_id": batch.batch_id,
     }
 
@@ -909,7 +951,7 @@ async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = De
     This is the difference between a monitor and a self-healing layer.
     ``/uasr/ingest`` detects drift, diagnoses it, generates a shim and files a
     recovery record -- but it hands back a verdict and never touches the
-    caller's data, and it does not apply already-deployed shims either.
+    caller's data.
     Closed-loop healing existed in exactly one place: the Kafka MAPE-K worker.
     Any pipeline that could not publish to Kafka -- Airflow, dbt, Spark, an LLM
     pipeline -- got monitoring and nothing more.
@@ -1060,24 +1102,18 @@ async def _heal_locked(
     await _sync_canary(batch.source_id)
     # 1. Apply shims already deployed for this source, so drift that was
     #    resolved earlier does not re-fire on every batch.
-    await _sync_shims(batch.source_id)
     # quarantine_only changes no value, so a shim an operator approved earlier is not applied to this
     # batch either: its rows come back as sent, and the drift that shim answers is quarantined again.
-    standing = 0 if mode == "quarantine_only" else len(_loop.get_deployed_shims(batch.source_id))
-    standing_applied = 0
-    if standing:
-        # A shim may change its input in place; keep the rows as sent.
-        sent_rows = copy.deepcopy(batch.rows)
-        healed_rows, standing_applied, _ = await _loop.apply_shims_counted_async(batch.source_id, batch.rows)
-        if not isinstance(healed_rows, list) or len(healed_rows) != len(sent_rows):
-            # ADR-002: rows + quarantined_rows account for every row the caller SENT.
-            # A standing shim that dropped, added or merged rows breaks that, and no
-            # index into its output can name the caller's row, so the whole batch is
-            # held aside exactly as sent.
-            return _standing_shim_changed_row_count(batch, sent_rows, healed_rows, standing), None
-        set_transformed_rows(batch, healed_rows)
+    standing, ended = (
+        (StandingRepairs(), []) if mode == "quarantine_only" else await _apply_standing_shims(batch))
+    if standing.wrong_rows is not None:
+        # ADR-002: rows + quarantined_rows account for every row the caller SENT.
+        # A standing shim that dropped, added or merged rows breaks that, and no
+        # index into its output can name the caller's row, so the whole batch is
+        # held aside exactly as sent.
+        return _standing_shim_changed_row_count(batch, standing, ended), None
     # BUG-271: a standing shim that raised used to be invisible here.
-    standing_failed = standing_applied < standing
+    standing_failed = standing.applied < standing.due
 
     gate_decision = _gateway.check(batch)
     # See ingest_batch's identical comment: offload the potentially
@@ -1100,13 +1136,13 @@ async def _heal_locked(
             "status": "clean",
             "healed": not standing_failed,
             "degraded": standing_failed,
-            "shims_applied": standing_applied,
+            "shims_applied": standing.applied,
             "reason": standing_reason if standing_failed else None,
             "drift_detected": False,
             "rows": batch.rows,
             "quarantined_rows": [],
             "repairs": [],
-            "alerts": [],
+            "alerts": ended,
             "canary": outcome.to_dict(),
             "batch_id": batch.batch_id,
             "gate": gate_decision.to_dict(),
@@ -1158,8 +1194,7 @@ async def _heal_locked(
         completed_at=None if loop_result.status == RecoveryStatus.PENDING_APPROVAL
         else datetime.now(timezone.utc),
     )
-    db.add(recovery_rec)
-    await db.commit()
+    recovery_id = (await file_recovery(db, recovery_rec)).id  # the one to approve or reject
     _tracker.record_from_loop_result(batch.source_id, loop_result, drift_result)
 
     # Candidate #5, opt-in: this source's own recovery failed -- try a
@@ -1168,7 +1203,7 @@ async def _heal_locked(
     if loop_result.status == RecoveryStatus.FAILED and _CORRELATION_AUTO_HEAL:
         healed = await _attempt_cross_source_heal(drift_result, batch, recovery_rec, db)
         if healed is not None:
-            loop_result = healed
+            loop_result, recovery_id = healed, healed.recovery_id
             cross_healed = True
 
     # 3. Only the proven plan touches the caller's data. A shim the recovery loop
@@ -1180,13 +1215,13 @@ async def _heal_locked(
         "status": loop_result.status.value,
         "healed": healed,
         "degraded": plan.degraded or standing_failed,
-        "shims_applied": standing_applied,
-        "standing_shims": standing,
+        "shims_applied": standing.applied,
+        "standing_shims": standing.due,
         "drift_detected": True,
         "drift_type": drift_result.drift_type.value if drift_result.drift_type else None,
         "severity": drift_result.severity.value if drift_result.severity else None,
         "drift_event_id": event_id,
-        "recovery_id": loop_result.recovery_id,
+        "recovery_id": recovery_id,
         "shim_deployed": False,
         "post_kl": loop_result.shim.post_kl_divergence if loop_result.shim else None,
         "reason": (
@@ -1206,7 +1241,7 @@ async def _heal_locked(
         "gate": gate_decision.to_dict(),
         "cross_source_healed": cross_healed,
         "repairs": [r.model_dump() for r in plan.repairs],
-        "alerts": plan.alerts,
+        "alerts": ended + plan.alerts,
         "canary": outcome.to_dict(),
     }, drift_result
 
@@ -1468,7 +1503,9 @@ async def _claim_pending_recovery(
     BUG-272: approve and reject read the row, checked its status and wrote it back
     across awaits, so two concurrent approvals (or an approval racing the stale-
     approval reaper) both passed the check and the shim was deployed twice. The
-    status test is now part of the UPDATE itself, so only one caller can win."""
+    status test is now part of the UPDATE itself, so only one caller can win. What
+    the decision answers too leaves the queue in the same commit, and a refusal
+    commits nothing."""
     claim = update(RecoveryRecord).where(
         RecoveryRecord.id == recovery_id,
         RecoveryRecord.status == RecoveryStatus.PENDING_APPROVAL.value,
@@ -1479,18 +1516,24 @@ async def _claim_pending_recovery(
     if owned is not None:
         claim = claim.where(owned)
     claimed = await db.execute(claim.values(**values))
-    await db.commit()
     rec = (await db.execute(
         select(RecoveryRecord).where(RecoveryRecord.id == recovery_id)
     )).scalar_one_or_none()
+    refusal = None
     if rec is None or not _visible(request, rec.source_id):
-        raise HTTPException(status_code=404, detail=f"Recovery '{recovery_id}' not found")
-    if claimed.rowcount != 1:
-        raise HTTPException(
+        refusal = HTTPException(status_code=404, detail=f"Recovery '{recovery_id}' not found")
+    elif claimed.rowcount != 1:
+        refusal = HTTPException(
             status_code=409,
             detail=f"Recovery '{recovery_id}' is '{rec.status}', not pending approval",
         )
-    await db.refresh(rec)
+    elif rec.status == RecoveryStatus.DEPLOYED.value and not _changes_data(rec.shim_code):
+        refusal = HTTPException(status_code=409, detail=f"There is no repair to approve. {shim_effect(rec.shim_code)}")
+    if refusal is not None:
+        await db.rollback()
+        raise refusal
+    await close_answered(db, rec)
+    await db.commit()
     return rec
 
 

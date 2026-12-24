@@ -193,6 +193,7 @@ function WorkbenchInner() {
             check: testResult(p.validation_passed),
             safe: p.validation_passed === true,
             sub: p.diagnosis || 'The data changed; no explanation was recorded.',
+            repair: p,
             state: 'pending' as const,
           })));
           if (alive) setHealingState('ok');
@@ -285,11 +286,13 @@ function WorkbenchInner() {
       if (ok) await healingService.approve(id, 'workbench-ui'); else await healingService.reject(id, 'workbench-ui', 'rejected from workbench');
       setHealing((hs) => hs.map((h) => h.id === id ? {
         ...h, state: ok ? 'deployed' : 'rejected',
-        resolution: ok ? '✓ Approved: it runs on every new batch' : '✕ Rejected: the data stays as it is',
+        resolution: ok ? '✓ Approved: it runs on every new batch' : h.repair.changes_data ? '✕ Rejected: the data stays as it is' : '✕ Dismissed',
       } : h));
-      pushFeed('HEAL', 'var(--warn)', `${ok ? 'approved' : 'rejected'} a repair for ${healing.find((h) => h.id === id)?.title ?? id.slice(0, 10)}`);
+      const decided = healing.find((h) => h.id === id);
+      const verb = ok ? 'approved' : decided?.repair.changes_data ? 'rejected' : 'dismissed';
+      pushFeed('HEAL', 'var(--warn)', `${verb} a repair for ${decided?.title ?? id.slice(0, 10)}`);
       if (ok) toast.success('Repair approved');
-      else toast.warning('Repair rejected');
+      else toast.warning(`Repair ${verb}`);
     } catch (e) {
       toast.error('Decision failed', { message: e instanceof Error ? e.message : 'service unreachable' });
     }

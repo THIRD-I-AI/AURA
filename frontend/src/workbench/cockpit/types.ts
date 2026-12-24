@@ -1,6 +1,6 @@
 /* Shared shape types for the Cockpit board's extracted panels. */
 import type { ChartSpec } from '../../components/RechartsVisualization';
-import type { VerificationResult } from '../../services/api';
+import type { PendingRecovery, VerificationResult } from '../../services/api';
 
 export type Msg = {
   q: string;
@@ -13,7 +13,11 @@ export type Msg = {
   verification?: VerificationResult | null;
   answer?: string;
 };
-export type Heal = { id: string; title: string; check: string; safe: boolean; sub: string; state: 'pending' | 'deployed' | 'rejected'; resolution?: string };
+export type Heal = {
+  id: string; title: string; check: string; safe: boolean; sub: string;
+  repair: PendingRecovery;
+  state: 'pending' | 'deployed' | 'rejected'; resolution?: string;
+};
 export type FeedEv = { time: string; k: string; color: string; t: string };
 export type HistoryEntry = { time: string; q: string; engine: string; status: string; cost: string; dur: string; by: string };
 

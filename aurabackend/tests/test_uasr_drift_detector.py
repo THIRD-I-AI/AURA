@@ -102,7 +102,7 @@ class TestDiagnosisResult:
 class TestShimResult:
     def test_defaults(self):
         s = ShimResult(recovery_id="r1")
-        assert s.validation_passed is False
+        assert s.validation_passed is None  # not tested yet
         assert s.deployed is False
 
 

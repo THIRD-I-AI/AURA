@@ -5880,12 +5880,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** pending. Count a key absent from every row as nulls and let the null-rate check judge it; report a missing column only when the baseline had it in most rows.
 
 ## BUG-633: quarantine_only on a source with an approved shim files a new PENDING_APPROVAL recovery on every batch
-- **Status:** open
+- **Status:** fixed (PR #851)
 - **Found by:** independent review of PR #829, 2026-12-01 (three batches gave 1, 2 and 3 pending recoveries, against 0 in `auto_heal_proven`).
 - **Severity:** low
 - **Root cause:** `quarantine_only` does not apply the standing shim (BUG-624), so the drift the shim answered is detected again on every batch and the recovery loop proposes for it each time.
 - **Failure scenario:** an operator's approval queue fills with one duplicate proposal per batch.
-- **Fix:** pending. Skip the proposal when an approved shim already covers the drift, or deduplicate proposals per source and drift.
+- **Fix:** PR #851. `_prove_or_propose` proposes nothing when the repairs already approved for the source would make the batch right. `/uasr/ingest`, which returns no rows, asked again in the same way and no longer does; both still report the fault, because the caller's data still has it.
 
 ## BUG-645: Every example audit on the front page fails on the live site
 - **Status:** fixed (PR #844)
@@ -5921,12 +5921,52 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** PR #843. The screens say what is true, in plain words, and each chat answer says whether the second calculation agreed, disagreed or did not run.
 
 ## BUG-644: The Healing Queue asks a person to approve a repair without saying what it does
-- **Status:** open (next, stacked on PR #843)
+- **Status:** fixed (PR #851)
 - **Found by:** the same check, 2026-12-23
 - **Severity:** medium (an approval changes every later batch from that source, on a guess the approver cannot see)
 - **Root cause:** `actuator_agent.py` treats its templates as guesses (a value that will not convert becomes empty, new columns are dropped, columns are renamed by their order, extreme values are cut) and holds them for a person. `GET /uasr/recovery/pending` returns the code, but no screen shows it or says what it does; some of these repairs change nothing at all.
 - **Failure scenario:** a source starts sending a new column; the queue shows "TEMPLATE" in the colour of success and "Approve & deploy"; approving it removes that column from every later batch.
-- **Fix:** return a plain sentence per template with each waiting repair, and show it with the code before the buttons.
+- **Fix:** PR #851. Every template states its effect in one sentence. All three screens (Healing Queue, cockpit card, terminal) show it with the code and the waiting time before the buttons. A "repair" that changes nothing can only be dismissed, and the API refuses to approve it (409).
+
+## BUG-653: Every faulty batch files another copy of the same repair, and approving the copies repairs the data twice
+- **Status:** fixed (PR #851)
+- **Found by:** reproducing BUG-644 with three doubled batches, 2026-12-23. Live today.
+- **Severity:** high (wrong amounts returned as healed)
+- **Root cause:** a recovery record was filed per batch and never compared with those already waiting, and each approval appends its code to the source's standing shims, which all run in turn.
+- **Failure scenario:** a vendor doubles a feed for three days; the queue shows three identical repairs; a person approves all three, and the next batch's 73.22 comes back as 9.15 instead of 36.61.
+- **Fix:** PR #851. A copy of a waiting repair is closed with a note that names the one to decide on, and the caller gets that one's id. An approval closes every other repair waiting for the source, because they were made for data without it; a rejection closes only the copies.
+
+## BUG-654: A type repair changes values in silence: "false" becomes True, 6.7 becomes 6
+- **Status:** fixed (PR #851)
+- **Found by:** reading each template for BUG-644's sentence, 2026-12-23
+- **Severity:** medium (only after a person approves the repair, but nothing warned them)
+- **Root cause:** the cast template called `bool()`, `int()`, `float()` and `str()` as they are: `bool("false")` is True, `int(6.7)` is 6 and `str(None)` is "None".
+- **Failure scenario:** a flag column starts to arrive as text; the approved repair turns every "false" into True.
+- **Fix:** PR #851. A value that cannot be converted without loss becomes empty, and the repair's sentence says so.
+
+## BUG-655: When several columns are replaced at once, the rename repair pairs them by position
+- **Status:** fixed (PR #851)
+- **Found by:** the same reading, 2026-12-23
+- **Severity:** high (values land under the wrong column name; only after an approval)
+- **Root cause:** the template zipped the added columns with the removed ones. Both came from sets, so the pairs even differed between runs.
+- **Failure scenario:** `cost` and `price` are replaced by `c1` and `c2`; the approved repair may store prices as costs.
+- **Fix:** PR #851. A rename is offered only for exactly one added and one removed column, and its sentence says that the values do not prove it. Otherwise AURA says that it has no repair. Renames that the data proves are not affected.
+
+## BUG-656: The queue's own words are false for several faults
+- **Status:** fixed (PR #851)
+- **Found by:** the same reading, 2026-12-23
+- **Severity:** medium
+- **Root cause:** three. A repair that was never tested was stored with `validation_passed=False` and shown as "failed its test run". The diagnosis sentence had fixed texts that were wrong for a change of format, for the rank test and for a rise of empty values. And the repair that cuts extreme values used ±1e9 for a column whose baseline has no spread.
+- **Failure scenario:** a column that was constant in the baseline starts to vary above one billion; the approved repair turns every value into 1000000000.
+- **Fix:** PR #851. Untested is stored as unknown, every kind of finding has its own sentence, and only columns with a baseline spread are cut.
+
+## BUG-657: An approved repair keeps running after the source is right again
+- **Status:** fixed (PR #851) for `/uasr/heal` and the Kafka worker; the worker's optional canary router (off by default) still runs its own routes
+- **Found by:** the same reproduction, 2026-12-23: after the vendor fixed the doubled feed, a true 36.07 came back as 18.04 in a batch that UASR held.
+- **Severity:** high (right values are changed; small batches pass as healed)
+- **Root cause:** an approved shim runs on every batch before detection, and nothing compared the result with the batch as it was sent.
+- **Failure scenario:** a person approves "divide amount by 2"; the vendor repairs the feed a week later; from then on every amount is halved until someone calls `/uasr/rollback`.
+- **Fix:** PR #851. Each approved repair is judged on its own, on every batch: one that makes a right batch wrong is undone and ends, with a `repair_ended` alert. That also ends the copies approved before BUG-653 was fixed. When too few rows arrive to tell the two apart, the version nearer to the baseline is kept: measured on a wide column (200 batches per size), a halved batch of 5 rows passes every check, and the nearer version is the right one in 199 of them (190 with 3 rows, 159 with a single row); for a source that is still doubled in 194, 188 and 160.
 
 ## BUG-642: The cockpit counts the gateway's own checks as services, so it says "all systems verified" while the healing service is down
 - **Status:** fixed (PR #841)

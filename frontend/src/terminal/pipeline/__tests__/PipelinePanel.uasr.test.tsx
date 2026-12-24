@@ -1,5 +1,5 @@
 import type React from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import type { PipelineTelemetry } from '../usePipelineTelemetry';
 
@@ -87,14 +87,29 @@ describe('UasrRecoveries mount-only fetch (BUG-028)', () => {
 // BUG-253: approve/reject signed an override on a single click, and a failed
 // decision was swallowed.
 describe('UasrRecoveries decisions need a confirming click (BUG-253)', () => {
-  async function openWithOneRecovery() {
+  async function openWithOneRecovery(repair: object = { effect: "Divides 'amount' by 2.", changes_data: true, shim_code: 'def transform(rows): ...' }) {
     render(<PipelinePanel {...props} />);
     fireEvent.click(screen.getByRole('button', { name: /UASR Self-Heal/i }));
     await act(async () => {
-      getResolvePending()([{ id: 'rec-1', source_id: 'orders', diagnosis: 'schema drift', status: 'pending' }]);
+      getResolvePending()([{ id: 'rec-1', source_id: 'orders', diagnosis: 'schema drift', status: 'pending', ...repair }]);
       await Promise.resolve();
     });
   }
+
+  // BUG-644: the row named the fault, never what approving would do to the data.
+  it('says what the repair does, and offers only to dismiss one that does nothing', async () => {
+    vi.mocked(healingService.reject).mockClear();
+    await openWithOneRecovery();
+    expect(screen.getByText("Divides 'amount' by 2.")).toBeInTheDocument();
+    expect(screen.getByText('def transform(rows): ...')).toBeInTheDocument();
+    cleanup();
+
+    await openWithOneRecovery({ effect: 'Changes nothing: AURA has no repair.', changes_data: false });
+    expect(screen.queryByRole('button', { name: 'approve' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'dismiss' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'confirm dismiss' })); });
+    expect(healingService.reject).toHaveBeenCalledWith('rec-1', 'operator', 'rejected from cockpit');
+  });
 
   it('the first click arms, the second commits', async () => {
     vi.mocked(healingService.approve).mockClear();
