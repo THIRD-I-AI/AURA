@@ -128,6 +128,15 @@ def test_what_the_live_site_keeps_is_kept_here_too(service):
     assert kept - {"UASR_STATE_PATH"} - set(_env(service)) == set()
 
 
+def test_the_web_server_lets_through_every_upload_the_gateway_takes():
+    from shared.service_factory import create_service
+
+    api = (_REPO / "frontend" / "nginx.conf").read_text(encoding="utf-8").split("location /api/ {")[1].split("}")[0]
+    limits = [m.kwargs["max_bytes"] for m in create_service(name="x", service_tag="x").user_middleware if "max_bytes" in m.kwargs]
+    assert len(limits) == 2
+    assert int(re.search(r"client_max_body_size (\d+)m;", api)[1]) * 1024 * 1024 >= max(limits)
+
+
 def test_the_rate_limits_count_each_visitor_and_nobody_can_choose_an_address():
     """The gateway believes the last address in X-Forwarded-For, so only a proxy may reach it."""
     assert _env("api_gateway")["AURA_TRUST_FORWARDED_FOR"] == "true"

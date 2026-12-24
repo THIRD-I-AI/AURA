@@ -3,6 +3,7 @@ Each process chained onto its own last record, so the file failed ``verify_chain
 been tampered with."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -64,14 +65,47 @@ def test_a_record_lost_because_the_folder_cannot_be_made_is_counted_too(tmp_path
     assert audit_log.verify_chain(path)["gaps"] == [{"line": 1, "dropped_records": 1}]
 
 
-@pytest.mark.parametrize("last_line", ['{"ts": "2026-', "42"], ids=["half a line", "no record"])
-def test_a_damaged_last_line_shows_in_the_check_and_does_not_stop_the_trail(tmp_path, last_line):
+@pytest.mark.parametrize("damage", [b'{"ts": "2026-', b'{"ts": "2026-\n', b"42\n"],
+                         ids=["half a line", "half a line and a newline", "no record"])
+def test_a_damaged_line_is_the_only_failure_and_costs_no_other_record(tmp_path, monkeypatch, damage):
+    """BUG-677: the next record was written onto the half line, so it was lost and the one after it did not fit."""
     audit_log._AuditWriter(tmp_path, "aura").append("request", {"i": 1})
     (path,) = tmp_path.glob("audit-*.jsonl")
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(last_line + "\n")
-    audit_log._AuditWriter(tmp_path, "aura").append("request", {"i": 2})
+    with path.open("ab") as fh:
+        fh.write(damage)
+    writer = audit_log._AuditWriter(tmp_path, "aura")
+    for i in (2, 3):
+        writer.append("request", {"i": i})
 
-    lines = path.read_text(encoding="utf-8").splitlines()
-    assert json.loads(lines[-1])["payload"] == {"i": 2}
-    assert len(lines) == 3
+    assert audit_log.verify_chain(path)["failures"] == [{"line": 2, "error": "not a record"}]
+    kept = [json.loads(line) for n, line in enumerate(path.read_bytes().splitlines(), 1) if n != 2]
+    assert [rec["payload"]["i"] for rec in kept] == [1, 2, 3]
+    monkeypatch.setattr(audit_log, "AUDIT_DIR", tmp_path)
+    assert audit_log.read_day_record_hashes(path.stem[-8:], "aura") == [rec["record_hash"] for rec in kept]
+
+
+def _forge_the_last_record(path: Path) -> None:
+    *lines, last = path.read_bytes().splitlines(keepends=True)
+    rec = {k: v for k, v in json.loads(last).items() if k != "record_hash"}
+    rec["payload"] = {"i": "something that did not happen"}
+    rec["record_hash"] = hashlib.sha256(json.dumps(rec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    path.write_bytes(b"".join(lines) + json.dumps(rec).encode() + b"\n")
+    assert audit_log.verify_chain(path)["ok"], "the forged file alone must pass, or this test proves nothing"
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda path: path.write_bytes(b"".join(path.read_bytes().splitlines(keepends=True)[:-3])),
+    lambda path: path.write_bytes(b""),
+    lambda path: path.unlink(),
+    _forge_the_last_record,
+], ids=["last records removed", "file emptied", "file deleted", "last record replaced"])
+def test_what_somebody_did_to_the_last_records_shows_after_the_next_one(tmp_path, tamper):
+    writer, other = (audit_log._AuditWriter(tmp_path, "aura") for _ in range(2))
+    for i in range(3):
+        other.append("request", {"i": f"other {i}"})
+        writer.append("request", {"i": i})
+    (path,) = tmp_path.glob("audit-*.jsonl")
+    tamper(path)
+    writer.append("request", {"i": 3})
+
+    assert [f["error"] for f in audit_log.verify_chain(path)["failures"]] == ["prev_hash mismatch"]

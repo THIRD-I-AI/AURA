@@ -7,16 +7,17 @@ Bring the stack up first, then run:
 
     docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
     # wait until the gateway is healthy, then:
-    AURA_BASE=http://localhost:8000 python aurabackend/tests/smoke_postgres.py --keep made.json
+    AURA_BASE=http://localhost python aurabackend/tests/smoke_postgres.py --keep made.json
     # replace every container (the volumes stay), then look for what was made:
     docker compose -f docker-compose.yml -f docker-compose.prod.yml down
     docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
-    AURA_BASE=http://localhost:8000 python aurabackend/tests/smoke_postgres.py --kept made.json
+    AURA_BASE=http://localhost python aurabackend/tests/smoke_postgres.py --kept made.json
 
 Proves, on Postgres: register/login (password mode, JWT), upload into the
 caller's per-tenant dir (S42) on the durable volume and unseen by a second
 tenant, an audit of an uploaded file ending in a signed certificate, a batch
-repaired by UASR with a signed receipt, and chat -> SQL over that upload.
+repaired by UASR with a signed receipt, an ETL job, and chat -> SQL over that
+upload.
 `--kept` proves that all of it survived. Exit 0 + "SMOKE OK" on success;
 non-zero + "SMOKE FAILED: ..." on any failure. The chat
 step requires GEMINI_API_KEY/GROQ_API_KEY set in the stack's .env; pass
@@ -80,7 +81,9 @@ def audited(headers: dict) -> str:
 def check_kept(made: dict) -> None:
     headers = sign_in(made["email"], made["password"])
     files = [f["filename"] for f in call("GET", "/files", headers=headers)["files"]]
-    assert sorted(files) == ["loans.csv", "smoke.csv"], f"uploaded files are gone: {files}"
+    assert sorted(files) == ["big.csv", "loans.csv", "smoke.csv"], f"uploaded files are gone: {files}"
+    output = requests.get(f"{V1}/etl/download/smoke_out.csv", headers=headers, timeout=60)
+    assert output.text.split() == ["region,revenue", "North,100", "South,200"], f"an ETL job's output is gone: {output.text[:300]}"
     check = call("GET", f"/counterfactual/artifacts/{made['certificate']}/verify", headers=headers)
     assert check["verified"], f"the certificate no longer verifies: {check}"
     keys = [k["kid"] for k in call("GET", "/uasr/receipts/keys", headers=headers)["keys"]]
@@ -88,7 +91,7 @@ def check_kept(made: dict) -> None:
     baseline = {"source_id": "smoke", "rows": GOOD_ROWS, "only_if_absent": True}
     status = call("POST", "/uasr/baseline", json=baseline, headers=headers)["status"]
     assert status == "exists", f"UASR forgot the baseline: {status}"
-    print("SMOKE OK: the account, the files, the certificate, the receipt key and the baseline are still there")
+    print("SMOKE OK: the account, the files, the ETL output, the certificate, the receipt key and the baseline are still there")
 
 
 def main() -> None:
@@ -104,6 +107,9 @@ def main() -> None:
     assert any(f["filename"] == "smoke.csv" for f in listed.get("files", [])), (
         f"upload not listed back: {listed}"
     )
+    # just under the gateway's limit: the web server in front refused anything over 1 MB (BUG-676)
+    big = b"n,note\n" + b"".join(b"%d,%s\n" % (n, b"x" * 90) for n in range(240_000))
+    call("POST", "/upload", files={"file": ("big.csv", io.BytesIO(big), "text/csv")}, headers=headers)
     others = call("GET", "/files", headers=new_account(pw)[1])["files"]
     assert others == [], f"a second tenant sees files that are not its own: {others}"
 
@@ -114,6 +120,9 @@ def main() -> None:
     healed = call("POST", "/uasr/heal", json={"source_id": "smoke", "rows": as_text}, headers=headers)
     assert healed["rows"] == GOOD_ROWS, f"amounts sent as text did not come back as numbers: {healed}"
     assert healed["receipt"], f"no receipt: {healed.get('receipt_error')}"
+    job = {"name": "smoke", "source_file": "smoke.csv", "destination_filename": "smoke_out", "destination_format": "csv"}
+    written = call("POST", "/etl/execute", json=job, headers=headers)
+    assert written["status"] == "success", f"the ETL job failed: {written}"
     if "--keep" in sys.argv:
         made = {"email": email, "password": pw, "certificate": certificate, "receipt_key": healed["receipt"]["kid"]}
         Path(sys.argv[sys.argv.index("--keep") + 1]).write_text(json.dumps(made), encoding="utf-8")

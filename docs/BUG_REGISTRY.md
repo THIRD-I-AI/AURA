@@ -5954,7 +5954,7 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Severity:** medium. The trail exists to show tampering, and a chain broken by its own writers cannot. The live gateway has one worker and is alone with its file, so its chain is not affected.
 - **Root cause:** `aurabackend/shared/audit_log.py` kept the hash of the last record in the memory of each process, so a second writer of the same day's file continued from its own last record. And no Compose file gave `uasr_service` an `AURA_AUDIT_DIR`, so UASR tried `/var/log/aura/audit`, which the app may not create, and dropped every record with a line in its log.
 - **Failure scenario:** four processes write 25 records each: 6 are lost and `verify_chain` reports the file as altered. Requests that reach UASR leave no trace at all.
-- **Fix:** each append locks the file and continues from the line that is last at that moment. Both Compose files give UASR the folder on the data volume. `tests/test_audit_log_several_writers.py` has several writers taking turns and at the same time, a folder that cannot be made, and a damaged last line.
+- **Fix:** each append locks the file and continues from the record that is last at that moment. Both Compose files give UASR the folder on the data volume. The first version of the fix had a hole, which the review of PR #855 found before it was merged: a writer continued from whatever was last, so records that somebody had removed from the end of the file under a running service no longer showed. A writer now checks first that its own last record is still in its place, and otherwise lets the chain break there. `tests/test_audit_log_several_writers.py` has several writers taking turns and at the same time, a folder that cannot be made, and four ways to tamper with the end of the file.
 
 ## BUG-670: On PostgreSQL no account can be registered, because 21 time columns refuse what the code writes
 - **Status:** fixed (PR #855)
@@ -5980,9 +5980,25 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** `helm install` as documented, and all nine backend services restart for ever.
 - **Fix:** pending. The guide and the chart's README say so and name the settings that let the pods start (`audit.enabled=true`, `env.CORS_ALLOWED_ORIGINS`, `SECRET_KEY`). The rest needs a run on a cluster, which GitHub's runners can do with `kind`.
 ## BUG-675: The rows UASR holds back from a pipeline, and all pipeline output, are deleted by the next deploy
-- **Status:** fixed for the deployed stack (PR #856); `docker-compose.prod.yml` follows with PR #855, the Helm chart with BUG-673
+- **Status:** fixed for the deployed stack (PR #856) and `docker-compose.prod.yml` (PR #855); open for the Helm chart, with the rest of BUG-673
 - **Found by:** independent review of PR #855, 2026-12-24, which asked where ETL output files go in a container. Whether anything was lost on the live server is not known yet.
 - **Severity:** high. The README and ADR-002 promise that a held row is never lost. On the live site it was, with every merge to `main`.
 - **Root cause:** `OUTPUT_DIR` in `aurabackend/pipeline/engine.py` was the fixed path `aurabackend/data/processed`, so `/app/data/processed` inside the gateway's container, and `api_gateway/routers/etl.py` and `pipelines.py` worked the same path out for themselves. That folder holds the output files of pipelines and ETL jobs and, for each tenant, `pipeline_tables.duckdb`: the tables of the DuckDB sink and `_aura_quarantine_<pipeline>`. BUG-637 was the same fault for streams; the batch side was missed then.
 - **Failure scenario:** UASR holds ten rows of a load for review; a merge deploys within 15 minutes; the ten rows no longer exist anywhere, while the run's record still names their table. A pipeline that appends to a DuckDB table every day starts again from nothing.
 - **Fix:** `AURA_PIPELINE_OUTPUT_ROOT` sets the folder, one function (`tenant_output_dir`) names it for the engine's callers, and the deployed compose file points it at `/data/pipeline_output`, which is in the nightly backup. `tests/test_deploy_compose_env_names.py` now fails when the code keeps data in a folder that has no setting on the volume, so the next such folder is found before a deploy deletes it. **The deploy that brings this fix still deletes what is in the running container:** copy `/app/data/processed` to `/data/pipeline_output` on the server first.
+
+## BUG-676: Through the self-hosted install's web server, every upload over 1 MB fails
+- **Status:** fixed (PR #855)
+- **Found by:** independent review of PR #855, 2026-12-24, by reading `frontend/nginx.conf`.
+- **Severity:** high for the self-hosted install. On the live site `/api` goes past this web server.
+- **Root cause:** `frontend/nginx.conf` passes `/api/` on without `client_max_body_size`, and nginx refuses a body over 1 MB by default. The gateway takes uploads of 25 MB.
+- **Failure scenario:** a user of the install picks a 2 MB CSV file and gets "413 Request Entity Too Large", in nginx's own words.
+- **Fix:** the web server lets 26 MB through, the gateway's own largest limit; `tests/test_production_install.py` compares the two. The install's check on GitHub now goes through the web server, as a browser does, and uploads a file of 23 MB.
+
+## BUG-677: After a half-written line in the request trail, the next record is lost and the one after it looks altered
+- **Status:** fixed (PR #855)
+- **Found by:** independent review of PR #855, 2026-12-24, with an experiment.
+- **Severity:** low. It takes a crash or a full disk in the middle of a write; the trail then loses one more record than it had to, without counting it.
+- **Root cause:** `_AuditWriter.append` in `aurabackend/shared/audit_log.py` wrote the next record straight onto a last line that has no end, so neither can be read. `verify_chain` and the daily tree of hashes also stopped with an error at a line that is JSON but no record.
+- **Failure scenario:** the disk fills up while a record is written. The first record after that is reported as written and is not there, and the check then reports two damaged places instead of one.
+- **Fix:** an unfinished line gets its end before the next record is written, the chain continues from the last record that can be read, and the check names a line that is no record.

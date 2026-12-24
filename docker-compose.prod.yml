@@ -58,6 +58,7 @@ x-backend-env: &backend-env
   AURA_ARTIFACT_DIR: /data/artifacts
   AURA_SIGNING_KEY_DIR: /data/keys
   AURA_RECEIPT_KEY_DIR: /data/keys/receipts
+  AURA_PIPELINE_OUTPUT_ROOT: /data/pipeline_output
   AURA_STREAMING_OUTPUT_ROOT: /data/streaming_output
   AURA_CHECKPOINT_DIR: /data/checkpoints
   AURA_SIGNING_PRIVATE_KEY_HEX: ${AURA_SIGNING_PRIVATE_KEY_HEX}

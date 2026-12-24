@@ -30,7 +30,8 @@ concurrency:
 
 env:
   COMPOSE_FILE: docker-compose.yml:docker-compose.prod.yml
-  AURA_BASE: http://localhost:8000
+  # Through the web server, as a browser does: it has limits of its own (BUG-676).
+  AURA_BASE: http://localhost
 
 jobs:
   boot:

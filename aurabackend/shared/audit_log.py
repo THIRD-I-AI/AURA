@@ -19,7 +19,9 @@ Design choices
   named ``audit-YYYYMMDD.jsonl``.
 * **Several writers, one chain**: a gateway with several workers, or several
   services on one volume, append to the same file. Each append holds a lock on
-  the file and continues from the line that is last at that moment (BUG-669).
+  the file and continues from the record that is last at that moment (BUG-669).
+  It first checks that its own last record is still in its place: if somebody
+  removed or changed it, the chain must break there.
 * **Storage assumption**: the writer points at ``AURA_AUDIT_DIR`` (default
   ``/var/log/aura/audit``), which the Helm chart mounts as a
   ``ReadWriteOnce`` PVC. Mark the underlying StorageClass ``WORM`` (e.g.
@@ -76,6 +78,16 @@ AUDIT_SERVICE_TAG = os.getenv("AURA_SERVICE_TAG", "aura")
 MAX_FIELD_BYTES = int(os.getenv("AURA_AUDIT_MAX_FIELD_BYTES", "16384"))
 
 
+def _record(line: bytes) -> Optional[Dict[str, Any]]:
+    """The record in one line of a file; None for half a line, which a crash or a full disk leaves, and for no record."""
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return None
+    fields = {"ts", "service", "kind", "payload", "prev_hash", "record_hash"}
+    return rec if isinstance(rec, dict) and fields <= rec.keys() else None
+
+
 class _AuditWriter:
     """Append-only writer with hash chain + daily rotation."""
 
@@ -86,7 +98,7 @@ class _AuditWriter:
         self._current_day: Optional[str] = None
         self._current_path: Optional[Path] = None
         self._prev_hash: str = ""
-        self._end = 0  # the file's size after this writer's last record: a longer file has another writer's
+        self._end = 0  # where this writer's last record ends in the file
         # BUG-118: a write that fails must not silently vanish from the
         # chain. Count it here and stamp the next successful record with
         # how many were dropped immediately before it, so a gap is
@@ -108,23 +120,20 @@ class _AuditWriter:
         self._base_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def _tail_hash(fh: BinaryIO, size: int) -> str:
-        """The hash of the file's last record, read backwards: a day's file can be large."""
+    def _last_hash(fh: BinaryIO, end: int) -> str:
+        """The hash of the last record before ``end``, read backwards: a day's file can be large."""
         chunk = 8192
         while True:
-            start = max(0, size - chunk)
+            start = max(0, end - chunk)
             fh.seek(start)
-            lines = fh.read(size - start).rstrip().rsplit(b"\n", 1)
-            if len(lines) == 2 or start == 0:
-                break
+            lines = fh.read(end - start).split(b"\n")
+            for line in reversed(lines[1:] if start else lines):  # the first may be cut
+                rec = _record(line)
+                if rec is not None:
+                    return rec["record_hash"]
+            if start == 0:
+                return ""
             chunk *= 2
-        if not lines[-1]:
-            return ""
-        try:
-            return json.loads(lines[-1]).get("record_hash", "")
-        except (ValueError, AttributeError) as exc:  # half a line, or a line that is no record
-            logger.warning("audit log tail read failed (%s); chain reset", exc)
-            return ""
 
     # ── Public append ─────────────────────────────────────────────────
 
@@ -142,7 +151,14 @@ class _AuditWriter:
                         fcntl.flock(fh, fcntl.LOCK_EX)  # until the file is closed
                     size = fh.seek(0, os.SEEK_END)
                     if size != self._end:
-                        self._prev_hash = self._tail_hash(fh, size)
+                        if self._last_hash(fh, self._end) == self._prev_hash:
+                            self._prev_hash = self._last_hash(fh, size)
+                        else:
+                            logger.error("audit log %s: the last record of this service was removed or changed",
+                                         self._current_path)
+                        fh.seek(max(0, size - 1))
+                        if fh.read(1) not in (b"", b"\n"):  # BUG-677: half a line; the next record gets its own
+                            size += fh.write(b"\n")
 
                     # Stable fields hashed in defined order so the chain is
                     # reproducible by any verifier (don't rely on dict ordering).
@@ -256,10 +272,9 @@ def verify_chain(path: Path) -> Dict[str, Any]:
             line_no += 1
             if not raw.strip():
                 continue
-            try:
-                rec = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                failures.append({"line": line_no, "error": f"bad json: {exc}"})
+            rec = _record(raw)
+            if rec is None:
+                failures.append({"line": line_no, "error": "not a record"})
                 continue
             stable_keys = ["ts", "service", "kind", "payload", "prev_hash"]
             if "gap_before" in rec:
@@ -323,13 +338,9 @@ def read_day_record_hashes(day: str, service_tag: Optional[str] = None) -> List[
             for raw in fh:
                 if not raw.strip():
                     continue
-                try:
-                    rec = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                h = rec.get("record_hash")
-                if isinstance(h, str) and h:
-                    hashes.append(h)
+                rec = _record(raw)
+                if rec is not None:
+                    hashes.append(rec["record_hash"])
     except OSError as exc:
         logger.warning("read_day_record_hashes failed for %s: %s", path, exc)
     return hashes

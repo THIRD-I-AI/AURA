@@ -72,7 +72,7 @@ overlay, do not drop them.
 |-----------------|---------|-------|
 | Users, datasets metadata, gateway state, scheduler, UASR's records, the audit ledger | **Postgres** (volume `aura-pgdata`) | `DATABASE_URL` / `METADATA_DATABASE_URL` / `SCHEDULER_DATABASE_URL` / `GATEWAY_DATABASE_URL` / `AURA_LEDGER_DATABASE_URL` (`postgresql+asyncpg://…`) |
 | Uploaded files | **Durable volume** `aura-data` at `AURA_UPLOADS_ROOT` (`/data/uploads`) | Per-tenant subdirs `data/uploads/<tenant>/` (S42). Or use object storage (S45) for true multi-node scale — see [Object storage](#object-storage-multi-node-scale). |
-| Audit certificates, signing and receipt keys, the request record, webhooks, streaming output and held rows | The same volume, under `/data` | With the stable signing key, certificates keep verifying after a restart. |
+| Audit certificates, signing and receipt keys, the request record, webhooks, what pipelines write (files, DuckDB tables, streams) and the rows UASR held back | The same volume, under `/data` | With the stable signing key, certificates keep verifying after a restart. |
 | UASR's baselines | **Redis**, append-only file on the volume `aura-redis` | Without them a pipeline's next run becomes its new baseline, faults included. |
 | Query engine (DuckDB) | **In-memory by design** | Materializes the durable CSVs on the fly; not a store of record, needs no durability. |
 
@@ -568,26 +568,28 @@ with an in-cluster or on-host MinIO (`AURA_S3_ENDPOINT_URL=http://minio:9000`).
 
 ## Verify any deployment
 
-On the machine itself (`pip install requests` for the script):
+On the machine itself (`pip install requests` for the script). The script goes through the
+web server, as a browser does; if you changed `AURA_WEB_PORT`, use that address.
 
 1. **Health:** every backend exposes `/health`; the gateway's is
    `http://localhost:8000/health`.
-2. **Core flows on the real backing store:** register, login, upload, that a second
-   tenant sees none of it, an audit that ends in a signed certificate, and a batch
-   repaired by UASR (amounts sent as text) with its signed receipt.
+2. **Core flows on the real backing store:** register, login, uploads up to 23 MB, that a
+   second tenant sees none of it, an audit that ends in a signed certificate, a batch
+   repaired by UASR (amounts sent as text) with its signed receipt, and an ETL job.
 
    ```bash
-   AURA_BASE=http://localhost:8000 python aurabackend/tests/smoke_postgres.py --skip-chat --keep made.json
+   AURA_BASE=http://localhost python aurabackend/tests/smoke_postgres.py --skip-chat --keep made.json
    # drop --skip-chat once the LLM mode is wired to exercise chat→SQL end to end
    ```
 
 3. **Durability:** replace every container, then look for what step 2 made. The
-   certificate must still verify and UASR must still know the baseline.
+   certificate must still verify, the ETL job's file must still download and UASR must
+   still know the baseline.
 
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.prod.yml down      # without -v, which deletes the data
    docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --wait
-   AURA_BASE=http://localhost:8000 python aurabackend/tests/smoke_postgres.py --kept made.json
+   AURA_BASE=http://localhost python aurabackend/tests/smoke_postgres.py --kept made.json
    ```
 
 ## See also
