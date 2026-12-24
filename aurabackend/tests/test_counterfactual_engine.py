@@ -263,6 +263,30 @@ async def test_run_job_produces_sealed_artifact(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_run_job_is_recorded_in_the_audit_log(monkeypatch, tmp_path):
+    """BUG-707: the call had arguments that the log does not take, and the error was only a warning."""
+    from shared import audit_log
+    install_mock(monkeypatch, UnifiedMockLLM(default_response='{"challenges": []}'))
+    monkeypatch.setenv("AURA_AUDIT_DIR", str(tmp_path / "audit"))
+    monkeypatch.setattr(audit_log, "AUDIT_ENABLED", True)
+    monkeypatch.setattr(audit_log, "_writer", audit_log._AuditWriter(tmp_path / "audit", "test"))
+
+    query = CounterfactualQuery(
+        question="recorded",
+        treatment=InterventionSpec(column="treatment", actual=1.0, counterfactual=0.0),
+        outcome=OutcomeSpec(column="outcome", agg="sum", window=("2025-01-01", "2025-12-31")),
+        dag=DAGSpec(edges=synthetic_dag_full()["edges"]),
+        dataset=DatasetRef(source_id="synthetic"),
+    )
+    artifact = await run_job(query, df=synthetic_dataset(n=300), methods=["linear_regression"])
+
+    [log] = (tmp_path / "audit").glob("*.jsonl")
+    [record] = [r for r in map(json.loads, log.read_text().splitlines()) if r["kind"] == "counterfactual_audit"]
+    assert record["payload"]["artifact_hash"] == artifact.audit_record_hash
+    assert audit_log.verify_chain(log)["ok"]
+
+
+@pytest.mark.asyncio
 async def test_run_job_artifact_structural_stability_across_runs(monkeypatch, tmp_path):
     """Two runs with identical input produce structurally identical artifacts:
     same dataset fingerprint, same set of estimators+refuters, point estimates

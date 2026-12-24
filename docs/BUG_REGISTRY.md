@@ -6290,3 +6290,11 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** a copy is called `<connection>__<table>.parquet`, and every character outside `A-Z a-z 0-9 _ . -` became `_`: "Order Items" and "Order_Items" were one file, and all names without a Latin letter were `x`. Two connections may have had the same name. On the server `Orders` and `orders` are two files, but DuckDB compares table names without capitals, so the second one loaded replaced the first.
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
+
+## BUG-707: Finished audits were never recorded in the tamper-evident log
+- **Status:** fixed
+- **Found by:** reading the live site's log after a deployment, 2026-12-24. `aurabackend/counterfactual_service/engine.py`.
+- **Severity:** medium (the certificate, its signature and the tenant's ledger were right; the day's log had no trace of the audit itself)
+- **Root cause:** the engine called `audit_request(..., meta=...)`, and `audit_request` in `aurabackend/shared/audit_log.py` has no `meta` and needs a `status`. Every call raised a TypeError. An `except Exception` around it turned that into the warning "Audit seal failed (non-fatal)".
+- **Failure scenario:** an auditor asks the log of a day which audits were sealed on it. There is none, on any day.
+- **Fix:** the engine writes a `counterfactual_audit` event with the certificate's hash, off the event loop. The `except` is gone: the log handles a full or missing disk itself, and a wrong call now fails a test. A scan of all 3,571 calls in the backend whose target could be found showed no other call with arguments that the function does not take. Test `test_run_job_is_recorded_in_the_audit_log`.
