@@ -19,7 +19,7 @@ class ViewBoundary extends Component<{ nav: string; children: ReactNode }, { fai
   render() {
     if (this.state.failed) {
       return (
-        <div style={{ background: 'var(--surface)', border: '1px dashed var(--danger)', borderRadius: 10, padding: 28, textAlign: 'center', fontSize: 12.5, color: 'var(--text2)', lineHeight: 1.7 }}>
+        <div style={{ background: 'var(--surface)', border: '1px dashed var(--danger)', borderRadius: 10, padding: 28, textAlign: 'center', fontSize: 'var(--font-sm)', color: 'var(--text2)', lineHeight: 1.7 }}>
           The {this.props.nav} module failed to render inside the workbench shell.
           <br />This is a bug — report it. The module itself is unaffected.
         </div>
@@ -38,7 +38,7 @@ export function ViewHost({ nav, onNavigate }: { nav: string; onNavigate: (nav: s
     <div data-testid="wb-view" style={{ minHeight: 0 }}>
       <ViewBoundary nav={nav}>
         <AuraProvider>
-          <Suspense fallback={<div style={{ padding: 24, fontSize: 12.5, color: 'var(--text3)' }}>Loading {nav}…</div>}>
+          <Suspense fallback={<div style={{ padding: 24, fontSize: 'var(--font-sm)', color: 'var(--text3)' }}>Loading {nav}…</div>}>
             {entry.needsSetPage ? <V setCurrentPage={setCurrentPage} /> : <V />}
           </Suspense>
         </AuraProvider>

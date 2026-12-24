@@ -27,11 +27,11 @@ export function CommandPalette({ paletteOpen, onClose, paletteQ, setPaletteQ, pa
   return (
     <div onClick={onClose} className="fixed inset-0 bg-[var(--overlay)] z-[100] flex justify-center pt-[120px]" data-testid="wb-palette">
       <div onClick={(e) => e.stopPropagation()} className="w-[520px] h-fit bg-[var(--surface)] border border-[var(--border)] rounded-none shadow-[0_24px_60px_rgba(0,0,0,.35)] overflow-hidden animate-[awup_.18s_ease]">
-        <input ref={paletteInput} value={paletteQ} onChange={(e) => { setActive(0); setPaletteQ(e.target.value); }} onKeyDown={onKeyDown} role="combobox" aria-expanded aria-controls="wb-palette-list" aria-activedescendant={commands[current] ? `wb-palette-opt-${current}` : undefined} aria-label="Command palette" placeholder="Type a command or destination…" className="w-full box-border bg-transparent border-0 border-b border-[var(--hair)] py-[14px] px-[18px] font-ui font-normal text-[14px] text-[var(--text)] outline-none" />
+        <input ref={paletteInput} value={paletteQ} onChange={(e) => { setActive(0); setPaletteQ(e.target.value); }} onKeyDown={onKeyDown} role="combobox" aria-expanded aria-controls="wb-palette-list" aria-activedescendant={commands[current] ? `wb-palette-opt-${current}` : undefined} aria-label="Command palette" placeholder="Type a command or destination…" className="w-full box-border bg-transparent border-0 border-b border-[var(--hair)] py-[14px] px-[18px] font-ui font-normal text-base text-[var(--text)] outline-none" />
         <div id="wb-palette-list" role="listbox" className="max-h-[320px] overflow-y-auto p-1.5">
           {commands.map((c, i) => (
-            <div key={c.title} id={`wb-palette-opt-${i}`} role="option" aria-selected={i === current} onClick={c.run} onMouseEnter={() => setActive(i)} className={`aw-hover-raise cursor-pointer flex justify-between items-center py-[9px] px-3 rounded-none text-[13px]${i === current ? ' bg-[var(--sunken)]' : ''}`}>
-              <span>{c.title}</span><span className="aw-mono text-[9.5px] font-medium text-[var(--text3)]">{c.hint}</span>
+            <div key={c.title} id={`wb-palette-opt-${i}`} role="option" aria-selected={i === current} onClick={c.run} onMouseEnter={() => setActive(i)} className={`aw-hover-raise cursor-pointer flex justify-between items-center py-[9px] px-3 rounded-none text-sm${i === current ? ' bg-[var(--sunken)]' : ''}`}>
+              <span>{c.title}</span><span className="aw-mono text-2xs font-medium text-[var(--text3)]">{c.hint}</span>
             </div>
           ))}
         </div>

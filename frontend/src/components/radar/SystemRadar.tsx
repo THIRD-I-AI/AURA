@@ -48,7 +48,7 @@ function SystemRadarImpl({ model, size = 320, onServiceClick, className }: Syste
   const hubColor =
     model.gatewayUp === true ? 'var(--accent, #22c55e)'
     : model.gatewayUp === false ? 'var(--danger, #ef4444)'
-    : 'var(--text3, #87919d)';
+    : 'var(--text-tertiary)';
 
   const activeRecoveries = sources.filter((s) => s.recovering);
 
@@ -85,14 +85,14 @@ function SystemRadarImpl({ model, size = 320, onServiceClick, className }: Syste
           cy={0}
           r={r}
           fill="none"
-          stroke="var(--border, #1d2530)"
+          stroke="var(--border-default)"
           strokeWidth={0.6}
           strokeDasharray={r === 92 ? '2 3' : undefined}
         />
       ))}
       {/* Cross hairs */}
-      <line x1={-96} y1={0} x2={96} y2={0} stroke="var(--hair, #131a23)" strokeWidth={0.5} />
-      <line x1={0} y1={-96} x2={0} y2={96} stroke="var(--hair, #131a23)" strokeWidth={0.5} />
+      <line x1={-96} y1={0} x2={96} y2={0} stroke="var(--border-hairline)" strokeWidth={0.5} />
+      <line x1={0} y1={-96} x2={0} y2={96} stroke="var(--border-hairline)" strokeWidth={0.5} />
 
       {/* Sweep beam — the "radar is live" signal. Idle-safe: stops when reduced. */}
       {!reduce && (
@@ -156,7 +156,7 @@ function SystemRadarImpl({ model, size = 320, onServiceClick, className }: Syste
         <line
           key={`link-${n.id}`}
           x1={0} y1={0} x2={n.x} y2={n.y}
-          stroke="var(--border, #1d2530)"
+          stroke="var(--border-default)"
           strokeWidth={0.5}
           strokeOpacity={0.7}
         />
@@ -168,7 +168,7 @@ function SystemRadarImpl({ model, size = 320, onServiceClick, className }: Syste
           const nodeColor =
             n.up === true ? 'var(--accent, #22c55e)'
             : n.up === false ? 'var(--danger, #ef4444)'
-            : 'var(--text3, #87919d)';
+            : 'var(--text-tertiary)';
           return (
             <motion.g
               key={`node-${n.id}`}
@@ -179,7 +179,7 @@ function SystemRadarImpl({ model, size = 320, onServiceClick, className }: Syste
               style={{ cursor: onServiceClick ? 'pointer' : 'default', transformOrigin: `${n.x}px ${n.y}px` }}
               onClick={onServiceClick ? () => onServiceClick(n.id) : undefined}
             >
-              <circle cx={n.x} cy={n.y} r={6} fill="var(--surface, #0f141b)" stroke={nodeColor} strokeWidth={1.4} />
+              <circle cx={n.x} cy={n.y} r={6} fill="var(--bg-surface)" stroke={nodeColor} strokeWidth={1.4} />
               <circle cx={n.x} cy={n.y} r={2.4} fill={nodeColor} fillOpacity={n.up === null ? 0.4 : 1} />
             </motion.g>
           );
@@ -196,7 +196,7 @@ function SystemRadarImpl({ model, size = 320, onServiceClick, className }: Syste
             transition={{ duration: 2.4, repeat: Infinity, ease: 'easeOut' }}
           />
         )}
-        <circle cx={0} cy={0} r={10} fill="var(--surface, #0f141b)" stroke={hubColor} strokeWidth={1.6} />
+        <circle cx={0} cy={0} r={10} fill="var(--bg-surface)" stroke={hubColor} strokeWidth={1.6} />
         <text
           x={0} y={0}
           textAnchor="middle" dominantBaseline="central"

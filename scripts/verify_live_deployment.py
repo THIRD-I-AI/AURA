@@ -177,6 +177,27 @@ def check_financial_audit_demo(v: Verifier) -> str:
     return "signed demo audit returned"
 
 
+def check_example_audit(v: Verifier) -> str:
+    """The front page's main button, pressed as a signed-in visitor, down to the public
+    check of the certificate it ends on. BUG-645: all five examples answered 503 on the
+    live site while this script reported every feature working, because nothing here ran one."""
+    r = v.client.post(f"{V1}/counterfactual/demo/compas_recidivism", headers=v._auth_headers())
+    r.raise_for_status()
+    job_url = f"{V1}/counterfactual/jobs/{r.json()['job_id']}"
+    deadline = time.monotonic() + 180  # the first run after a deploy is live; later ones are instant
+    while (job := v.client.get(job_url, headers=v._auth_headers()).json()).get("state") in ("queued", "running"):
+        if time.monotonic() > deadline:
+            raise AssertionError("the example audit is still running after 180 s")
+        time.sleep(2)
+    if job.get("state") != "succeeded":
+        raise AssertionError(f"the example audit failed: {job.get('error') or job}")
+    record_hash = job["artifact"]["audit_record_hash"]
+    check = v.client.get(f"{V1}/counterfactual/artifacts/{record_hash}/verify").json()
+    if check.get("verified") is not True:
+        raise AssertionError(f"its certificate does not verify without an account: {check}")
+    return "COMPAS example ran; its certificate verifies without an account"
+
+
 def check_query_history(v: Verifier) -> str:
     r = v.client.get(f"{V1}/query-history", headers=v._auth_headers())
     r.raise_for_status()
@@ -222,6 +243,29 @@ def check_chat(v: Verifier) -> str:
     if not body:
         raise AssertionError("chat returned an empty response")
     return "responded (partial check: no data source in scope)"
+
+
+def check_chat_month_question(v: Verifier) -> str:
+    """A question asked of our own file whose answer needs a date written as text.
+    BUG-647: every such question failed on the live site while check_chat passed,
+    because check_chat asks nothing of a file."""
+    filename = f"{v.ns('months')}.csv"
+    csv_body = "day,amount\n2026-01-05,10\n2026-01-20,5\n2026-02-03,7\n"
+    r = v.client.post(f"{V1}/upload", headers=v._auth_headers(),
+                      files={"file": (filename, csv_body.encode("utf-8"), "text/csv")})
+    r.raise_for_status()
+    r = v.client.post(
+        f"{V1}/chat", headers=v._auth_headers(), timeout=120.0,
+        json={"message": f"In the file {filename}, what is the total amount per month? Write the month like 2026-01."},
+    )
+    r.raise_for_status()
+    result = r.json().get("execution_result") or {}
+    if not result.get("success"):
+        raise AssertionError(f"no answer: {result.get('error') or r.json().get('error_message')}")
+    rows = {str(cell) for row in result["rows"] for cell in row}
+    if not {"2026-01", "2026-02"} <= rows or not {"15", "15.0"} & rows:
+        raise AssertionError(f"wrong answer: {result['rows']} from {r.json().get('final_query')}")
+    return "months and totals are right"
 
 
 def check_pipeline_generate(v: Verifier) -> str:
@@ -645,6 +689,7 @@ CHECKS: List[tuple[str, Callable[[Verifier], Optional[str]]]] = [
     ("login", check_login),
     ("jwks", check_jwks),
     ("financial_audit_demo", check_financial_audit_demo),
+    ("example_audit", check_example_audit),
     ("file_upload_profile", check_file_upload_profile),
     ("ledger_proof", check_ledger_proof),
     ("query_history", check_query_history),
@@ -652,6 +697,7 @@ CHECKS: List[tuple[str, Callable[[Verifier], Optional[str]]]] = [
     ("dashboards_list", check_dashboards_list),
     ("dashboard_create", check_dashboard_create),
     ("chat", check_chat),
+    ("chat_month_question", check_chat_month_question),
     ("pipeline_generate", check_pipeline_generate),
     ("webhooks", check_webhooks),
     ("uasr_self_heal", check_uasr_self_heal),

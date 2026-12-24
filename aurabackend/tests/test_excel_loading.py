@@ -110,6 +110,7 @@ def test_unique_table_name_keeps_the_plain_name_for_the_first_file():
     assert data_utils._unique_table_name("orders.csv", {}) == "orders"
     assert data_utils._unique_table_name("orders.parquet", {"orders": 1}) == "orders_parquet"
     assert data_utils._unique_table_name("orders.parquet", {"orders": 1, "orders_parquet": 1}) == "orders_2"
+    assert data_utils._unique_table_name("Orders.csv", {"orders": 1}) == "Orders_csv"
 
 
 def test_xlsx_that_expands_beyond_the_limit_is_refused_before_parsing(xlsx, monkeypatch):

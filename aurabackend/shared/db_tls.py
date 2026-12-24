@@ -12,15 +12,27 @@ from __future__ import annotations
 import os
 import ssl
 import tempfile
-from typing import Any, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from shared.connector_policy import ConnectorPolicyError
 
 TLS_MODES = ("disable", "require", "verify-full")
+TLS_FIELDS = ("ssl", "tls_mode", "tls_ca_pem", "tls_client_cert_pem", "tls_client_key_pem")
 
 
 class TLSConfigError(ConnectorPolicyError):
     """The connection's TLS settings cannot be used (a 400 wherever a policy error is)."""
+
+
+def tls_settings(connection: Mapping[str, Any]) -> Dict[str, Any]:
+    """The TLS settings among the fields of a connection that a request gave as a plain object, for
+    ``ConnectorConfig``. An unknown one (``sslmode``, say) is refused: left out in silence, the connection would
+    open without the encryption it asks for (BUG-679)."""
+    given = {k: v for k, v in connection.items() if k.lower().startswith(("ssl", "tls"))}
+    unknown = sorted(set(given) - set(TLS_FIELDS))
+    if unknown:
+        raise TLSConfigError(f"unknown setting {', '.join(unknown)}: use tls_mode ({', '.join(TLS_MODES)})")
+    return given
 
 
 class PinnedNameContext(ssl.SSLContext):
@@ -45,7 +57,10 @@ def effective_tls_mode(tls_mode: Optional[str], legacy_ssl: Any = False) -> str:
         if mode not in TLS_MODES:
             raise TLSConfigError(f"tls_mode must be one of {', '.join(TLS_MODES)}")
         return mode
-    return "verify-full" if legacy_ssl is True or str(legacy_ssl).lower() == "true" else "disable"
+    switch = str(legacy_ssl or False).strip().lower()
+    if switch not in ("true", "false"):
+        raise TLSConfigError("ssl must be true or false; name a mode in tls_mode")
+    return "verify-full" if switch == "true" else "disable"
 
 
 def _load_client_cert(ctx: ssl.SSLContext, cert_pem: str, key_pem: str) -> None:

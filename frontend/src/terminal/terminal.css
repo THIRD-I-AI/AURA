@@ -25,7 +25,7 @@
   --t-live-hi:   var(--accent-hover, #34d56e);
   --t-live-glow: var(--accent-glow, rgba(34, 197, 94, 0.35));
   --t-red:       var(--danger, #ef4444);
-  --t-amber:     #f5a623;
+  --t-amber:     var(--warn, #f5a623);
   --t-blue:      var(--blue, #3b82f6);
   --t-cyan:      var(--cyan, #22d3ee);
   --t-mono:      var(--font-mono, 'JetBrains Mono', ui-monospace, Consolas, monospace);
@@ -39,7 +39,7 @@
   background: var(--t-bg);
   color: var(--t-text);
   font-family: var(--t-sans);
-  font-size: 12px;
+  font-size: var(--font-xs);
   overflow: hidden;
   /* faint horizontal scanlines for terminal atmosphere — barely there */
   background-image: repeating-linear-gradient(
@@ -72,8 +72,8 @@
   --dv-icon-hover-background-color: var(--t-hover);
   --dv-border-radius: 0px;
   --dv-tab-border-radius: 0px;
-  --dv-tabs-and-actions-container-font-size: 11px;
-  --dv-tab-font-size: 11px;
+  --dv-tabs-and-actions-container-font-size: var(--font-2xs);
+  --dv-tab-font-size: var(--font-2xs);
 }
 
 /* dockview fills the area under the top bar */
@@ -108,7 +108,7 @@
 }
 .aura-terminal .cockpit-brand {
   font-family: var(--t-mono);
-  font-size: 11px;
+  font-size: var(--font-2xs);
   font-weight: 700;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -138,7 +138,7 @@
   border: 1px solid var(--t-line);
   color: var(--t-dim);
   font-family: var(--t-mono);
-  font-size: 10.5px;
+  font-size: var(--font-2xs);
   letter-spacing: 0.06em;
   text-transform: uppercase;
   cursor: pointer;
@@ -175,7 +175,7 @@
 .aura-terminal .panel-loading {
   padding: 16px;
   font-family: var(--t-mono);
-  font-size: 11px;
+  font-size: var(--font-2xs);
   color: var(--t-faint);
 }
 
@@ -184,7 +184,7 @@
   flex: 0 0 auto;
   padding: 4px 10px;
   font-family: var(--t-mono);
-  font-size: 10px;
+  font-size: var(--font-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--t-live);
@@ -198,7 +198,7 @@
   margin: 10px;
   padding: 10px 12px;
   font-family: var(--t-mono);
-  font-size: 11px;
+  font-size: var(--font-2xs);
   color: var(--t-red);
   background: color-mix(in srgb, var(--t-red) 8%, transparent);
   border: 1px solid color-mix(in srgb, var(--t-red) 35%, transparent);
@@ -213,7 +213,7 @@
   margin: 10px;
   padding: 10px 12px;
   font-family: var(--t-mono);
-  font-size: 11px;
+  font-size: var(--font-2xs);
   color: var(--t-amber);
   background: color-mix(in srgb, var(--t-amber) 8%, transparent);
   border: 1px solid color-mix(in srgb, var(--t-amber) 35%, transparent);
@@ -223,7 +223,7 @@
   margin-top: 8px; padding: 3px 10px;
   background: transparent; color: var(--t-red);
   border: 1px solid color-mix(in srgb, var(--t-red) 45%, transparent);
-  font-family: var(--t-mono); font-size: 10px; text-transform: uppercase; cursor: pointer;
+  font-family: var(--t-mono); font-size: var(--font-2xs); text-transform: uppercase; cursor: pointer;
 }
 
 /* ── dense data tables (query + datasets) ────────────────────────────────── */
@@ -232,7 +232,7 @@
   width: 100%;
   border-collapse: collapse;
   font-family: var(--t-mono);
-  font-size: 11.5px;
+  font-size: var(--font-xs);
   font-variant-numeric: tabular-nums;
 }
 .aura-terminal .query-table th,
@@ -243,7 +243,7 @@
   background: var(--t-void);
   color: var(--t-dim);
   font-weight: 600;
-  font-size: 10px;
+  font-size: var(--font-2xs);
   letter-spacing: 0.07em;
   text-transform: uppercase;
   border-bottom: 1px solid var(--t-line-hard);
@@ -256,9 +256,6 @@
   border-bottom: 1px solid var(--t-line);
   white-space: nowrap;
 }
-/* numeric / value columns get a touch more luminance to "pop" like terminal data */
-.aura-terminal .query-table td:last-child,
-.aura-terminal .datasets-table td:last-child { color: #f3f6fb; }
 .aura-terminal .query-table tbody tr:hover,
 .aura-terminal .datasets-table tbody tr:hover { background: var(--t-hover); }
 
@@ -283,7 +280,7 @@
   background: var(--t-void);
   border: 1px solid var(--t-line);
   color: var(--t-text);
-  font-family: var(--t-mono); font-size: 12px;
+  font-family: var(--t-mono); font-size: var(--font-xs);
   outline: none;
 }
 .aura-terminal .query-bar input:focus { border-color: var(--t-live); box-shadow: 0 0 0 1px var(--t-live-glow); }
@@ -293,7 +290,7 @@
   background: color-mix(in srgb, var(--t-live) 16%, transparent);
   border: 1px solid color-mix(in srgb, var(--t-live) 45%, transparent);
   color: var(--t-live-hi);
-  font-family: var(--t-mono); font-size: 11px; letter-spacing: 0.06em;
+  font-family: var(--t-mono); font-size: var(--font-2xs); letter-spacing: 0.06em;
   text-transform: uppercase; cursor: pointer;
 }
 .aura-terminal .query-bar button:hover:not(:disabled) { background: color-mix(in srgb, var(--t-live) 26%, transparent); }
@@ -303,7 +300,7 @@
   background: var(--t-void);
   border-bottom: 1px solid var(--t-line-soft);
   color: var(--t-cyan);
-  font-family: var(--t-mono); font-size: 11.5px; line-height: 1.5;
+  font-family: var(--t-mono); font-size: var(--font-xs); line-height: 1.5;
   white-space: pre-wrap; word-break: break-word;
 }
 
@@ -315,7 +312,7 @@
 .aura-terminal .findings-bar button {
   height: 24px; padding: 0 12px;
   background: var(--t-raised); border: 1px solid var(--t-line-hard);
-  color: var(--t-text); font-family: var(--t-mono); font-size: 10.5px;
+  color: var(--t-text); font-family: var(--t-mono); font-size: var(--font-2xs);
   letter-spacing: 0.05em; text-transform: uppercase; cursor: pointer;
 }
 .aura-terminal .findings-bar button:hover:not(:disabled) { border-color: var(--t-live); color: var(--t-live-hi); }
@@ -324,7 +321,7 @@
   background: var(--t-void);
   border: 1px solid var(--t-line);
   color: var(--t-text);
-  font-family: var(--t-mono); font-size: 11px;
+  font-family: var(--t-mono); font-size: var(--font-2xs);
   outline: none;
 }
 .aura-terminal .findings-filter-input:focus { border-color: var(--t-live); box-shadow: 0 0 0 1px var(--t-live-glow); }
@@ -335,7 +332,7 @@
   table-layout: fixed;
   border-collapse: collapse;
   font-family: var(--t-mono);
-  font-size: 11.5px;
+  font-size: var(--font-xs);
 }
 .aura-terminal .findings-table th {
   position: sticky; top: 0;
@@ -344,7 +341,7 @@
   background: var(--t-void);
   color: var(--t-dim);
   font-weight: 600;
-  font-size: 10px;
+  font-size: var(--font-2xs);
   letter-spacing: 0.07em;
   text-transform: uppercase;
   border-bottom: 1px solid var(--t-line-hard);
@@ -364,8 +361,8 @@
 }
 .aura-terminal .findings-table tbody tr:hover { background: var(--t-hover); }
 .aura-terminal .findings-table td.finding-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.aura-terminal .finding-std  { font-family: var(--t-mono); font-size: 10.5px; color: var(--t-dim); letter-spacing: 0.03em; }
-.aura-terminal .finding-risk { font-family: var(--t-mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+.aura-terminal .finding-std  { font-family: var(--t-mono); font-size: var(--font-2xs); color: var(--t-dim); letter-spacing: 0.03em; }
+.aura-terminal .finding-risk { font-family: var(--t-mono); font-size: var(--font-2xs); text-transform: uppercase; letter-spacing: 0.06em; }
 .aura-terminal .finding-desc { color: var(--t-text); line-height: 1.4; }
 /* severity row indicator + risk label color */
 .aura-terminal .findings-table tr.risk-critical,
@@ -382,7 +379,7 @@
   flex: 0 0 auto;
   display: flex; align-items: center; gap: 7px;
   padding: 6px 10px;
-  font-family: var(--t-mono); font-size: 10px; letter-spacing: 0.08em;
+  font-family: var(--t-mono); font-size: var(--font-2xs); letter-spacing: 0.08em;
   text-transform: uppercase;
   border-bottom: 1px solid var(--t-line-soft);
 }
@@ -398,7 +395,7 @@
   background: var(--t-live); box-shadow: 0 0 8px var(--t-live-glow);
   animation: aura-pulse 1.6s ease-in-out infinite;
 }
-.aura-terminal .feed-list { list-style: none; margin: 0; padding: 0; font-family: var(--t-mono); font-size: 11px; }
+.aura-terminal .feed-list { list-style: none; margin: 0; padding: 0; font-family: var(--t-mono); font-size: var(--font-2xs); }
 .aura-terminal .feed-item {
   display: grid; grid-template-columns: auto auto 1fr; gap: 8px;
   padding: 3px 10px; border-bottom: 1px solid var(--t-line);
@@ -429,18 +426,18 @@
 .aura-terminal .palette input {
   width: 100%; height: 42px; padding: 0 14px;
   background: transparent; border: none; border-bottom: 1px solid var(--t-line);
-  color: var(--t-text); font-family: var(--t-mono); font-size: 14px; outline: none;
+  color: var(--t-text); font-family: var(--t-mono); font-size: var(--font-base); outline: none;
 }
 .aura-terminal .palette input::placeholder { color: var(--t-faint); }
 .aura-terminal .palette-list { list-style: none; margin: 0; padding: 4px; max-height: 50vh; overflow: auto; }
 .aura-terminal .palette-list li {
   display: flex; align-items: center; gap: 10px;
   padding: 7px 10px; cursor: pointer;
-  font-family: var(--t-mono); font-size: 12px; color: var(--t-text);
+  font-family: var(--t-mono); font-size: var(--font-xs); color: var(--t-text);
 }
 .aura-terminal .palette-list li.is-active { background: color-mix(in srgb, var(--t-live) 14%, transparent); box-shadow: inset 2px 0 0 var(--t-live); }
 .aura-terminal .palette-group {
-  font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase;
+  font-size: var(--font-2xs); letter-spacing: 0.08em; text-transform: uppercase;
   color: var(--t-faint); border: 1px solid var(--t-line-hard); padding: 1px 5px;
 }
 
@@ -461,38 +458,39 @@
 .aura-terminal .constellation-panel { padding: 0; overflow: hidden; }
 
 /* command-deck header + canvas wrap (ops-style treatment for the analyst layout) */
-.aura-terminal .cst-deck { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.aura-terminal .cst-deck { display: flex; flex-direction: column; height: 100%; min-height: 0; container-type: inline-size; }
 .aura-terminal .cst-canvas-wrap { flex: 1 1 auto; min-height: 0; position: relative; }
 .aura-terminal .cst-head {
   display: flex; align-items: center; gap: 14px;
   padding: 6px 12px; border-bottom: 1px solid var(--t-line);
   background: var(--t-void); font-family: var(--t-mono);
-  font-size: 11px; letter-spacing: 0.04em; flex: 0 0 auto;
+  font-size: var(--font-2xs); letter-spacing: 0.04em; flex: 0 0 auto;
 }
 .aura-terminal .cst-head-title { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--t-text); }
-.aura-terminal .cst-head-glyph { color: var(--t-live); font-size: 13px; }
+.aura-terminal .cst-head-glyph { color: var(--t-live); font-size: var(--font-sm); }
 .aura-terminal .cst-conn {
   display: flex; align-items: center; gap: 6px;
   padding: 2px 8px; border-radius: 2px; border: 1px solid var(--t-line-hard);
-  text-transform: uppercase; font-size: 10px;
+  text-transform: uppercase; font-size: var(--font-2xs);
 }
-.aura-terminal .cst-conn-glyph { font-size: 11px; }
+.aura-terminal .cst-conn-glyph { font-size: var(--font-2xs); }
 .aura-terminal .cst-conn-loading { color: var(--t-faint); border-color: var(--t-line); }
 .aura-terminal .cst-conn-live { color: var(--t-live); border-color: var(--t-live); }
 .aura-terminal .cst-conn-error { color: var(--t-red); border-color: var(--t-red); }
 .aura-terminal .cst-head-counts { display: flex; gap: 12px; align-items: center; }
-.aura-terminal .cst-count { display: inline-flex; align-items: center; gap: 4px; color: var(--t-dim); }
-.aura-terminal .cst-count-glyph { font-size: 10px; }
+.aura-terminal .cst-count { display: inline-flex; align-items: center; gap: 4px; color: var(--t-dim); white-space: nowrap; }
+.aura-terminal .cst-count-glyph { font-size: var(--font-2xs); }
 .aura-terminal .cst-count-total { color: var(--t-text); font-weight: 700; }
 .aura-terminal .cst-count-table .cst-count-glyph { color: var(--t-live); }
 .aura-terminal .cst-count-saved_query .cst-count-glyph { color: var(--t-cyan); }
 .aura-terminal .cst-count-dashboard .cst-count-glyph { color: var(--t-blue); }
 .aura-terminal .cst-count-edges { color: var(--t-faint); }
 .aura-terminal .cst-head-spacer { flex: 1 1 auto; }
-.aura-terminal .cst-head-ts { color: var(--t-faint); font-size: 10px; }
+.aura-terminal .cst-head-ts { color: var(--t-faint); font-size: var(--font-2xs); white-space: nowrap; }
+@container (max-width: 800px) { .aura-terminal .cst-head-ts { display: none; } }
 .aura-terminal .cst-actions { display: flex; gap: 6px; }
 .aura-terminal .cst-btn {
-  font-family: var(--t-mono); font-size: 11px; color: var(--t-dim);
+  font-family: var(--t-mono); font-size: var(--font-2xs); color: var(--t-dim);
   background: var(--t-raised); border: 1px solid var(--t-line-hard);
   border-radius: 2px; padding: 2px 8px; cursor: pointer; line-height: 1.4;
 }
@@ -508,7 +506,7 @@
 .aura-terminal .constellation-empty,
 .aura-terminal .constellation-panel .panel-loading {
   margin: auto; max-width: 32ch; text-align: center;
-  font-family: var(--t-mono); font-size: 11px; color: var(--t-faint); line-height: 1.6;
+  font-family: var(--t-mono); font-size: var(--font-2xs); color: var(--t-faint); line-height: 1.6;
 }
 
 /* floating search bar over the canvas */
@@ -520,13 +518,13 @@
   height: 26px; width: 200px; padding: 0 10px;
   background: color-mix(in srgb, var(--t-void) 86%, transparent);
   border: 1px solid var(--t-line); color: var(--t-text);
-  font-family: var(--t-mono); font-size: 11px; outline: none;
+  font-family: var(--t-mono); font-size: var(--font-2xs); outline: none;
   backdrop-filter: blur(3px);
 }
 .aura-terminal .constellation-search input:focus { border-color: var(--t-live); box-shadow: 0 0 0 1px var(--t-live-glow); }
 .aura-terminal .constellation-search button {
   height: 26px; padding: 0 8px; background: transparent; border: 1px solid var(--t-line);
-  color: var(--t-dim); font-family: var(--t-mono); font-size: 9.5px; letter-spacing: 0.05em;
+  color: var(--t-dim); font-family: var(--t-mono); font-size: var(--font-2xs); letter-spacing: 0.05em;
   text-transform: uppercase; cursor: pointer;
 }
 
@@ -544,12 +542,7 @@
 }
 .aura-terminal .react-flow__node { transition: opacity 180ms ease; }
 .aura-terminal .react-flow__node.is-dimmed { opacity: 0.18; }
-/* minimap + controls */
-.aura-terminal .react-flow__minimap {
-  background: color-mix(in srgb, var(--t-void) 88%, transparent);
-  border: 1px solid var(--t-line);
-}
-.aura-terminal .react-flow__minimap-mask { fill: color-mix(in srgb, var(--t-bg) 70%, transparent); }
+/* controls */
 .aura-terminal .react-flow__controls { box-shadow: none; }
 .aura-terminal .react-flow__controls-button {
   background: var(--t-raised); border-bottom: 1px solid var(--t-line);
@@ -571,14 +564,14 @@
 }
 .aura-terminal .aura-node:hover .aura-node__disc { transform: scale(1.08); box-shadow: 0 0 22px color-mix(in srgb, var(--node-c) 60%, transparent); }
 .aura-terminal .aura-node.is-selected .aura-node__disc { outline: 2px solid var(--node-c); outline-offset: 3px; }
-.aura-terminal .aura-node__glyph { font-size: 13px; color: var(--node-c); line-height: 1; }
+.aura-terminal .aura-node__glyph { font-size: var(--font-sm); color: var(--node-c); line-height: 1; }
 .aura-terminal .aura-node__label {
-  font-family: var(--t-mono); font-size: 9.5px; letter-spacing: 0.02em;
+  font-family: var(--t-mono); font-size: var(--font-2xs); letter-spacing: 0.02em;
   color: var(--t-text); background: color-mix(in srgb, var(--t-void) 70%, transparent);
   padding: 1px 5px; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .aura-terminal .aura-node__size {
-  font-family: var(--t-mono); font-size: 8px; letter-spacing: 0.02em;
+  font-family: var(--t-mono); font-size: var(--font-2xs); letter-spacing: 0.02em;
   color: var(--t-dim);
 }
 .aura-terminal .aura-node__handle { opacity: 0; width: 1px; height: 1px; border: 0; min-width: 0; min-height: 0; }
@@ -609,15 +602,15 @@
   border-bottom: 1px solid var(--t-line);
   background: var(--t-void);
   font-family: var(--t-mono);
-  font-size: 11px; letter-spacing: 0.04em;
+  font-size: var(--font-2xs); letter-spacing: 0.04em;
 }
-.aura-terminal .panel-head-glyph { color: var(--t-cyan); font-size: 13px; line-height: 1; }
+.aura-terminal .panel-head-glyph { color: var(--t-cyan); font-size: var(--font-sm); line-height: 1; }
 .aura-terminal .panel-head-title {
   font-weight: 700; text-transform: uppercase; letter-spacing: 0.09em; color: var(--t-text);
 }
 .aura-terminal .panel-head-metric {
   margin-left: auto;
-  color: var(--t-dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--t-dim); font-size: var(--font-2xs); text-transform: uppercase; letter-spacing: 0.06em;
 }
 
 /* ── honest empty / awaiting / error states ──
@@ -632,12 +625,12 @@
   gap: 8px; padding: 32px 16px; text-align: center;
   font-family: var(--t-mono);
 }
-.aura-terminal .panel-empty-glyph { font-size: 22px; line-height: 1; color: var(--t-faint); }
+.aura-terminal .panel-empty-glyph { font-size: var(--font-2xl); line-height: 1; color: var(--t-faint); }
 .aura-terminal .panel-empty-title {
-  font-size: 11px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--t-dim);
+  font-size: var(--font-2xs); text-transform: uppercase; letter-spacing: 0.09em; color: var(--t-dim);
 }
 .aura-terminal .panel-empty-hint {
-  font-size: 10.5px; color: var(--t-faint); max-width: 36ch; line-height: 1.5;
+  font-size: var(--font-2xs); color: var(--t-faint); max-width: 36ch; line-height: 1.5;
 }
 .aura-terminal .panel-empty.is-idle .panel-empty-glyph { color: var(--text-disabled, #39424e); }
 .aura-terminal .panel-empty.is-error .panel-empty-glyph { color: var(--t-red); }
@@ -669,7 +662,7 @@
   border: 0;
   cursor: pointer;
   font-family: var(--t-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 10.5px;
+  font-size: var(--font-2xs);
   letter-spacing: 0.06em;
   color: var(--t-text, #dbe4ee);
 }

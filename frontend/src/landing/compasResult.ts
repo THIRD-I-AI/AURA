@@ -16,5 +16,6 @@ export const COMPAS = {
     { name: 'Data subset', result: 'passed' },
     { name: 'E-value sensitivity', result: 'fragile to hidden confounding' },
   ],
-  verdict: 'No material disparate impact after causal adjustment.',
+  // The engine's own sentence, word for word.
+  verdict: 'No material disparate impact detected after causal adjustment.',
 } as const;

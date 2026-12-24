@@ -131,6 +131,31 @@ def test_a_failed_critic_is_surfaced_and_never_cached(monkeypatch, tmp_path, cri
     assert _FailingCritic.calls == 2
 
 
+@pytest.mark.parametrize("answer", [None, ""])
+def test_no_model_is_not_a_critic_without_objections(monkeypatch, tmp_path, answer):
+    """BUG-682: the provider chain returns None if no model is set up or all of them gave
+    nothing. The real agent read that as "{}": a critic that ran and had no objections."""
+    pytest.importorskip("dowhy")
+    import shared.llm_provider as llm_provider
+    from counterfactual_service import critic_cache, engine
+
+    class _NoModel:
+        model = "m"
+
+        def generate(self, prompt):
+            return answer
+
+    stored = {}
+    monkeypatch.setattr(critic_cache, "get", lambda k: stored.get(k))
+    monkeypatch.setattr(critic_cache, "put", lambda k, v: stored.__setitem__(k, v))
+    monkeypatch.setattr(llm_provider, "get_llm", lambda **kw: _NoModel())
+
+    art = asyncio.run(engine.run_job(_small_query(), df=_small_df(), methods=["tmle"]))
+
+    assert any(w.startswith(engine.CRITIC_SKIPPED_PREFIX) for w in art.warnings), art.warnings
+    assert stored == {}, "nothing was answered, so there is nothing to replay"
+
+
 def test_the_operator_card_and_pdf_do_not_claim_no_objections(monkeypatch, tmp_path):
     pytest.importorskip("dowhy")
     from counterfactual_service import engine

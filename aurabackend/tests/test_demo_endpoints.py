@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -86,14 +87,43 @@ def test_unknown_scenario_404():
     assert r.status_code == 404
 
 
-def test_demo_cold_cache_returns_503_not_blocking_audit(monkeypatch):
-    """With no pre-warmed artifact and no ?fresh, the endpoint must refuse
-    (503) rather than launch a GIL-bound audit that would freeze the
-    in-process gateway."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario_id", [s["id"] for s in m.list_scenarios()])
+async def test_an_example_nobody_prepared_runs_and_is_kept_for_the_next_visitor(monkeypatch, scenario_id):
+    """BUG-645: the front page's five "Run" buttons were answered 503 on every deployment,
+    because no deploy step runs warm_demos. The first visitor's run is live; the result, which
+    belongs to no tenant, is the next visitor's at once."""
+    import httpx
+
+    runs = []
+
+    async def engine(query, df, methods, critic_timeout, tenant=None):
+        runs.append((len(df), methods, critic_timeout, tenant))
+        return SimpleNamespace(rendered={}, model_dump=lambda mode: {"audit_record_hash": "ab" * 32})
+
     monkeypatch.setattr(m, "_demo_last_good", {})
+    monkeypatch.setattr(m, "get_audit_pool", lambda: None)  # the default thread executor: no child to spawn
+    monkeypatch.setattr("counterfactual_service.engine.run_job", engine)
+    monkeypatch.setattr("counterfactual_service.renderers.render", lambda artifact, audience: {})
+    url = f"/counterfactual/demo/{scenario_id}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as visitor:
+        first = await visitor.post(url, headers=_auth())
+        assert first.status_code == 200 and first.json()["cached"] is False
+        job_id = first.json()["job_id"]
+        await m._jobs[job_id]["_task"]
+        done = (await visitor.get(f"/counterfactual/jobs/{job_id}", headers=_auth())).json()
+        second = await visitor.post(url, headers=_auth(sub="someone-else", org="org-other"))
+    assert done["state"] == "succeeded" and done["artifact"]["audit_record_hash"] == "ab" * 32
+    assert second.json()["cached"] is True
+    assert len(runs) == 1 and runs[0][0] > 100 and runs[0][1:] == (m._DEMO_METHODS, 8.0, None)
+
+
+def test_an_example_is_refused_while_the_engine_is_full(monkeypatch):
+    """The live run an unprepared example starts is under the same limit as any other audit."""
+    monkeypatch.setattr(m, "_demo_last_good", {})
+    monkeypatch.setattr(m, "_jobs", {f"ca_{i}": {"state": "running"} for i in range(m.MAX_LIVE_AUDIT_JOBS)})
     r = client.post("/counterfactual/demo/fair_lending", headers=_auth())
-    assert r.status_code == 503
-    assert "warm_demos" in r.json()["detail"]
+    assert r.status_code == 429 and r.headers["retry-after"] == "30"
 
 
 def test_demo_reachable_through_gateway():

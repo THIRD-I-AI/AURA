@@ -15,6 +15,7 @@ the "connection" under test, matching the pattern in tests/test_connectors.py.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import uuid
@@ -182,8 +183,8 @@ def test_ingest_source_id_is_namespaced_by_workspace(client, duckdb_source, monk
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None, **k):
-            sent.append((url, json["source_id"]))
+        async def post(self, url, content, headers):
+            sent.append((url, json.loads(content)["source_id"]))
             return _Resp()
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)

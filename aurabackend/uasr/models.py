@@ -6,6 +6,7 @@ Pydantic models for API contracts and SQLAlchemy models for persistence.
 from __future__ import annotations
 
 import os
+import re
 
 # Re-use the metadata store's Base so all tables live in the same DB
 import sys
@@ -15,11 +16,10 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy.types import TypeDecorator
 
-from metadata_store.db import Base
+from metadata_store.db import Base, NaiveUTCDateTime
 
 # ────────────────────────────────────────────────────────────────────
 # Enums
@@ -75,26 +75,6 @@ class RecoveryMode(str, Enum):
 # ────────────────────────────────────────────────────────────────────
 # SQLAlchemy ORM — persisted in metadata DB
 # ────────────────────────────────────────────────────────────────────
-
-class NaiveUTCDateTime(TypeDecorator):
-    """A TIMESTAMP WITHOUT TIME ZONE column that also accepts aware datetimes.
-
-    BUG-463: the model defaults and the write paths use ``datetime.now(timezone.utc)``,
-    and asyncpg refuses an aware value for a naive column, so on the Postgres stack
-    every drift event and recovery record insert (and every approve/reject) failed.
-    Same fix as BUG-356 in the scheduler. Values are stored and read back as naive
-    UTC, as before, so there is no migration and readers (e.g. the approval reaper,
-    which compares against a naive now) are unchanged.
-    """
-
-    impl = DateTime
-    cache_ok = True
-
-    def process_bind_param(self, value, dialect):
-        if value is not None and value.tzinfo is not None:
-            value = value.astimezone(timezone.utc).replace(tzinfo=None)
-        return value
-
 
 class DriftEvent(Base):
     """One detected drift event."""
@@ -328,6 +308,18 @@ class DiagnosisResult(BaseModel):
     confidence: float = 0.0
 
 
+# The second line of a template shim's docstring says what it does to the data. That sentence is what a
+# person decides on, and two shims with the same one are the same repair (BUG-644, BUG-653).
+_EFFECT = re.compile(r'\A"""[^\n]*\nEffect: ([^\n]+)\n')
+NO_CHANGE = "Changes nothing"
+
+
+def shim_effect(shim_code: Optional[str]) -> Optional[str]:
+    """What a shim does to the data, in a sentence. None for code that does not say."""
+    match = _EFFECT.match(shim_code or "")
+    return match.group(1) if match else None
+
+
 class ShimResult(BaseModel):
     recovery_id: str
     shim_code: str = ""
@@ -338,7 +330,7 @@ class ShimResult(BaseModel):
     # "fallback" / "cross_source_borrowed" (and "llm", which nothing produces any more) = never deployed
     # automatically.
     generation_method: str = "template"
-    validation_passed: bool = False
+    validation_passed: Optional[bool] = None  # None until the sandbox has run it: a held shim never is
     post_kl_divergence: Optional[float] = None
     deployed: bool = False
     error: Optional[str] = None
@@ -390,6 +382,14 @@ class ProvenHealPlan(BaseModel):
     @property
     def degraded(self) -> bool:
         return bool(self.quarantined_rows or self.alerts or self.unproven)
+
+
+class StandingRepairs(BaseModel):
+    """What the repairs a person approved for a source did to one batch."""
+    due: int = 0             # how many had to run on it
+    applied: int = 0         # how many did
+    wrong_rows: Any = None   # the output of one that did not return one row per row
+    ended: List[str] = Field(default_factory=list)  # the code of those the source no longer needs
 
 
 class RecoveryLoopResult(BaseModel):

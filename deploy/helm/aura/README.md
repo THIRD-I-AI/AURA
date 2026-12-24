@@ -1,7 +1,13 @@
 # AURA Helm chart
 
 A Helm chart that deploys AURA's 9 backend services + the frontend onto Kubernetes.
-It mirrors what `docker-compose.prod.yml` does locally.
+It is meant to mirror `docker-compose.prod.yml`.
+
+> **Nothing runs this chart, and its default values do not start (BUG-673).** The
+> backend refuses to start in production until you set `audit.enabled=true` and
+> `env.CORS_ALLOWED_ORIGINS` (empty, or your `https://` address), and add `SECRET_KEY`
+> to the secret below. Run the gateway as one replica with one worker: running audits
+> and live progress are in its memory (BUG-672). Test it on a cluster of your own first.
 
 > **v0.1.0 — first cut.** Includes Deployments, Services, optional Ingress,
 > ConfigMap, ServiceAccount, **HPA, PDB, NetworkPolicy, PVC, and Prometheus
@@ -16,6 +22,7 @@ It mirrors what `docker-compose.prod.yml` does locally.
 # 1. Create the secret with your provider keys (rotate periodically).
 kubectl create namespace aura
 kubectl create secret generic aura-secrets \
+  --from-literal=SECRET_KEY=$(openssl rand -hex 32) \
   --from-literal=GROQ_API_KEY=... \
   --from-literal=GEMINI_API_KEY=... \
   --from-literal=DATABASE_URL=postgresql://... \

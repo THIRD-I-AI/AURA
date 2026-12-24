@@ -35,12 +35,21 @@ from pipeline.models import (
 logger = logging.getLogger("aura.pipeline.engine")
 
 
-OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "processed")
+# Not only output files: the DuckDB sink's tables and the rows UASR held back are in here
+# too. A deployment points it at a volume; inside a container it is deleted with it (BUG-675).
+OUTPUT_DIR = os.getenv("AURA_PIPELINE_OUTPUT_ROOT") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "processed",
+)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # The DuckDB sink's tables live in one database file per tenant (BUG-279).
 DUCKDB_SINK_FILE = "pipeline_tables.duckdb"
 _duckdb_sink_lock = threading.Lock()
+
+
+def tenant_output_dir(tenant: Optional[str]) -> Path:
+    return Path(OUTPUT_DIR) / tenant_slug(tenant)
+
 
 _SAFE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -80,6 +89,8 @@ def _client_error(exc: BaseException) -> str:
     """
     import duckdb
 
+    if isinstance(exc, AuraError):
+        return exc.message
     if type(exc) is ValueError or isinstance(exc, (FileNotFoundError, ConnectionError)):
         return str(exc)
     if isinstance(exc, duckdb.Error):
@@ -95,27 +106,14 @@ def _typed_arrow_table(columns: List[str], rows: List[Dict[str, Any]]) -> Any:
     with a SUCCESS status. A column whose values Arrow cannot give one type to (mixed
     types, UUIDs, nested JSON) is still loaded as text, as every column was before.
     """
-    import json
-
     import pyarrow as pa
-
-    def _text(v: Any) -> Optional[str]:
-        if v is None:
-            return None
-        return json.dumps(v) if isinstance(v, (dict, list)) else str(v)
 
     arrays = []
     for c in columns:
         values = [r.get(c) for r in rows]
-        try:
-            if any(isinstance(v, (dict, list)) for v in values):
-                raise TypeError("nested value")
-            arr = pa.array(values)
-            if pa.types.is_null(arr.type):
-                arr = arr.cast(pa.string())
-        except (pa.ArrowException, TypeError, ValueError, OverflowError):
-            arr = pa.array([_text(v) for v in values], type=pa.string())
-        arrays.append(arr)
+        nested = any(isinstance(v, (dict, list)) for v in values)
+        arr = text_column(values) if nested else arrow_column(values)
+        arrays.append(arr.cast(pa.string()) if pa.types.is_null(arr.type) else arr)
     # Source column names are kept as they are, like a file source's (BUG-286).
     return pa.Table.from_arrays(arrays, names=[str(c) for c in columns])
 
@@ -149,6 +147,9 @@ def _prune_auto_named_outputs(tenant_dir: str) -> None:
 # implementations in this repo silently missed that guard while the third had
 # it. Aliasing covers every existing call site without touching them.
 from shared.connector_policy import open_connector  # noqa: E402
+from shared.db_tls import tls_settings  # noqa: E402
+from shared.db_values import arrow_column, text_column  # noqa: E402
+from shared.exceptions import AuraError  # noqa: E402
 from shared.sql_expression_guard import validate_sql_expression as _validate_expression  # noqa: E402
 from shared.sql_identifiers import quote_identifier as _q  # noqa: E402
 from shared.sql_identifiers import quote_literal  # noqa: E402
@@ -519,14 +520,15 @@ class PipelineEngine:
             username=cfg.get("username", "postgres"),
             password=cfg.get("password", ""),
             database=cfg.get("database", "postgres"),
+            **tls_settings(cfg),
         ), files_root=None, build=connector_cls)
 
         connected = await connector.connect()
         if not connected:
-            raise ConnectionError(f"Cannot connect to {source.type.value} source")
+            raise ConnectionError(f"Cannot connect to {source.type.value} source. {connector.connect_error}")
 
         try:
-            query = source.query or f"SELECT * FROM {_q(source.table)}"
+            query = source.query or f"SELECT * FROM {await connector.table_reference(source.table)}"
             # Ask for one row more than the cap so an over-large source is detected
             # rather than silently truncated; let query errors surface instead of
             # being reported as "no data" (BUG-192).
@@ -1119,11 +1121,12 @@ class PipelineEngine:
             username=cfg.get("username", "postgres"),
             password=cfg.get("password", ""),
             database=cfg.get("database", "postgres"),
+            **tls_settings(cfg),
         ), files_root=None, build=PostgreSQLConnector)
 
         connected = await pg.connect()
         if not connected:
-            raise ConnectionError("Cannot connect to PostgreSQL sink")
+            raise ConnectionError(f"Cannot connect to PostgreSQL sink. {pg.connect_error}")
 
         try:
             # Get data from DuckDB (blocking; offload so the event loop stays free)

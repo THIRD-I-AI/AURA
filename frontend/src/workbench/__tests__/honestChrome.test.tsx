@@ -13,10 +13,10 @@ describe('BUG-257: Workbench chrome shows only what is real', () => {
     expect(screen.queryByText(/pii masking/i)).not.toBeInTheDocument();
   });
 
-  it('the Constellation link goes to the terminal, where the graph lives', () => {
-    render(<LineageSummaryCard ledger={null} />);
+  it('the lineage link goes to the terminal, where the graph lives', () => {
+    render(<LineageSummaryCard />);
     // /app redirects to /workbench -- the page this card is already on.
-    expect(screen.getByRole('link', { name: /open constellation/i })).toHaveAttribute('href', '/app/terminal');
+    expect(screen.getByRole('link', { name: /open the graph/i })).toHaveAttribute('href', '/app/terminal');
   });
 
   it('the healing queue count badges Healing Queue only', () => {

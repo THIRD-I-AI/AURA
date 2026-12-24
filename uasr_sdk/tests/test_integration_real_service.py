@@ -2,12 +2,13 @@
 End-to-end integration test: the SDK driving the REAL UASR FastAPI app
 in-process over an ASGI transport. No network server required.
 
-Skipped automatically if the backend cannot be imported (e.g. the SDK is
-installed standalone without ``aurabackend`` on the path).
+Skipped when there is no ``aurabackend`` beside the SDK (it was installed on its
+own). A backend that is there and cannot be imported is a failure.
 """
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 
 import httpx
@@ -15,6 +16,8 @@ import pytest
 
 # --- make the backend importable + writable before importing the app ---
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "aurabackend"))
+if not os.path.isdir(_REPO):
+    pytest.skip("the SDK is installed without aurabackend", allow_module_level=True)
 _TMPDIR = tempfile.mkdtemp(prefix="uasr_sdk_it_")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-sdk-integration")
 os.environ["METADATA_DATABASE_URL"] = f"sqlite+aiosqlite:///{_TMPDIR}/metadata.db"
@@ -25,17 +28,26 @@ os.environ.setdefault("UASR_REPAIR_BACKEND", "none")
 if _REPO not in os.sys.path:
     os.sys.path.insert(0, _REPO)
 
-app = pytest.importorskip("uasr.service", reason="aurabackend not importable").app  # type: ignore
+from metadata_store.db import get_engine  # noqa: E402
+from shared import audit_ledger  # noqa: E402
+from uasr.db import init_uasr_db  # noqa: E402
+from uasr.service import app  # noqa: E402
 
 from uasr_client import AsyncUASRClient  # noqa: E402
 
 
 @pytest.fixture
 async def live_client():
-    transport = httpx.ASGITransport(app=app)
-    async with app.router.lifespan_context(app):
-        async with AsyncUASRClient("http://itest", transport=transport) as c:
+    # The tables, not the app's lifespan: the service leaves its database open when it stops, and the driver's thread
+    # then keeps pytest from ever exiting (BUG-662).
+    await init_uasr_db()
+    try:
+        async with AsyncUASRClient("http://itest", transport=httpx.ASGITransport(app=app)) as c:
             yield c
+    finally:
+        await get_engine().dispose()
+        await audit_ledger.close_database()
+        shutil.rmtree(_TMPDIR, ignore_errors=True)
 
 
 async def test_full_healing_loop(live_client: AsyncUASRClient) -> None:

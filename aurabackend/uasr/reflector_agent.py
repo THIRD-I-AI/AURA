@@ -19,9 +19,34 @@ from typing import Any, Dict, Optional, cast
 
 from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent, Severity
 from agents.params import ReflectorAgentParams
+from uasr.actuator_agent import _and_list, _columns
 from uasr.models import DiagnosisResult, DriftDetectionResult, DriftType
 
 logger = logging.getLogger("uasr.reflector")
+
+
+def _what_changed(drift: DriftDetectionResult) -> str:
+    """What is different about the batch, for the person who decides on a repair of it (BUG-644)."""
+    dv = drift.drift_vector
+    kind = dv.get("type")
+    columns = _columns(drift.affected_columns)
+    if kind == "schema_change":
+        gone, new = dv.get("removed"), dv.get("added")
+        return " ".join(([f"The data no longer has the {_columns(gone)}."] if gone else [])
+                        + ([f"The data has the new {_columns(new)}."] if new else []))
+    if kind == "type_change":
+        return "The type of the values changed: " + _and_list(
+            [f"'{c}' from {dv['old_types'][c]} to {dv['new_types'][c]}" for c in sorted(dv["old_types"])]) + "."
+    if kind == "format_change":
+        return f"The values of {columns} are written in another format than in the baseline."
+    if drift.drift_type == DriftType.STATISTICAL and "max_kl" in dv:
+        return (f"The values of {columns} are spread differently than in the baseline "
+                f"(shift score {dv['max_kl']:.2f}, limit {dv.get('threshold_zeta', 0.15):.2f}).")
+    if drift.drift_type == DriftType.STATISTICAL:
+        return f"The values of {columns} as a whole have moved away from the baseline."
+    if drift.drift_type == DriftType.SEMANTIC:
+        return f"The batch as a whole no longer resembles the baseline (distance {drift.cosine_distance or 0.0:.2f})."
+    return drift.details or "AURA could not tell what changed."
 
 
 class DiagnosticReflectorAgent(BaseAgent):
@@ -86,7 +111,7 @@ class DiagnosticReflectorAgent(BaseAgent):
     ) -> DiagnosisResult:
         """Pattern-match common drift scenarios without an LLM."""
 
-        diagnosis = DiagnosisResult(drift_event_id=drift.batch_id)
+        diagnosis = DiagnosisResult(drift_event_id=drift.batch_id, hypothesis=_what_changed(drift))
 
         if drift.drift_type == DriftType.SCHEMA:
             return self._diagnose_schema_drift(drift, diagnosis)
@@ -96,7 +121,6 @@ class DiagnosticReflectorAgent(BaseAgent):
             return self._diagnose_semantic_drift(drift, diagnosis)
         else:
             diagnosis.root_cause = "Unknown drift type"
-            diagnosis.hypothesis = "Could not classify the drift event"
             diagnosis.suggested_action = "Manual investigation required"
             diagnosis.confidence = 0.2
             return diagnosis
@@ -107,14 +131,12 @@ class DiagnosticReflectorAgent(BaseAgent):
         dv = drift.drift_vector
         change_type = dv.get("type", "schema_change")
 
-        if change_type == "type_change":
-            old_types = dv.get("old_types", {})
-            new_types = dv.get("new_types", {})
+        if change_type == "format_change":
+            diagnosis.root_cause = "Values written in another format"
+            diagnosis.suggested_action = "Agree on the format with whoever sends the data."
+            diagnosis.confidence = 0.85
+        elif change_type == "type_change":
             diagnosis.root_cause = "Column type change detected in upstream source"
-            diagnosis.hypothesis = (
-                f"Columns changed types: "
-                f"{', '.join(f'{c}: {old_types.get(c)}->{new_types.get(c)}' for c in drift.affected_columns)}"
-            )
             diagnosis.suggested_action = (
                 "Generate a CAST shim to convert new types back to expected types, "
                 "or update the pipeline schema to accept new types."
@@ -126,10 +148,6 @@ class DiagnosticReflectorAgent(BaseAgent):
 
             if removed and not added:
                 diagnosis.root_cause = "Columns removed from upstream source"
-                diagnosis.hypothesis = (
-                    f"Upstream schema dropped columns: {removed}. "
-                    "Likely a migration or API version change."
-                )
                 diagnosis.suggested_action = (
                     "Generate a shim that provides default/NULL values for removed columns "
                     "to maintain downstream compatibility."
@@ -137,10 +155,6 @@ class DiagnosticReflectorAgent(BaseAgent):
                 diagnosis.confidence = 0.9
             elif added and not removed:
                 diagnosis.root_cause = "New columns added to upstream source"
-                diagnosis.hypothesis = (
-                    f"Upstream added columns: {added}. "
-                    "Schema evolved but existing pipeline not updated."
-                )
                 diagnosis.suggested_action = (
                     "Generate a column-filter shim to pass only expected columns, "
                     "and register new columns for future use."
@@ -148,10 +162,6 @@ class DiagnosticReflectorAgent(BaseAgent):
                 diagnosis.confidence = 0.85
             else:
                 diagnosis.root_cause = "Columns both added and removed — possible rename"
-                diagnosis.hypothesis = (
-                    f"Added: {added}, Removed: {removed}. "
-                    "Likely a column rename in upstream migration."
-                )
                 diagnosis.suggested_action = (
                     "Generate a rename-mapping shim: map new column names to old names "
                     "for backward compatibility."
@@ -168,12 +178,12 @@ class DiagnosticReflectorAgent(BaseAgent):
         max_kl = dv.get("max_kl", kl)
         zeta = dv.get("threshold_zeta", 0.15)
 
-        if max_kl > zeta * 5:
+        if "max_kl" not in dv:  # the rank test and the martingale measure no KL
+            diagnosis.root_cause = "The values moved as a whole"
+            diagnosis.suggested_action = "Find out why at the source, or register a new baseline."
+            diagnosis.confidence = 0.8
+        elif max_kl > zeta * 5:
             diagnosis.root_cause = "Severe distribution shift — possible data corruption or source switchover"
-            diagnosis.hypothesis = (
-                f"KL divergence ({max_kl:.4f}) is >5x threshold ({zeta:.4f}). "
-                "Data distribution has fundamentally changed."
-            )
             diagnosis.suggested_action = (
                 "Generate a normalization shim that clips outliers and re-scales values "
                 "to match the baseline distribution. Flag for human review."
@@ -181,10 +191,6 @@ class DiagnosticReflectorAgent(BaseAgent):
             diagnosis.confidence = 0.7
         elif max_kl > zeta * 2:
             diagnosis.root_cause = "Significant distribution drift — seasonal or upstream change"
-            diagnosis.hypothesis = (
-                f"KL divergence ({max_kl:.4f}) indicates meaningful shift in columns: "
-                f"{drift.affected_columns}"
-            )
             diagnosis.suggested_action = (
                 "Generate a winsorization shim to cap extreme values, "
                 "then update the baseline if drift is intentional."
@@ -192,10 +198,6 @@ class DiagnosticReflectorAgent(BaseAgent):
             diagnosis.confidence = 0.8
         else:
             diagnosis.root_cause = "Mild statistical drift"
-            diagnosis.hypothesis = (
-                f"KL divergence ({max_kl:.4f}) slightly above threshold ({zeta:.4f}). "
-                "May be natural variation."
-            )
             diagnosis.suggested_action = (
                 "Generate a monitoring-only shim that logs drift metrics. "
                 "Consider updating the baseline."
@@ -207,14 +209,7 @@ class DiagnosticReflectorAgent(BaseAgent):
     def _diagnose_semantic_drift(
         self, drift: DriftDetectionResult, diagnosis: DiagnosisResult
     ) -> DiagnosisResult:
-        cos_dist = drift.cosine_distance or 0.0
-
         diagnosis.root_cause = "Semantic meaning of data has shifted"
-        diagnosis.hypothesis = (
-            f"Batch embedding cosine distance ({cos_dist:.4f}) exceeds semantic threshold. "
-            "The nature of the data has changed (e.g., different product categories, "
-            "new entity types, or language shift)."
-        )
         diagnosis.suggested_action = (
             "Generate a semantic mapping shim that re-encodes the batch against "
             "the reference ontology, or update the reference context matrix."

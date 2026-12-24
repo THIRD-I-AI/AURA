@@ -38,7 +38,8 @@ EXPECTED_OFFLINE = {
 }
 
 # What backup.sh archives into files.tar.gz.
-FILE_DIRS = ("keys", "uploads", "audit", "artifacts", "uasr_parquet", "webhooks", "streaming_output", "checkpoints")
+FILE_DIRS = ("keys", "uploads", "audit", "artifacts", "uasr_parquet", "webhooks", "pipeline_output",
+             "streaming_output", "checkpoints")
 
 _RESULT_LINE = re.compile(r"^\s*\[(PASS|FAIL|SKIP)\]\s+(\S+)")
 _SUMMARY_LINE = re.compile(r"(\d+) passed, (\d+) failed, (\d+) skipped \(of (\d+)\)")

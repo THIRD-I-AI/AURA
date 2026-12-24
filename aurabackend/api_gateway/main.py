@@ -224,19 +224,17 @@ async def _lifespan(app) -> AsyncGenerator[None, None]:
     from counterfactual_service import signing
     signing.validate_signing_config()
 
-    # S31b: LOAD pre-computed demo artifacts (instant, CPU-free) so the first
-    # /api/v1/counterfactual/demo/{id} call serves the cached certificate. We
-    # deliberately do NOT compute audits here: the gateway mounts the
-    # counterfactual service in-process, and a GIL-bound dowhy audit would
-    # starve this event loop. Artifacts are produced out-of-process by
-    # `python -m counterfactual_service.warm_demos` at deploy time.
+    # S31b: LOAD pre-computed demo artifacts (instant, CPU-free), if this deployment
+    # ran `python -m counterfactual_service.warm_demos`. We deliberately do NOT
+    # compute audits here: five of them would slow every start. A scenario without
+    # one is computed when it is first asked for (BUG-645).
     try:
         from counterfactual_service.main import load_persisted_demo_artifacts
         loaded = load_persisted_demo_artifacts()
         if loaded:
             logger.info("Loaded %d pre-computed demo artifact(s)", loaded)
         else:
-            logger.info("No pre-computed demo artifacts (run warm_demos to enable instant /demo)")
+            logger.info("No pre-computed demo artifacts; each demo is computed when first asked for")
     except Exception as exc:
         logger.warning("Could not load demo artifacts (non-fatal): %s", exc)
 
@@ -526,8 +524,19 @@ async def system_health():
     """
     results: dict = {"api_gateway": {"status": "healthy"}}
     services = _configured_services()
+
+    async def healing_score(client: httpx.AsyncClient):
+        try:
+            r = await client.get(f"{_UASR_URL}/uasr/metrics", headers=_uasr_service_headers())
+            return r.json().get("hu_score") if r.status_code == 200 else None
+        except Exception:
+            return None
+
+    # All at once: a stopped UASR answers neither question, and asking them in turn took
+    # 4.7 s, close to the browser's 5 s limit (BUG-642).
     async with httpx.AsyncClient(timeout=2.0) as client:
-        responses = await asyncio.gather(
+        hu_score, *responses = await asyncio.gather(
+            healing_score(client),
             *[client.get(url) for url in services.values()],
             return_exceptions=True,
         )
@@ -539,16 +548,6 @@ async def system_health():
             results[name] = {"status": "healthy"}
         else:
             results[name] = {"status": "degraded", "http_status": resp.status_code}
-
-    # Healing coefficient
-    hu_score = None
-    try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            r = await client.get(f"{_UASR_URL}/uasr/metrics", headers=_uasr_service_headers())
-            if r.status_code == 200:
-                hu_score = r.json().get("hu_score")
-    except Exception:
-        pass
 
     healthy = sum(1 for v in results.values() if v["status"] == "healthy")
     total = len(results)

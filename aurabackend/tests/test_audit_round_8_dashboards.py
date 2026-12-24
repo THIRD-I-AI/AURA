@@ -49,7 +49,7 @@ def test_bug_491_nan_inf_and_non_utf8_blob_cells_serialise():
         con.close()
     assert out["status"] == "success"
     body = _serialise_like_fastapi(out)  # raised ValueError / UnicodeDecodeError before the fix
-    assert b'"rows":[[null,null,null,"\\\\xff\\\\xfe","ok",[1.5,null],{"x":null,"y":2},3.25]]' in body
+    assert b'"rows":[[null,null,null,"0xfffe","ok",[1.5,null],{"x":null,"y":2},3.25]]' in body
 
 
 # ── BUG-492 / BUG-499: same-millisecond creates ─────────────────────

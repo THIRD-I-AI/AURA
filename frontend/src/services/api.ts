@@ -908,12 +908,13 @@ export const connectorService = {
     return data.connectors;
   },
 
-  async getSchema(connectionId: string): Promise<Record<string, string[]>> {
-    const resp = await client.get<{ success: boolean; error?: string; schema: Record<string, string[]> }>(`/connections/${connectionId}/schema`);
+  async listTables(connectionId: string): Promise<string[]> {
+    const resp = await client.get<{ success: boolean; error?: string; tables: string[] }>(`/connections/${connectionId}/schema`);
     // BUG-391: a connect/list failure is HTTP 200 {success:false, error}; returning its
     // empty schema made the picker say "No tables found" instead of why.
     if (resp.success === false) throw new Error(resp.error || 'Could not read this connection');
-    return resp.schema;
+    // BUG-696: `schema` has the columns of the first 50 tables only, so the picker offered no others.
+    return resp.tables;
   },
 
   /** Materializes `table_name` as a parquet snapshot chat can query (POST /connections/:id/sync). */
@@ -2046,6 +2047,10 @@ export interface PendingRecovery {
   status: string;
   diagnosis: string | null;
   shim_code: string | null;
+  /** What approving it does to the data. Null when its code does not say. */
+  effect: string | null;
+  /** False when there is no repair to approve, only something to know. */
+  changes_data: boolean;
   generation_method: string;
   validation_passed: boolean | null;
   post_kl_divergence: number | null;

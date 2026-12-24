@@ -1,8 +1,7 @@
-# AURA — AWS free-tier topology (one t4g.small, ARM, 2 GB RAM; sized to still fit
-# the 1 GB t3.micro it first ran on)
+# AURA — AWS free-tier topology (one t4g.small, ARM, 2 GB RAM)
 #
 # This is NOT docker-compose.prod.yml with fewer services. Three deliberate
-# differences, each forced by the 1 GB ceiling:
+# differences, each made for the 1 GB t3.micro it first ran on and kept:
 #
 #   1. ONE worker, not four. docker-compose.prod.yml runs the gateway with
 #      --workers 4; every worker imports pandas + numpy + duckdb + langgraph
@@ -16,24 +15,20 @@
 #   3. ONE backend image, the causal tier, for both services. The gateway needs
 #      causal-runtime because the dowhy/econml estimators live there; on base
 #      it degraded to the single dependency-free estimator (IV) and rated its
-#      own jobs low confidence. Measured cost of the switch: gateway 210MiB ->
-#      ~390MiB, peak 402MiB of its 520m ceiling, no OOM. uasr_service imports
-#      numpy and nothing heavier, so the tier does not change its memory, and
-#      an image of its own would only cost the disk 1.2 GB per release.
+#      own jobs low confidence. uasr_service imports numpy and nothing
+#      heavier, so the tier does not change its memory, and an image of its
+#      own would only cost the disk 1.2 GB per release.
 #
 # causal_service (aurabackend/causal_service/, DoWhy-GCM root-cause
 # attribution over an ad-hoc metric/table, distinct from the in-process
 # counterfactual engine above) is deliberately NOT added here. It needs its
 # own container (it is proxied over HTTP, not mounted in-process — see
-# api_gateway/routers/pipelines.py's `_causal` helper), and a second process
-# importing dowhy/scipy/sklearn/statsmodels is realistically another
-# ~150-250MB, which this box does not have: the gateway is already at 402MiB
-# peak of its 520m ceiling on the causal-runtime image, uasr_service holds
-# 220m, and a t3.micro has 916m total. Wiring this in on the free tier needs a
-# real budget decision (bump the instance, or share dowhy in-process instead
-# of a second copy) — flagging rather than silently adding a service that
-# would OOM the box on first real request. It IS added to the full/root
-# docker-compose.yml, which has no such ceiling.
+# api_gateway/routers/pipelines.py's `_causal` helper), and a process that
+# imports dowhy/scipy/sklearn/statsmodels takes about 400 MiB, which this box
+# does not have to spare: the limits below add up to about 1.5 of its 1.8 GiB.
+# Wiring this in on the free tier needs a real budget decision (bump the
+# instance, or share dowhy in-process instead of a second copy). It IS added to
+# the full/root docker-compose.yml, which has no such ceiling.
 #
 # The other eight services are absent, not disabled. The counterfactual and
 # financial-audit engines run IN-PROCESS inside the gateway (see CLAUDE.md), so
@@ -57,13 +52,10 @@ services:
     # CAUSAL tier, not base: the base image ships numpy only, so double_ml
     # (dowhy) and tmle (sklearn) could not run and all 4 refuters skipped —
     # the engine degraded per-estimator to IV alone and self-rated the job
-    # low confidence. Measured on this box after switching: 3/3 estimators
-    # and 4/4 refuters run, confidence high, gateway peak 402MiB of its
-    # 520m ceiling, no OOM kill, no restart.
+    # low confidence.
     image: *image
     restart: unless-stopped
-    # One worker. See note 1 above — this is the difference between booting
-    # and OOM-looping on a t3.micro.
+    # One worker. See note 1 above.
     command: uvicorn api_gateway.main:app --host 0.0.0.0 --port 8000 --workers 1 --ws-max-size 1048576 --ws-max-queue 8
     env_file: [.env]
     environment:
@@ -101,8 +93,14 @@ services:
       # and the agent routes call services (connectors, sandbox) this stack does
       # not run. Remove a name to switch that family back on.
       AURA_DISABLED_ROUTERS: "agent,approvals,evolution,synthetic"
+      # Tests of a cause run in processes of their own, up to 440 MiB each. One at a
+      # time fits beside the gateway; the next one waits (BUG-649, see mem_limit).
+      AUDIT_POOL_WORKERS: "1"
       # Every dataset a user uploads. Tenant-scoped as <root>/<workspace>/<file>.
       AURA_UPLOADS_ROOT: /data/uploads
+      # What pipelines and ETL jobs write: output files, DuckDB tables, and the rows
+      # UASR held back. The default is inside the container (BUG-675).
+      AURA_PIPELINE_OUTPUT_ROOT: /data/pipeline_output
       # What streaming pipelines write, the rows UASR held from them, and their
       # checkpoints. The output's default is inside the container (BUG-637).
       AURA_STREAMING_OUTPUT_ROOT: /data/streaming_output
@@ -120,9 +118,10 @@ services:
       - aura-data:/data
     # Hard ceiling. Without it a runaway pandas operation takes the whole box
     # down including Caddy, and you lose the ability to reach the site at all.
-    # Trimmed from 700m to make room for uasr_service: the box has 916m total,
-    # and observed gateway usage is ~240m, so 520m is still >2x headroom.
-    mem_limit: 520m
+    # Room for the gateway (about 480 MiB at rest) and one test of a cause (at
+    # most 440). BUG-649: at 520m, set when the box had 1 GB, that process had
+    # 40 MiB to start in, and its first method ran out of time.
+    mem_limit: 1100m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=5).status==200 else 1)"]
       interval: 30s
@@ -195,6 +194,10 @@ services:
       # Receipts (uasr/receipts.py): their signing keys live beside the other keys on the volume,
       # and every receipt is chained into the same audit ledger the gateway writes to.
       AURA_RECEIPT_KEY_DIR: /data/keys/receipts
+      # BUG-669: UASR keeps the same request trail as the gateway, in the same file.
+      # Without this it tried /var/log/aura, which the app's user may not create, and
+      # wrote no record.
+      AURA_AUDIT_DIR: /data/audit
       AURA_LEDGER_DATABASE_URL: sqlite+aiosqlite:////data/state/ledger.db
     volumes:
       - aura-data:/data

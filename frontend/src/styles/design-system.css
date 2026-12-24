@@ -151,7 +151,6 @@
   --text-success:   var(--green);
   --text-warning:   var(--yellow);
   --text-error:     var(--red);
-  --font-2xl: var(--font-3xl);
   --weight-extrabold: 700;
   --letter-tight: var(--tracking-snug);
   --letter-tighter: var(--tracking-tight);

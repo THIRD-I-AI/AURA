@@ -38,7 +38,9 @@ async def require_allowed_host(conn_type: str, host: Any) -> Any:
         return host
     pinned = await resolve_allowed_db_host(host)
     if pinned is None:
-        raise ConnectorPolicyError(f"{conn_type} host must be a public address")
+        # One text for both, so that nobody can ask which names exist inside the network.
+        raise ConnectorPolicyError(
+            f"{conn_type} host must be a public address: this name was not found, or leads to a private one")
     return pinned
 
 

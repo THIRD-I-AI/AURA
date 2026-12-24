@@ -7,6 +7,7 @@ runs and no database or cloud service is contacted.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 
@@ -47,9 +48,9 @@ def uasr(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None, **k):
+        async def post(self, url, content, headers):
             if url.endswith("/uasr/ingest"):
-                sent.extend(json["rows"])
+                sent.extend(json.loads(content)["rows"])
             return _Resp()
 
     monkeypatch.setattr(connections.httpx, "AsyncClient", _UASR)
@@ -85,15 +86,16 @@ def test_bug505_duckdb_failed_page_query_is_not_reported_as_empty_success(tmp_pa
 
     db = tmp_path / "src.duckdb"
     con = duckdb.connect(str(db))
-    con.execute("CREATE TABLE customers AS SELECT range AS id FROM range(10)")
+    con.execute("CREATE TABLE gone AS SELECT range AS id FROM range(10)")
+    con.execute("CREATE VIEW orders AS SELECT * FROM gone")
+    con.execute("DROP TABLE gone")
     con.close()
     connector = DuckDBConnector(ConnectorConfig(
         source_type=SourceType.DUCKDB, name="t", connection_string=str(db),
     ))
     _use_connector(monkeypatch, connector)
-    # 'orders' is not in this database, so every page query fails -- the same shape
-    # as BigQuery rejecting an unqualified table name. It used to come back as
-    # success:true, total_rows:0.
+    # 'orders' reads a table that is gone, so every page query fails. It used to come
+    # back as success:true, total_rows:0.
     with pytest.raises(HTTPException) as exc:
         _ingest("duckdb", table="orders")
     assert exc.value.status_code == 502
@@ -223,7 +225,7 @@ def test_bug505_bigquery_unqualified_ingest_is_not_reported_as_empty_success(mon
             raise RuntimeError("Table \"orders\" must be qualified with a dataset")
 
     async def _connect():
-        connector.client = _Client()
+        connector.client, connector.project_id = _Client(), "proj"
         connector._is_connected = True
         return True
 

@@ -44,7 +44,7 @@ STAGE="/data/_backup_stage"
 # uasr_state.db is the durable drift-state store (BUG-567). It holds every
 # source's learned baseline; losing it makes the next batch the new "normal".
 SQLITE_DBS="gateway.db ledger.db metadata.db uasr.db uasr_state.db"
-FILE_DIRS="keys uploads audit artifacts uasr_parquet webhooks streaming_output checkpoints"
+FILE_DIRS="keys uploads audit artifacts uasr_parquet webhooks pipeline_output streaming_output checkpoints"
 # Read by the gateway's /health (api_gateway/main.py BACKUP_STATUS_FILE).
 STATUS_FILE="/data/state/backup_status.json"
 # Set only once a backup starts: a refused root run or restore is not a failed

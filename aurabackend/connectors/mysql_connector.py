@@ -8,14 +8,30 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import aiomysql
+from pymysql.constants import CLIENT, CR, FIELD_TYPE
+from pymysql.converters import decoders
 
 from connectors.sql_limit import with_row_limit  # noqa: E402
 from shared.db_tls import build_ssl_context
 from shared.sql_identifiers import quote_mysql_identifier  # BUG-546: not the ANSI "x" quoter
 
-from .base import BaseConnector, ConnectorConfig
+from .base import BaseConnector, ConnectorConfig, refused_query
+from .connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 
 logger = logging.getLogger("aura.connectors.mysql")
+
+_request_authentication = aiomysql.Connection._request_authentication
+
+
+async def _request_authentication_as_asked(self: aiomysql.Connection) -> None:
+    # BUG-679: given an ssl context, aiomysql still logs in without encryption when the server's greeting offers
+    # none. Nothing protects that greeting: anyone on the path can take the offer out of it.
+    if self._ssl_context and not self.server_capabilities & CLIENT.SSL:
+        raise aiomysql.OperationalError(CR.CR_SSL_CONNECTION_ERROR, "The server offers no encrypted connection")
+    await _request_authentication(self)
+
+
+aiomysql.Connection._request_authentication = _request_authentication_as_asked
 
 
 class MySQLConnector(BaseConnector):
@@ -29,22 +45,29 @@ class MySQLConnector(BaseConnector):
         """Establish connection to MySQL"""
         ssl_ctx = await asyncio.to_thread(build_ssl_context, self.config)
         try:
-            self.pool = await aiomysql.create_pool(
-                ssl=ssl_ctx,
-                host=self.config.host or "localhost",
-                port=self.config.port or 3306,
-                user=self.config.username or "root",
-                password=self.config.password or "",
-                db=self.config.database or "mysql",
-                minsize=1,
-                maxsize=10,
-            )
+            # Its own connect_timeout ends when the socket opens: a server that then says nothing holds it for ever.
+            async with asyncio.timeout(CONNECT_TIMEOUT_S):
+                self.pool = await aiomysql.create_pool(
+                    ssl=ssl_ctx,
+                    host=self.config.host or "localhost",
+                    port=self.config.port or 3306,
+                    user=self.config.username or "root",
+                    password=self.config.password or "",
+                    db=self.config.database or "mysql",
+                    # BUG-687: for the session, because the driver takes several statements at once and a
+                    # COMMIT among them would end a read-only transaction.
+                    init_command="SET SESSION TRANSACTION READ ONLY",
+                    conv={**decoders, FIELD_TYPE.BIT: lambda bits: int.from_bytes(bits, "big")},  # Java's booleans
+                    minsize=1,
+                    maxsize=10,
+                )
             self._is_connected = True
             self.metadata.connected = True
             self.metadata.last_sync = datetime.now().isoformat()
             return True
         except Exception as e:
-            logger.warning("MySQL connection failed: %s", e)
+            logger.warning("MySQL connection failed: %r", e)
+            self.connect_error = why_connect_failed(e, encrypted=ssl_ctx is not None)
             return False
 
     async def disconnect(self) -> bool:
@@ -78,6 +101,9 @@ class MySQLConnector(BaseConnector):
         except Exception as e:
             logger.warning("MySQL list_tables failed: %s", e)
             return []
+
+    async def table_reference(self, table_name: str) -> str:
+        return quote_mysql_identifier(table_name)
 
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:
         """Get schema for a MySQL table"""
@@ -145,9 +171,11 @@ class MySQLConnector(BaseConnector):
                     return rows or []
         except Exception as e:
             logger.warning("MySQL query failed: %s", e)
-            if raise_errors:
-                raise
-            return []
+            if not raise_errors:
+                return []
+            if isinstance(e, aiomysql.MySQLError) and len(e.args) == 2 and not 2000 <= e.args[0] < 3000:
+                raise refused_query(e.args[1]) from e  # 2000 to 2999 come from the driver, not the server
+            raise
 
     async def profile_table(self, table_name: str) -> Dict[str, Any]:
         """Generate comprehensive profile for a MySQL table"""

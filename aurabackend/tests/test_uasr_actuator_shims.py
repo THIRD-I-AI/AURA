@@ -81,12 +81,11 @@ def test_schema_rename_shim_compiles(actuator, diag):
     assert out == [{"amount": 10}]
 
 
-def test_statistical_clip_shim_compiles(actuator, diag):
-    # Severe KL, no col_stats -> falls through to clip branch.
+def test_a_column_without_a_baseline_spread_is_never_clipped(actuator, diag):
+    # Severe KL, no col_stats: such a column was cut to +/-1e9, so 2.4 billion became 1 billion.
     dv = {"affected_columns": ["v"], "max_kl": 5.0, "threshold_zeta": 0.15}
     fn = _compiles_and_defines_transform(actuator._statistical_shim(dv, diag))
-    out = fn([{"v": 3}])
-    assert out == [{"v": 3}]  # within +/-1e9 clip bounds
+    assert fn([{"v": 3}, {"v": 2_400_000_000}]) == [{"v": 3}, {"v": 2_400_000_000}]
 
 
 def test_statistical_monitor_shim_compiles(actuator, diag):

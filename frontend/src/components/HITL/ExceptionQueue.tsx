@@ -308,7 +308,7 @@ export function ExceptionQueue() {
                 value={hashInput}
                 onChange={(e) => { setHashInput(e.target.value); setHashError(null); }}
                 placeholder="64-char sha256 hex, from a prior report"
-                className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-signal focus:outline-none"
+                className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-primary focus:outline-none"
               />
             </label>
             {hashError && (
@@ -336,7 +336,7 @@ export function ExceptionQueue() {
                   type="date"
                   value={periodEnd}
                   onChange={(e) => setPeriodEnd(e.target.value)}
-                  className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-signal focus:outline-none"
+                  className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-primary focus:outline-none"
                 />
               </label>
               <label className="flex flex-col gap-2 text-sm text-text-secondary">
@@ -346,7 +346,7 @@ export function ExceptionQueue() {
                   value={subjectId}
                   onChange={(e) => setSubjectId(e.target.value)}
                   placeholder="defaults to &quot;default&quot;"
-                  className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-signal focus:outline-none"
+                  className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-primary focus:outline-none"
                 />
               </label>
               <label className="flex flex-col gap-2 text-sm text-text-secondary">
@@ -356,7 +356,7 @@ export function ExceptionQueue() {
                   value={preparerId}
                   onChange={(e) => setPreparerId(e.target.value)}
                   placeholder="defaults to &quot;system&quot;"
-                  className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-signal focus:outline-none"
+                  className="w-full rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-primary focus:outline-none"
                 />
               </label>
             </div>
@@ -367,7 +367,7 @@ export function ExceptionQueue() {
                 onChange={(e) => { setLedgerText(e.target.value); setLedgerError(null); }}
                 rows={5}
                 placeholder={OWN_LEDGER_PLACEHOLDER}
-                className="w-full resize-y rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-signal focus:outline-none"
+                className="w-full resize-y rounded-none border border-border bg-card p-2 font-mono text-2xs text-card-foreground focus:border-primary focus:outline-none"
               />
             </label>
             {ledgerError && (
@@ -415,12 +415,12 @@ export function ExceptionQueue() {
                     className={cn(
                       'flex flex-col gap-2 rounded-none border p-4 text-left transition-colors',
                       selected?.finding_id === f.finding_id
-                        ? 'border-signal bg-secondary'
+                        ? 'border-primary bg-secondary'
                         : 'border-border bg-card hover:bg-accent',
                     )}
                   >
                     <div className="flex items-start justify-between gap-3">
-                      <span className="font-mono text-sm font-semibold text-signal">{f.pcaob_standard}</span>
+                      <span className="font-mono text-sm font-semibold text-primary">{f.pcaob_standard}</span>
                       <RiskBadge level={f.risk_level} />
                     </div>
                     <p className="text-sm text-text-secondary">{f.description}</p>
@@ -450,7 +450,7 @@ export function ExceptionQueue() {
                       onChange={(e) => setRationale(e.target.value)}
                       rows={4}
                       placeholder="Explain why you are approving or overriding this AI finding…"
-                      className="w-full resize-y rounded-none border border-border bg-card p-3 text-sm text-card-foreground focus:border-signal focus:outline-none"
+                      className="w-full resize-y rounded-none border border-border bg-card p-3 text-sm text-card-foreground focus:border-primary focus:outline-none"
                     />
                   </label>
                   <div className="flex gap-3">

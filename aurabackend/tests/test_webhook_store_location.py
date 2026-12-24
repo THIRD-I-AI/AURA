@@ -30,7 +30,7 @@ def test_the_deploy_compose_files_put_the_store_on_the_volume():
     free_tier = (root / "deploy" / "aws-free-tier" / "docker-compose.yml").read_text(encoding="utf-8")
     prod = (root / "docker-compose.prod.yml").read_text(encoding="utf-8")
     assert "AURA_WEBHOOK_DIR: /data/webhooks" in free_tier
-    assert "AURA_WEBHOOK_DIR: /data/webhooks" in prod and "aura-webhooks:/data/webhooks" in prod
+    assert "AURA_WEBHOOK_DIR: /data/webhooks" in prod and "aura-data:/data" in prod
 
 
 

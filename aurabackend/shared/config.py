@@ -93,6 +93,7 @@ class AuraSettings(BaseSettings):
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
     groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
+    google_api_key: str = Field("", alias="GOOGLE_API_KEY")  # the Gemini provider takes either name
     gemini_model: str = Field("gemini-2.5-flash", alias="GEMINI_MODEL")
     codegen_model: str = Field("", alias="CODEGEN_MODEL")
     generator_model: str = Field("", alias="GENERATOR_MODEL")
@@ -272,17 +273,19 @@ class AuraSettings(BaseSettings):
     @field_validator("secret_key", mode="after")
     @classmethod
     def _warn_default_secret(cls, v, info):
-        if v == "change-me-in-production":
+        # BUG-671: the .env templates ship this line empty, and a token signed with
+        # the empty key was accepted: anyone could sign in as an admin of any tenant.
+        if v.strip() in ("", "change-me-in-production"):
             env = info.data.get("environment", "development")
             if _is_production_env(env):
                 raise ValueError(
                     "SECRET_KEY must be set in production. "
-                    "The default 'change-me-in-production' value is not allowed. "
+                    "An empty value or the default 'change-me-in-production' is not allowed. "
                     "Set the SECRET_KEY environment variable to a secure random string."
                 )
             import warnings
             warnings.warn(
-                "SECRET_KEY is still the default value. "
+                "SECRET_KEY is empty or still the default value. "
                 "Set SECRET_KEY in your .env for production use.",
                 stacklevel=2,
             )
@@ -364,6 +367,7 @@ class AuraSettings(BaseSettings):
             external = [name for name, val in (
                 ("GROQ_API_KEY", self.groq_api_key),
                 ("GEMINI_API_KEY", self.gemini_api_key),
+                ("GOOGLE_API_KEY", self.google_api_key),
                 ("OPENAI_API_KEY", self.openai_api_key),
             ) if val]
             if external:

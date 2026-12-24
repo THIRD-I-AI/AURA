@@ -22,6 +22,7 @@ from connectors import (
     available_connectors,
 )
 from shared.connector_policy import ConnectorPolicyError, open_connector
+from shared.db_values import json_safe
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
 
@@ -131,7 +132,7 @@ async def test_connector(request: ConnectorTestRequest):
             return ConnectorTestResponse(
                 success=False,
                 message="Failed to connect",
-                error="Connection test failed",
+                error=connector.connect_error,
             )
 
     except HTTPException:
@@ -161,7 +162,8 @@ async def list_tables(request: TableListRequest):
         connector = await _open_connector(connector_type, connector_config)
 
         # List tables
-        await connector.connect()
+        if not await connector.connect():
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=connector.connect_error)
         tables = await connector.list_tables()
         await connector.disconnect()
 
@@ -325,7 +327,8 @@ async def introspect_database(request: IntrospectRequest):
         connector = await _open_connector(connector_type, connector_config)
 
         # Connect and discover schema
-        await connector.connect()
+        if not await connector.connect():
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=connector.connect_error)
         tables = await connector.list_tables()
 
         schema_info: List[Dict[str, Any]] = []
@@ -348,7 +351,7 @@ async def introspect_database(request: IntrospectRequest):
             "connector_type": connector_type,
             "tables": tables,
             "table_count": len(tables),
-            "schema": schema_info,
+            "schema": json_safe(schema_info),
             "status": "success",
         }
 
@@ -443,7 +446,7 @@ async def execute_query(connection_id: str, request: QueryRequest):
         if not await connector.connect():
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Could not connect to the database for this connection",
+                detail=f"Could not connect to the database for this connection. {connector.connect_error}",
             )
         try:
             if "raise_errors" in inspect.signature(connector.execute_query).parameters:
@@ -458,7 +461,7 @@ async def execute_query(connection_id: str, request: QueryRequest):
 
         return {
             "columns": columns,
-            "rows": [list(r.values()) for r in rows],
+            "rows": [json_safe(list(r.values())) for r in rows],
             "row_count": len(rows),
         }
 
@@ -525,7 +528,7 @@ async def vault_query(request: VaultQueryRequest):
         columns = list(rows[0].keys()) if rows else []
         return {
             "columns": columns,
-            "rows": [list(r.values()) for r in rows],
+            "rows": [json_safe(list(r.values())) for r in rows],
             "row_count": len(rows),
         }
     except Exception as e:

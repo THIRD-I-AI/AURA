@@ -65,6 +65,27 @@ def _run(final_sql: str, table: str, if_exists: str = "replace"):
 
 
 @pytest.mark.asyncio
+async def test_a_stream_writes_its_closed_windows_and_a_repeat_replaces_them():
+    """BUG-681: every write of a stream into Postgres failed on the time zone of the window's start."""
+    from pipeline.streaming.models import WindowState
+    from pipeline.streaming.sinks.database_sink import DatabaseSink
+
+    table = f"aura_bug681_{uuid.uuid4().hex[:8]}"
+    target = _sink_connection()
+    sink = DatabaseSink({**target, "user": target["username"], "connector": "postgresql", "table": table})
+    await sink.start()
+    try:
+        for count in (3, 4):
+            await sink.emit_window(WindowState(window_key="k", window_start=0, window_end=60, event_count=count), "p")
+        rows = await _pg_rows(table)
+    finally:
+        await sink.stop()  # first: a write that failed keeps the table locked for the drop
+        await _drop(table)
+    assert [(r["window_start"].isoformat(), r["window_end"].isoformat(), r["event_count"]) for r in rows] == [
+        ("1970-01-01T00:00:00", "1970-01-01T00:01:00", 4)]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_replace_leaves_the_previous_table_intact():
     table = f"aura_bug191_{uuid.uuid4().hex[:8]}"
     try:

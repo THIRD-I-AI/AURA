@@ -2,10 +2,8 @@
 
 # AURA — Architecture Codemap
 
-Source of truth: root `README.md` (current, 2026-07-24). `ARCHITECTURE.md`
-(root, "last updated 2026-06-13") describes a STALE 13-service/3-plane
-topology (ports 8000/8001/8010-causal/8012-cf) predating the pivot to the
-9-process model below — do not use it for ports or service counts.
+Source of truth: root `README.md` and `ARCHITECTURE.md` (rewritten against the
+code 2026-12-24; a test checks the names in both).
 
 ## System diagram (local dev, this machine)
 

@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .metrics import RecoveryEvent
 from .models import BatchPayload, DriftSeverity, RecoveryRecord, RecoveryStatus
+from .recovery_persistence import file_recovery
 
 if TYPE_CHECKING:
     from .metrics import HealingMetricTracker
@@ -89,7 +90,7 @@ async def attempt_cross_source_heal(
     recovery_rec.completed_at = (
         None if healed.status == RecoveryStatus.PENDING_APPROVAL else datetime.now(timezone.utc)
     )
-    await db.commit()
+    waiting = await file_recovery(db, recovery_rec)
 
     tracker.record(RecoveryEvent(
         source_id=batch.source_id,
@@ -101,4 +102,4 @@ async def attempt_cross_source_heal(
         post_kl=healed.shim.post_kl_divergence if healed.shim else 0.0,
         shim_code=healed.shim.shim_code if healed.shim and healed.status == RecoveryStatus.DEPLOYED else None,
     ))
-    return healed
+    return healed.model_copy(update={"recovery_id": waiting.id})

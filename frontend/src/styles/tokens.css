@@ -7,8 +7,9 @@
  *
  * Palette "Stone and blueprint" (tasteskill direction, 2026-10-28): a stone
  * ground, near-black ink and one blueprint blue that marks the action. Light is
- * the palette as dealt; dark is the same stone and blue at night, its accent
- * lifted so text and controls keep 4.5:1 contrast. `--signal` stays a status
+ * the palette as dealt, its blue and status colours deepened, and dark the same
+ * stone and blue at night, its accent lifted, so that small text keeps 4.5:1
+ * contrast on every ground it sits on (BUG-640). `--signal` stays a status
  * colour (verified / success), no longer the brand: the brand is `--accent`.
  * `data-theme` on <html> picks the theme (public/theme-init.js, ThemeContext).
  */
@@ -60,6 +61,7 @@
   --text-primary: #e9e8e4;
   --text-secondary: #bdbbb4;
   --text-tertiary: #a19f98;
+  --text-disabled: #6f6d65;
 
   --accent: #8aa6ff;
   --accent-hover: #a2b8ff;
@@ -107,10 +109,10 @@
 [data-theme='light'] {
   color-scheme: light;
 
-  --signal: #1f7a3a;
-  --info: #2456d6;
-  --warn: #8a5a00;
-  --danger: #b3261e;
+  --signal: #185d2c;
+  --info: #214ec3;
+  --warn: #744c00;
+  --danger: #a4231b;
   --bg-raised: #d6d5d1;
 
   --bg-base: #dfdedb;
@@ -124,7 +126,7 @@
   --bg-sunken: #e8e7e4;
   --bg-hover: #cdccc7;
   --bg-active: #c4c3bd;
-  --bg-selected: rgba(36, 86, 214, 0.1);
+  --bg-selected: rgba(33, 78, 195, 0.1);
   --bg-overlay: rgba(38, 37, 30, 0.45);
   --card-bg: #d3d2ce;
 
@@ -133,53 +135,67 @@
   --border-hairline: #cfcdc7;
   --border-strong: #9c9a92;
   --border-secondary: #b9b7b0;
-  --border-focus: #2456d6;
-  --border-brand: #2456d6;
-  --border-error: #b3261e;
-  --border-success: #1f7a3a;
+  --border-focus: #214ec3;
+  --border-brand: #214ec3;
+  --border-error: #a4231b;
+  --border-success: #185d2c;
 
   --text-primary: #26251e;
   --text-secondary: #4a4841;
-  --text-tertiary: #5f5d55;
+  --text-tertiary: #5c5a52;
+  --text-disabled: #7c7a71;
 
-  --accent: #2456d6;
-  --accent-hover: #1d47b5;
-  --accent-active: #173a94;
+  --accent: #214ec3;
+  --accent-hover: #1b41a5;
+  --accent-active: #153587;
   --accent-ink: #ffffff;
-  --accent-dim: rgba(36, 86, 214, 0.1);
-  --accent-glow: rgba(36, 86, 214, 0.25);
-  --accent-border: rgba(36, 86, 214, 0.4);
+  --accent-dim: rgba(33, 78, 195, 0.1);
+  --accent-glow: rgba(33, 78, 195, 0.25);
+  --accent-border: rgba(33, 78, 195, 0.4);
 
-  --green: #1f7a3a;  --green-dim: rgba(31, 122, 58, 0.1);  --green-border: rgba(31, 122, 58, 0.4);
-  --red: #b3261e;    --red-dim: rgba(179, 38, 30, 0.1);    --red-border: rgba(179, 38, 30, 0.4);
-  --yellow: #8a5a00;
-  --blue: #2456d6;   --blue-dim: rgba(36, 86, 214, 0.1);
-  --cyan: #0e6a7a;   --cyan-dim: rgba(14, 106, 122, 0.1);
+  --green: #185d2c;  --green-dim: rgba(24, 93, 44, 0.1);  --green-border: rgba(24, 93, 44, 0.4);
+  --red: #a4231b;    --red-dim: rgba(164, 35, 27, 0.1);    --red-border: rgba(164, 35, 27, 0.4);
+  --yellow: #744c00;
+  --blue: #214ec3;   --blue-dim: rgba(33, 78, 195, 0.1);
+  --cyan: #0d6170;   --cyan-dim: rgba(13, 97, 112, 0.1);
   --purple: #5b34b8; --purple-dim: rgba(91, 52, 184, 0.1);
-  --fg-accent: #2456d6; --fg-green: #1f7a3a; --fg-red: #b3261e; --fg-yellow: #8a5a00;
-  --fg-blue: #2456d6; --fg-cyan: #0e6a7a; --fg-purple: #5b34b8; --fg-indigo: #3b46b0;
+  --fg-accent: #214ec3; --fg-green: #185d2c; --fg-red: #a4231b; --fg-yellow: #744c00;
+  --fg-blue: #214ec3; --fg-cyan: #0d6170; --fg-purple: #5b34b8; --fg-indigo: #3b46b0;
 
-  --chart-1: #2456d6; --chart-2: #1f7a3a; --chart-3: #8a5a00; --chart-4: #5b34b8;
-  --chart-5: #0e6a7a; --chart-6: #b3261e; --chart-7: #26251e;
+  --chart-1: #214ec3; --chart-2: #185d2c; --chart-3: #744c00; --chart-4: #5b34b8;
+  --chart-5: #0d6170; --chart-6: #a4231b; --chart-7: #26251e;
 
-  --color-success-50: rgba(31, 122, 58, 0.08);  --color-success-200: rgba(31, 122, 58, 0.3);
-  --color-success-500: #1f7a3a;                 --color-success-600: #18632f;
-  --color-error-50: rgba(179, 38, 30, 0.08);    --color-error-200: rgba(179, 38, 30, 0.3);
-  --color-error-500: #b3261e; --color-error-600: #962019; --color-error-700: #7a1a14;
-  --color-warning-50: rgba(138, 90, 0, 0.08);   --color-warning-200: rgba(138, 90, 0, 0.3);
-  --color-warning-500: #8a5a00;                 --color-warning-600: #704900;
-  --color-info-50: rgba(36, 86, 214, 0.08);     --color-info-500: #2456d6;
-  --color-primary-50: rgba(36, 86, 214, 0.08);  --color-primary-200: rgba(36, 86, 214, 0.3);
-  --color-primary-500: #2456d6;                 --color-primary-600: #1d47b5;
+  --color-success-50: rgba(24, 93, 44, 0.08);  --color-success-200: rgba(24, 93, 44, 0.3);
+  --color-success-500: #185d2c;                 --color-success-600: #134a23;
+  --color-error-50: rgba(164, 35, 27, 0.08);    --color-error-200: rgba(164, 35, 27, 0.3);
+  --color-error-500: #a4231b; --color-error-600: #871d16; --color-error-700: #6c1712;
+  --color-warning-50: rgba(116, 76, 0, 0.08);   --color-warning-200: rgba(116, 76, 0, 0.3);
+  --color-warning-500: #744c00;                 --color-warning-600: #634000;
+  --color-info-50: rgba(33, 78, 195, 0.08);     --color-info-500: #214ec3;
+  --color-primary-50: rgba(33, 78, 195, 0.08);  --color-primary-200: rgba(33, 78, 195, 0.3);
+  --color-primary-500: #214ec3;                 --color-primary-600: #1b41a5;
   --color-neutral-0: #e8e7e4;  --color-neutral-50: #dfdedb;  --color-neutral-100: #cfcdc7;
-  --color-neutral-200: #b9b7b0; --color-neutral-400: #7a786f; --color-neutral-500: #5f5d55;
+  --color-neutral-200: #b9b7b0; --color-neutral-400: #7a786f; --color-neutral-500: #5c5a52;
   --color-neutral-600: #4a4841; --color-neutral-700: #37362f; --color-neutral-800: #26251e;
   --color-neutral-900: #1a1914; --color-neutral-950: #000000;
 
-  --cb-closed: #1f7a3a; --cb-half-open: #8a5a00; --cb-open: #b3261e;
+  --cb-closed: #185d2c; --cb-half-open: #744c00; --cb-open: #a4231b;
 
-  --shadow-glow-green: 0 0 0 1px rgba(31, 122, 58, 0.35);
-  --shadow-glow-blue: 0 0 0 1px rgba(36, 86, 214, 0.35);
+  --shadow-glow-green: 0 0 0 1px rgba(24, 93, 44, 0.35);
+  --shadow-glow-blue: 0 0 0 1px rgba(33, 78, 195, 0.35);
+}
+
+/* App screens: panels are paper on the stone ground, lifted off it as they are
+   in the dark theme. The public pages keep the darker tonal grounds above. */
+[data-theme='light'] :is(.aw, .aura-terminal) {
+  --bg-surface: #e8e7e4;
+  --bg-secondary: #e8e7e4;
+  --card-bg: #e8e7e4;
+  --bg-elevated: #f1f0ee;
+  --bg-raised: #dddcd8;
+  --bg-tertiary: #dddcd8;
+  --bg-surface-2: #dddcd8;
+  --bg-sunken: #dfdedb;
 }
 
 /* ── Certificate theme: light, print-safe document island ──────── */

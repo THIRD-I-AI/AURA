@@ -48,6 +48,16 @@ describe('AuditFrontDoor', () => {
     expect(band.textContent).toMatch(/verif/i);
   });
 
+  // BUG-643: the page said pipelines heal "across NetSuite, Workday, and Kafka" with "every
+  // human override signed", and that "nothing crosses the boundary unsigned or unmasked".
+  it('claims only what pipelines and the ledger really do', async () => {
+    vi.spyOn(auditApi, 'listScenarios').mockResolvedValue([]);
+    render(<MemoryRouter><AuditFrontDoor /></MemoryRouter>);
+    const band = await screen.findByLabelText('Platform capabilities');
+    expect(band).toHaveTextContent('hold the rest for a person');
+    expect(band).not.toHaveTextContent(/NetSuite|Workday|WORM|override signed|unsigned|unmasked/i);
+  });
+
   // BUG-255: a failed run was shown as "Couldn't load scenarios" and hid the list.
   it('a failed run says so and keeps the scenarios on screen', async () => {
     vi.spyOn(auditApi, 'listScenarios').mockResolvedValue([

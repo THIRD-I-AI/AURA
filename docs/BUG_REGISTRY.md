@@ -974,6 +974,7 @@ the whole subsystem every time.
   - `api_gateway/routers/files.py`'s `POST /upload` dataset-profile hook (`_record_upload_profile`) now takes `tenant: Optional[str]` and is dispatched with `_request_tenant(request)` (already imported) instead of `tenant_upload_dir(request)`, matching `get_file_schema`'s new tenant-keyed contract. The separate `refresh_schema_context([upload_dir])` call a few lines above is untouched — it is not a `PipelineGenerator`/`PipelineEngine` call site.
   - `api_gateway/routers/chat.py`'s Commander-mode pipeline-intent block (`POST /chat`, `intent == "pipeline"`, ~line 407-425) had the identical `os.listdir(tenant_upload_dir(...))` pattern and was named in-scope by the original design but dropped by the implementer (a bug in this fix's own orchestration: when the design-review verdict was "changes-needed", the implementer received only the review's corrections text, not the full original design, and had no other record of chat.py being in scope). Caught in post-implementation review and fixed directly: `available_files` now comes from `get_storage_backend().list(tenant)`, and `tenant` is passed through to `gen.generate()` (previously omitted entirely).
 - **Tests:** `aurabackend/tests/test_etl_preview_source_traversal.py` (existing traversal regression, isolates the storage backend via `AURA_UPLOADS_ROOT` + `reset_storage_backend()`) — 1/1 pass. `aurabackend/tests/test_etl_storage_backend.py` (Tier A, local mode) — 3/3 pass. `aurabackend/tests/test_pipeline_execution.py` (rewritten onto `tenant=`/StorageBackend fixtures; adds `test_duckdb_source_missing_file_reports_failed_run` and `test_duckdb_source_s3_deferral_raises_before_any_network_call` — the latter points the S3 endpoint at a closed local port so a regressed check-order would fail on a connection error instead of the intended `ValueError`, proving the deferral path makes zero network calls) — 8/8 pass. New `aurabackend/tests/test_pipeline_storage_backend.py` (Tier A, local mode): `/pipeline/execute` reads an uploaded file via the backend and produces correct aggregated results; an unknown file reports a failed run (not a 500); `/pipeline/schema/{file}` and `/pipeline/generate`'s explicit-`source_file` schema lookup both read via the backend; `test_upload_dataset_profile_reflects_real_uploaded_columns` drives the real `/upload` route end-to-end (isolated in-memory metadata store) and asserts the recorded dataset profile has the uploaded file's real columns/row count — the direct regression proof for the `files.py` fix — 5/5 pass. New Tier-B `test_pipeline_execute_reads_uploaded_file_from_s3` in `aurabackend/tests/test_storage_s3_duckdb.py` (gated on `AURA_S3_TEST_ENDPOINT`, runs in the existing `storage-s3` CI lane against real MinIO) drives `/pipeline/schema/{file}` and `/pipeline/execute` end-to-end against an S3-backed upload — this is the actual regression proof for the pipelines.py half of the bug; could not be run locally (no MinIO daemon available in this environment) but will execute in CI, alongside the pre-existing `test_etl_preview_and_execute_read_uploaded_file_from_s3`. `aurabackend/tests/test_inbound_hooks.py` (27/27) and `aurabackend/tests/test_tenant_isolation.py` + `test_api_gateway_persistence.py` (53/53) re-run clean, confirming no regression in the webhook-trigger or persistence paths. New `aurabackend/tests/test_chat_commander_pipeline_storage_backend.py` (Tier A, local mode) drives `POST /chat` end-to-end with `IntentAgent.execute` monkeypatched to force `intent="pipeline"` (deterministic, no dependency on real LLM classification) and asserts `PipelineGenerator.generate()` receives `available_files` from the backend and a real `tenant` — 1/1 pass.
+
 ## BUG-036: GET /synthetic/jobs and GET /synthetic/jobs/{job_id} have zero tenant scoping — any caller can list/read another tenant's synthetic-data job
 - **Status:** fixed
 - **Found by:** `tenant-isolation-audit` workflow, 2026-09-03 (audit phase completed cleanly; verify/implement phases were heavily disrupted by a session usage-limit wall mid-run, so this finding was personally re-verified against the actual code and fixed directly rather than trusted from the workflow's own partial pipeline).
@@ -999,6 +1000,7 @@ the whole subsystem every time.
 - **Caused by:** none — a documented, deliberate v1 scope decision (not a silent oversight) that had not yet had its own v2 follow-up done; this closes it.
 - **Fix:** implements the v2 plan the v1 docstring already specified. The auth token now travels as a `?token=` query-string param (a WebSocket handshake can't carry a bearer `Authorization` header) and is decoded with the same `shared.auth.decode_access_token` the HTTP routes use, checked **before** `websocket.accept()` so an invalid/missing token rejects the handshake outright rather than accepting then immediately closing. Gated on `settings.jwt_enabled` — open/dev mode keeps v1's original ungated behavior (every caller shares a `"default"` tenant namespace, matching the rest of the app's unauthenticated fallback). Rooms are now stored internally as `"<tenant>:<room_id>"` so two tenants can never collide on the same room_id string; `GET /collab/rooms` filters `_rooms` to the caller's own tenant prefix (via the existing `_request_tenant(request)` helper) and strips the prefix back off in the response.
   Tests: `aurabackend/tests/test_collab.py` — all 7 existing tests re-run unchanged (open/dev mode's `"default"` namespace round-trips transparently through the prefix-strip). 4 new tests with a dedicated `jwt_client` fixture (the base `client` fixture deliberately mounts no middleware, so a separate fixture installs `JWTAuthMiddleware` for real): connection rejected with no token, rejected with an invalid token, accepted with a valid token, and `GET /collab/rooms` proven to isolate two tenants using the **identical** room_id string (each sees one room with 1 occupant, not one shared room with 2 — the direct proof rooms don't collide across tenants). 11/11 pass.
+
 ## BUG-040: cross-tenant HITL exception decision — auditor role check has no tenant/ownership scoping
 - **Status:** fixed
 - **Found by:** tenant-isolation-audit-followup workflow, 2026-09-03.
@@ -1007,6 +1009,7 @@ the whole subsystem every time.
 - **Caused by:** none — pre-existing since the S34b HITL exception queue was added; this is a distinct trust boundary from the deliberately tenant-unscoped read/verify surface (`/audit/financial/verify/{record_hash}`, `pending_exceptions`, and the bulk-replay endpoint), which is documented, content-addressed-hash-as-read-capability behavior and stays unscoped by design.
 - **Fix:** `exception_queue.record_decision` takes a new optional `tenant_id: str | None = None` keyword. When set, it compares `report.get("tenant_id")` against it immediately after loading the report and raises the same `LookupError("no completion document for {report_hash}")` a genuinely unknown report/finding_id already raises — an ownership mismatch reports identically to "not found," never confirming a cross-tenant `record_hash` exists (same pattern as BUG-016's read-path precedent). `pending_exceptions()` in the same file is deliberately left unchanged — that GET path's trust boundary is possession of the hash, not tenant identity. `main.py::financial_audit_decide` now passes `tenant_id=_ledger_tenant(user)` into `record_decision`; the existing `except (LookupError, ValueError) as exc: raise HTTPException(404, str(exc))` handles the new cross-tenant case with no further change. Fixed the pre-existing `test_exception_endpoints_e2e` fixture (`auditor = {"sub": "auditor-7", "role": "auditor"}`, no `org_id`) to `org_id: "t1"` — same-tenant as the report it decides — since it only passed before because nothing checked tenant at all; once the fix lands, `_ledger_tenant` on an `org_id`-less dict falls back to `sub` ("auditor-7"), which no longer matches the report's "t1" and would 404 a legitimate same-org decision.
 - **Tests:** `aurabackend/tests/test_exception_queue.py` — new `test_record_decision_rejects_cross_tenant_auditor` (service-layer: cross-tenant `record_decision` call raises `LookupError`; a same-tenant call on the identical finding still succeeds) and `test_exception_decide_rejects_cross_tenant_auditor_e2e` (drives the actual `financial_audit_decide` FastAPI route function with an `org_id="t2"` auditor against a `tenant_id="t1"` report, asserts `HTTPException` with `status_code == 404`). 12/12 pass in `test_exception_queue.py`; 36/36 pass across `test_exception_queue.py` + `test_counterfactual_sprint9.py` + `test_counterfactual_sprint13.py` (no regression in the unscoped-by-design read/verify/bulk-replay paths).
+
 ## BUG-039: gateway_query_history has no workspace_id column — every tenant's query history is readable and writable by any authenticated caller
 - **Status:** fixed
 - **Found by:** tenant-isolation-audit-followup workflow, 2026-09-03
@@ -1015,6 +1018,7 @@ the whole subsystem every time.
 - **Caused by:** none — pre-existing since Sprint P-1 first introduced `gateway_query_history`; `SavedQueryRow` got `workspace_id` in that same sprint but `QueryHistoryRow` was missed.
 - **Fix:** new migration `aurabackend/alembic/versions/20260903_e5f6a7b8c9d0_query_history_workspace_id.py` (chains off `d4e5f6a7b8c9`, the confirmed alembic head at fix time) adds a nullable, indexed `workspace_id` column to `gateway_query_history` — nullable per the same "pre-tenanting rows become invisible, not universally visible" fail-closed direction as BUG-019's migration, not backfilled. `persistence.py`: `QueryHistoryRow` gets the `workspace_id` column; `insert_query_history` reads `record.get("workspace_id")` onto the row; `list_query_history` takes a required `workspace_id: str` keyword and adds `.where(QueryHistoryRow.workspace_id == workspace_id)`, mirroring `list_saved_queries`'s existing pattern. The 200-row global eviction cap is deliberately left global (not made per-workspace) — an unrelated fairness/perf decision, out of scope for this confidentiality fix. `queries.py`: `track_query` takes a required `workspace_id: str` and stamps it on the inserted record; `get_query_history` takes a `Request`, derives `wsid = current_workspace_id(request)`, and passes it through to `list_query_history` — mirrors `list_saved_queries` (`queries.py:501-510`) exactly; `save_query_history` takes a `Request` and derives `wsid` server-side, **never** reading a client-supplied `workspace_id` from the payload — mirrors `create_saved_query` (`queries.py:513`), which does the same for the sibling table. `chat.py`: `_track_query` takes a required `workspace_id: str` and forwards it into `track_query`; its one call site (`chat_endpoint`, `POST /chat`) passes `current_workspace_id(http_request)` (`current_workspace_id` was already imported in `chat.py`, no new import needed).
 - **Tests:** new `aurabackend/tests/test_query_history_tenant_isolation.py` (3/3 pass) — `test_list_query_history_scoped_to_caller_workspace` seeds one query-history record for `orgA` and one for `orgB` via `persistence.insert_query_history` directly, then asserts `queries.get_query_history` (called with a fake `Request` per org, same `_FakeRequest`/`state.user` pattern as `test_evolution.py`'s `TestEvolutionAPITenantIsolation`) returns only the caller's own record. `test_save_query_history_stamps_callers_workspace_not_client_payload` POSTs a payload with a spoofed `"workspace_id": "orgB"` while authenticated as `orgA` and asserts the persisted row is stamped `orgA`, not `orgB` — proves the server-derived `wsid` wins over the client body. `test_track_query_from_chat_stamps_caller_workspace` resolves `current_workspace_id` from a fake `orgA` request the way `chat_endpoint`'s call site does, feeds it into `chat.py`'s `_track_query`, and asserts the resulting `gateway_query_history` row is visible under `orgA` and absent under `orgB`. Signature-change fallout: `aurabackend/tests/test_api_gateway_persistence.py`'s existing `list_query_history`/`insert_query_history` contract tests were updated to pass/seed a `workspace_id` (previously untenanted calls) — full file re-run 50/50 pass alongside `test_tenant_isolation.py`. `test_chat_commander.py` + `test_chat_commander_pipeline_storage_backend.py` + `test_chat_pipeline.py` + `test_chat_resilience.py` (the files exercising `chat_endpoint`'s `POST /chat` path, which calls `_track_query`) re-run clean, 29/29 — required clearing the session's stale shared `GATEWAY_DATABASE_URL` SQLite file (`%TEMP%/aura_gateway_test.db`, `sqlite3.OperationalError: no such column: gateway_query_history.workspace_id` on first re-run) since SQLAlchemy's dev-fallback `create_all` doesn't alter existing tables — expected, not a code defect; a fresh CI run starts with no such file. All seven affected files re-run together, 82/82 pass. `alembic upgrade head` against a fresh DB applies the full ten-migration chain cleanly through the new `e5f6a7b8c9d0` head; `alembic heads` confirms a single head. Ruff (`ruff check --fix . --ignore E501,E402,F401,W191,W291,W293,F841,E701,E712,F823` repo-wide, and `ruff check --select E,F,I,W --ignore E501,E402,F401,E701,E712` on every touched file) — clean.
+
 ## BUG-041: the universal SSE stream bus has zero tenant scoping — any authenticated caller can subscribe to any topic, including the wildcards, and receive every other tenant's live query results, ETL/pipeline progress, and agent output
 - **Status:** fixed
 - **Found by:** tenant-isolation-audit-followup workflow, 2026-09-03.
@@ -1811,7 +1815,6 @@ the whole subsystem every time.
 - **Caused by:** none identified yet — pre-existing, unrelated to any of this session's chat/chart fixes (confirmed via `git diff --stat` showing zero changes to `CertificatesPanel.tsx`/`.test.tsx`).
 - **Fix:** both assertions now sit inside the same `waitFor`. Verified only weakly: the broad suite (`src/workbench src/terminal src/components`, 245 tests) passed twice here before the change, so the failure did not reproduce; this hardens the most plausible cause rather than proving a cure. If it recurs, merge status+error into one state in the panel. PR #511.
 
-
 ## BUG-136: A query that legitimately returns zero rows is displayed to the user as a failure
 - **Status:** fixed
 - **Found by:** ultracode completeness/UX audit (product-completeness slot, added 2026-09-21 to the standing loop rotation). Adversarial-verify: 3/3 skeptics did not refute.
@@ -1836,7 +1839,6 @@ the whole subsystem every time.
 - **Caused by:** none — pre-existing.
 - **Fix:** nothing in the app opens a dashboard (no detail view or route exists), so the honest fix is to stop promising an action: the tile no longer has `cursor-pointer` or the hover-border highlight. New `DashboardsPanel.test.tsx` fails on the old markup and passes now; eslint and build pass. NOT done: an actual dashboard detail/open view — that is a product feature, not a defect fix, and remains a gap. PR #516.
 
-
 ## BUG-139: Ask AURA — two incompatible chat UIs for the same feature
 - **Status:** open
 - **Found by:** ultracode completeness/UX audit (added 2026-09-21 to the standing loop rotation). Adversarial-verify: 3/3 skeptics did not refute.
@@ -1853,7 +1855,6 @@ the whole subsystem every time.
 - **Caused by:** none — pre-existing.
 - **Fix:** the chat `<input>` now carries `aria-label="Ask AURA"` (matching AskAuraPanel). Test: `getByRole('textbox', {name:'Ask AURA'})`. Both tests confirmed failing without the change (stash) and passing with it; fixed together with the sibling cockpit-chat bug in one PR since they are the same two lines of one component. Not checked with a real screen reader. PR #512.
 
-
 ## BUG-141: Audit wizard Map step — validation errors not exposed to assistive tech
 - **Status:** fixed
 - **Found by:** ultracode completeness/UX audit (added 2026-09-21 to the standing loop rotation). Adversarial-verify: 3/3 skeptics did not refute.
@@ -1861,7 +1862,6 @@ the whole subsystem every time.
 - **Root cause:** A screen-reader user fills in the audit mapping step, leaves 'Treatment' unmapped, and hears nothing indicating the field is invalid when the error appears — only sighted users relying on the adjacent red text know why 'Next' is disabled. Similarly, which confounder columns are currently selected is only conveyed by color, not by ARIA toggle state.
 - **Caused by:** none — pre-existing.
 - **Fix:** `MapStep` selects now carry `aria-invalid` and `aria-describedby` pointing at the visible error (else note); error spans have ids and `role="alert"`; the confounder buttons have `aria-pressed` and sit in a `role="group"` labelled 'Confounders' and described by its error. New `audit/__tests__/MapStep.a11y.test.tsx` (3 tests) fails on the old component and passes now; audit suite (159), eslint and `npm run build` pass. Not checked with a real screen reader. PR #513.
-
 
 ## BUG-142: Design-system split: Cockpit (first screen) is the least-migrated surface
 - **Status:** open
@@ -1879,7 +1879,6 @@ the whole subsystem every time.
 - **Caused by:** none — pre-existing.
 - **Fix:** `HealingQueueApprovals` now needs two clicks: Approve & deploy / Reject only arms the row (inline, no modal, per the frontend rules), which swaps in a description of what will happen plus `Confirm approve` / `Confirm reject` (autofocused) and `Cancel`. Only the confirm click calls `decideHeal`. Tests: the two old click tests now assert nothing is called until confirm, plus a Cancel test; `Workbench.test.tsx`'s two approve tests confirm too. workbench suite (103), eslint and build pass. Not run: the old-behaviour tests against the old component (the change is a strict additional step, so the new 'not called after first click' assertions cannot pass on it). Not checked in a browser. PR #514.
 
-
 ## BUG-144: Cockpit chat — missing busy state on submit control
 - **Status:** fixed
 - **Found by:** ultracode completeness/UX audit (added 2026-09-21 to the standing loop rotation). Adversarial-verify: 3/3 skeptics did not refute.
@@ -1887,7 +1886,6 @@ the whole subsystem every time.
 - **Root cause:** A user double-clicks 'Ask' while the first query is still streaming; nothing visually indicates the button shouldn't be pressed again, unlike the nav-accessible Ask AURA panel which greys out its button and swaps its label to a busy indicator.
 - **Caused by:** none — pre-existing.
 - **Fix:** the Ask button is `disabled` and `aria-busy` while `thinking` is set (with a disabled style), re-enabled on completion. Test holds `streamMessage` open and asserts disabled+aria-busy then re-enabled. Both tests confirmed failing without the change (stash) and passing with it; fixed together with the sibling cockpit-chat bug in one PR since they are the same two lines of one component. Not checked with a real screen reader. PR #512.
-
 
 ## BUG-145: backend: cross-tenant dataset-profile leak (metadata_store DatasetProfile / semantic model auto-generation)
 - **Status:** fixed
@@ -1904,7 +1902,6 @@ the whole subsystem every time.
 - **Root cause:** A user uploads report.xlsx. POST /upload accepts it, stores it, and returns {"status":"success"} (files.py). The FilesAndDataPanel UI shows it in the dataset list with copy reading 'Upload a CSV, Excel, JSON, or Parquet file — it becomes queryable in Ask AURA immediately.' In the background, the BUG-030 profile hook calls PipelineGenerator.get_file_schema -> shared.data_utils.smart_load_file, whose ext dispatch only special-cases '.csv'; for '.xlsx' it falls into the else branch and defaults read_fn to 'read_csv_auto', i.e. it runs `SELECT * FROM read_csv_auto('report.xlsx')` against a binary OOXML file — this raises a DuckDB parse error that is only logged server-side (fire_and_forget swallows it into a log line, shared/tasks.py `_on_task_done`), so GET /files/report.xlsx/profile 404s forever and the user is never told. Independently, shared/data_utils.py::build_schema_context (used by chat.py, queries.py, and dashboards.py via build_schema_context_cached) has `if ext not in ('.csv', '.parquet', '.json'): continue`, so report.xlsx's table is never added to the schema context handed to the LLM — the user can open Ask AURA and ask a question about the file they just 'successfully' uploaded and the assistant has no knowledge the table exists. pipeline/generator.py's own _discover_files docstring acknowledges the same gap for .xlsx/.tsv discovery.
 - **Caused by:** none — pre-existing.
 - **Fix:** `.xlsx` now loads for real: `shared/data_utils.py` gains `_load_excel_table` (pandas + openpyxl, first sheet, column names stringified, registered into DuckDB), used by `smart_load_file`, the `build_schema_context` allowlist, and the schema-cache replay recipe (`EXCEL_READ_FN` sentinel, since DuckDB has no built-in Excel reader). Remote (`s3://`) Excel raises a clear error instead of being parsed as CSV. `openpyxl>=3.1,<4.0` declared in requirements.txt (it was only transitive; constraints.txt already pins 3.1.5). The advertised formats were made honest: `.xls` and `.txt` removed from `/files/supported-formats` and the frontend `accept`, and the Excel note says first sheet only. `tests/test_excel_loading.py` (4 tests, real xlsx + real DuckDB, no mocks) passes with 81 related tests; the file fails at import without the change. NOT done: legacy `.xls` (would need xlrd), multi-sheet workbooks, Excel on S3 storage, and no live upload of a real workbook through the deployed gateway yet. PR #515.
-
 
 ## BUG-147: frontend: no UI surface for the dataset-profile/schema read path at all
 - **Status:** open
@@ -2085,7 +2082,6 @@ the whole subsystem every time.
 - **Caused by:** none — the gap predates BUG-158 and is the part of it left open.
 - **Fix:** the upload half is done. `parseLedgerFile` takes an optional `ColumnMapping` (backend field -> file column) that renames columns before numeric coercion and the missing-column check; `suggestMapping` auto-applies exact header matches ignoring case/punctuation ("PO Number" -> po_number), never near-misses. `LedgerFilePicker` shows a select per missing recommended field (auto-filled, user-changeable) and re-parses on change; nothing is persisted. Tests: 6 in `ledgerFiles.test.ts`, 1 component test in `ExceptionQueue.test.tsx`; frontend suites, eslint and `npm run build` pass. NOT done: the Cockpit `ForensicAuditPanel` and Terminal `AuditPanel`/`FindingsPanel` still only run `SAMPLE_AUDIT_BATCH` (that needs a design decision on where they get real data); no browser check of the new selects. PR #510.
 
-
 ## BUG-168: CI 'Storage S3 (MinIO integration)' lane broken for every PR — MinIO's community image is no longer pullable from any official channel
 - **Status:** fixed
 - **Found by:** PR #500 (BUG-158, a frontend-only change): the lane failed in ~5s on two consecutive runs while passing on PRs merged an hour earlier the same day.
@@ -2109,7 +2105,6 @@ the whole subsystem every time.
 - **Root cause:** the connection store (`persistence.insert_connection` and its table) has columns only for `name/type/host/port/database/username/ssl` plus the separately-encrypted password; there is no place for arbitrary connector config, and a secret such as BigQuery's `credentials_json` must be stored ENCRYPTED like the password. Separately, the pipeline engine has no BigQuery branch (`aurabackend/pipeline/engine.py` `_load_source` falls through to `Unsupported source type`), so persisting the settings alone would still not make a BigQuery source runnable.
 - **Caused by:** none — a feature gap, previously hidden by the silent drop.
 - **Fix:** (approved by the user for this migration.) New Alembic revision `a7b8c9d0e1f2` adds ONE nullable `Text` column `gateway_connections.config_encrypted` (additive; existing rows read as 'no extra settings'; downgrade drops it; the gateway applies migrations at startup, so this reaches production on the next deploy). `insert_connection(record, password, extra)` stores `extra` as a Fernet token over JSON via the same `encrypt_secret` as the password; `get_connection_extra` decrypts it (workspace-scoped) only where a connector is opened, and it is never in the wire dict. `POST /connections` now validates `extra` against the connector's declared fields (unknown keys, missing required settings, `credentials_json` not a JSON object, >64KB all 400 without echoing values) instead of rejecting everything; the test/introspect/sync endpoints build the connector config from stored settings via `_stored_connector_config` (project_id->database, credentials_json parsed, the rest->extra_params). Tests (7 new/rewritten in test_connector_registry.py): rejects unknown/missing/bad credentials, response never carries extra, raw column holds no plaintext and round-trips, another workspace reads {}, BigQuery mapping. tests/conftest.py now deletes the stale throwaway gateway test DB at session start (create_all never ALTERs, so an old file raised 'no such column'). Migration exercised in isolation (upgrade adds column, data intact; downgrade removes it); the full alembic chain could not be run locally (an older revision, c7d8e9f0a1b2, fails on a clean SQLite -- pre-existing, CI runs it on Postgres), so CI's DB Migrations lane is the real check. Frontend follow-up (this second PR): `AddConnectionForm` now offers every available connector, renders `textarea` fields (BigQuery credentials) and sends non-column fields under `extra`; ConnectorsPanel tests updated plus a BigQuery payload test; workbench suite (71), eslint and build pass, not checked in a browser. NOT done: (2) the pipeline engine has no BigQuery branch, so a saved BigQuery connection can be tested/synced through the connector API but not run as a pipeline source; (3) not exercised against a real BigQuery project. PR #517 (backend); frontend PR #518.
-
 
 ## BUG-171: cleanup_verify_resources.py silently inspects nothing when run on the host, then reports 'Nothing to do.' with exit 0
 - **Status:** fixed
@@ -2135,7 +2130,6 @@ the whole subsystem every time.
 - **Caused by:** none — a build-reproducibility gap.
 - **Fix:** new `aurabackend/constraints.txt`, generated with `uv pip compile requirements.txt requirements-causal.txt requirements-streaming.txt --universal --python-version 3.11` (237 pins, covers 3.11-3.13), applied as `-c constraints.txt` at every `pip install -r requirements*.txt` in `.github/workflows/ci.yml` and every `pip wheel`/`pip install` in `aurabackend/Dockerfile` (which now COPYs it). `tests/test_constraints_file.py` fails if a new install site omits `-c` or SQLAlchemy drifts off 2.0.x. Checked: `uv pip compile -c constraints.txt` succeeds for base, +causal and +streaming on 3.11, 3.12 and 3.13. NOT proven: the PR's own CI is the first real install from the file across all lanes. NOT done: the scheduled 'try latest versions' job, and requirements-multimodal.txt is not covered. Upgrades are now a deliberate regenerate-and-commit. PR #509.
 
-
 ## BUG-174: a deeply nested `credentials_json` string made POST /connections return 500 instead of 400
 - **Status:** fixed
 - **Found by:** ultracode audit (3 lenses + adversarial verify) of the BUG-170 connector-settings path, 2026-09-26. Secret-handling and tenant-isolation lenses found nothing; the validation lens found this, and the verifier confirmed it from the code.
@@ -2151,7 +2145,6 @@ the whole subsystem every time.
 - **Root cause:** `shared/schema_indexer.py:50` derives `source_id` from `Path(file_path).stem`, dropping the per-tenant storage directory, so two tenants uploading `sales.csv` share source_id `sales`. `SchemaColumn` (`metadata_store/models.py:89-101`) has no tenant/workspace column and its unique key is (source_id, table_name, column_name); `_upsert_columns` (`schema_indexer.py:149-164`) deletes by source_id+table_name only, so B's upload wipes A's rows. The MCP tools `metadata_search_columns` / `metadata_describe_table` (`mcp_servers/aura_mcp_server.py` ~289-351) query it with no tenant filter and return sample_values (first rows of the file). Not checked: whether the MCP server is reachable by an authenticated tenant; the overwrite/delete half does not depend on that.
 - **Caused by:** none -- pre-existing.
 - **Fix:** the overwrite/delete half is fixed without a schema change: new `schema_source_id(tenant, filename)` makes `source_id` `<tenant_slug>::<stem>`, and `upload_universal` passes it to `index_uploaded_file`, so two tenants' `sales.csv` no longer share a key (test: both tenants' rows survive; fails on the old code with ImportError/assert; plus a check that the route uses the helper -- a source-level assertion, weaker than driving the upload). NOT fixed: (1) the READ half -- `metadata_search_columns` / `metadata_describe_table` in `mcp_servers/aura_mcp_server.py` still query `schema_columns` with no tenant filter, so column names and sample values remain readable across tenants if that server is reachable by a tenant (not verified either way); a real fix needs a tenant column (migration) or caller-scoped queries and is a decision for the owner; (2) rows indexed before this change keep the old bare ids and can still be overwritten/collide; (3) the MCP tools now surface `<tenant>::<stem>` ids, so callers passing a bare `source_id` to `describe_table` see no rows for new uploads. PR #522.
-
 
 ## BUG-176: LocalBackend.list only returned .csv/.parquet/.json, so uploaded .xlsx workbooks never reached the schema context on local storage (BUG-146's fix was incomplete)
 - **Status:** fixed
@@ -2169,7 +2162,6 @@ the whole subsystem every time.
 - **Caused by:** none -- pre-existing.
 - **Fix:** `await asyncio.to_thread(_signature_for_tenant, effective_tenant)` (its only call site). New test replaces `_signature_for_tenant` with a stub recording its thread and asserts it is not the event-loop thread; it fails on the old code and passes now (it lives in `tests/test_excel_loading.py` alongside the other data_utils tests). Not measured: the actual latency win against a real S3 endpoint. PR #523.
 
-
 ## BUG-178: filename -> table-name mapping collides and silently overwrites tables (q1-sales.csv vs q1_sales.csv, sales.csv vs sales.parquet)
 - **Status:** fixed
 - **Found by:** ultracode audit (3 lenses + adversarial verify) of the upload / xlsx / schema-context path, 2026-09-26. Verifier confirmed from the code; not run end to end unless stated.
@@ -2177,7 +2169,6 @@ the whole subsystem every time.
 - **Root cause:** `shared/data_utils.py` (~440 and ~675) builds `table_name = re.sub(r"[^A-Za-z0-9_]", "_", stem)` with no duplicate check, so distinct files can map to one table and the later load `CREATE OR REPLACE`s the earlier, silently.
 - **Caused by:** none -- pre-existing.
 - **Fix:** new `_unique_table_name(filename, taken)` used at both sites (`build_schema_context` and the cache-recipe builder): the first file keeps the plain sanitised name, a colliding one gets its extension appended, then a counter. Listing is sorted so names are stable across runs. Tests: a real `LocalBackend` with `q1-sales.csv`/`q1_sales.csv` and `sales.csv`/`sales.parquet` yields 4 distinct tables with the right row counts (fails on the old code: a file silently replaced), plus a unit test of the naming rule. Caveat: when a collision exists the second file's table name is new, so an LLM-generated query written against the old (shadowed) name would now hit the first file's table; that ambiguity is what the bug was. PR #524.
-
 
 ## BUG-179: upload size limit is enforced only after the whole multipart body has been received and spooled
 - **Status:** fixed (partial)
@@ -2187,7 +2178,6 @@ the whole subsystem every time.
 - **Caused by:** none -- pre-existing.
 - **Fix:** new pure-ASGI `UploadBodyLimitMiddleware` (`shared/middleware.py`), installed by `shared/service_factory.py` ahead of CORS so its 413 still carries CORS headers: a POST to a path ending `/upload` whose declared `Content-Length` exceeds `AURA_MAX_UPLOAD_BODY_BYTES` (default 26MB = the 25MB file limit + multipart overhead) is answered 413 before the body is read or spooled. 4 tests (oversized rejected and the handler never runs; within-limit passes; other routes unaffected; the factory installs it) -- the first fails on the old code (no such middleware). NOT covered: a chunked upload (no Content-Length) still falls through to the handler's post-spool check; and the double copy at `files.py:173` (BytesIO + getvalue) is untouched. Not tried against the live gateway/proxy. PR #525.
 
-
 ## BUG-180: pandas.read_excel has no row / decompressed-size bound (zip-bomb .xlsx can exhaust memory of the single worker)
 - **Status:** fixed (partial)
 - **Found by:** ultracode audit (3 lenses + adversarial verify) of the upload / xlsx / schema-context path, 2026-09-26. Verifier confirmed from the code; not run end to end unless stated.
@@ -2195,7 +2185,6 @@ the whole subsystem every time.
 - **Root cause:** `shared/data_utils.py` `_load_excel_table` (added for BUG-146) reads the whole first sheet with `pd.read_excel` and copies it again into DuckDB; the upload gate checks only the compressed size. Also re-read on every schema-cache replay. Introduced by BUG-146 (PR #515).
 - **Caused by:** BUG-146 (PR #515) -- its fix left this gap.
 - **Fix:** `_load_excel_table` now (1) sums the workbook zip's uncompressed member sizes and refuses over `MAX_EXCEL_UNCOMPRESSED_BYTES` (200MB) BEFORE parsing, (2) reads with `nrows=MAX_EXCEL_ROWS+1` (1,000,000) and refuses if the first sheet exceeds the cap, (3) turns a non-zip file named .xlsx into a clear 'Not a valid .xlsx workbook' ValueError instead of a BadZipFile. 3 tests (each fails on the old code). NOT done: the parse still runs in pure Python holding the GIL (a workbook just under the caps can still tie up the worker for a while -- the real fix is a subprocess or a read-only streaming reader); nothing measured against a genuine zip bomb; the schema-cache replay still re-reads the workbook on every cache hit. PR #526.
-
 
 ## BUG-181: `test_create_connection_stores_extra_and_never_returns_it` failed intermittently -- it asserted the string "384" was absent from a response that contains a microsecond timestamp
 - **Status:** fixed
@@ -2400,6 +2389,7 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Caused by:** none -- a missing feature.
 - **Fix:** every runtime image now bakes the commit in (`ARG GIT_SHA` / `ENV AURA_GIT_SHA` at the end of each runtime stage of `aurabackend/Dockerfile`, so a changing value invalidates no earlier layer), `cd.yml` passes `GIT_SHA=${{ github.sha }}` as a build arg, `/health` returns `build` (`unknown` outside CD builds), the live `health` check reports it, and each ledger row in `docs/LIVE_DEPLOYMENT_LOG.md` records `(build <sha7>)`. Tests (`tests/test_health_build_id.py`, 4): 3 fail on the old code (no `build` key; the ledger row has no build) and the Dockerfile/cd.yml wiring is asserted. NOT verified end to end: no image has been built with the build arg yet -- the first CD build after this merges is the proof, and the ledger row after the next deploy should show a real sha instead of 'absent'; if it still says 'unknown' the build arg did not reach the runtime stage. The frontend image is not covered. PR #TODO.
 - **Live verification 2026-09-26 19:01 UTC:** production `/health` returned `build: c67e698...` (the merge commit of #539, after #546 merged) and the ledger row shows `(build c67e698)`; the build arg reached the runtime image. The frontend image is still not covered.
+
 ## BUG-205: self-registration let the caller choose their own role (admin / auditor)
 - **Status:** fixed
 - **Found by:** ultracode audit of auth / security-sensitive shared code (3 lenses + adversarial verify), 2026-09-26. The verifier confirmed it from the code; nothing was run end to end unless stated.
@@ -3533,7 +3523,6 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `frontend/nginx.conf` set no caching policy for `index.html`, so browsers apply heuristic freshness and can keep an old page -- which references the previous build's bundle -- for hours or days after a deploy. Its static-asset rule marked every `.js/.css/.png/.svg/...` `public, immutable` for 30 days, including un-hashed files from `public/` (favicon, logos), which then never update.
 - **Caused by:** none -- pre-existing.
 - **Fix:** `index.html` is served `Cache-Control: no-cache` (revalidated each load); only Vite's content-hashed `/assets/` are immutable (1 year, `^~` so the regex rule cannot take them); other static files get `max-age=3600`. Not exercised against a running nginx (no Docker on the dev machine); CI's frontend image build and the live probe after deploy confirm it.
-
 
 ## BUG-343: Shim AST gate bypass: dunder string built by concatenation and fed to str.format reads the real logging/os/sys modules, leaking service secrets and other tenants' state
 - **Status:** fixed
@@ -5363,7 +5352,7 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Severity:** medium
 - **Root cause:** database_sink calls is_allowed_db_host(target_host) and then asyncpg.connect(host=<original name>) or asyncpg.connect(dsn), so the driver resolves the name a second time. shared/kafka_client.py:57-59 has the same gap for brokers.
 - **Failure scenario:** A rebinding DNS name answers a public address to the check and 169.254.169.254 or an internal address to the driver's own lookup, and the sink connects there.
-- **Fix:** pending. Suggested: Connect to the address returned by shared.ssrf.resolve_allowed_db_host (BUG-547).
+- **Fix:** the database sink opens its connection through `shared.connector_policy.open_connector` since BUG-680, so the driver gets the address that was checked. Still open for Kafka: its brokers name further brokers themselves, so handing over a checked address is not enough there.
 
 ## BUG-558: BUG-547's pinned address is the first getaddrinfo answer, so a dual-stack DB host fails where IPv6 has no route
 - **Status:** fixed
@@ -5864,12 +5853,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** pending. Validate cell values at the request boundary (422 naming the row and column).
 
 ## BUG-630: The production compose file and the Helm chart do not persist the UASR receipt key directory
-- **Status:** open
+- **Status:** fixed for the production compose file (PR #855); open for the Helm chart, with the rest of BUG-673
 - **Found by:** independent review of PR #829, 2026-12-01 (read from configuration, not run).
 - **Severity:** medium for those deployments (the free-tier compose sets `AURA_RECEIPT_KEY_DIR` on the data volume)
 - **Root cause:** `docker-compose.prod.yml` gives `uasr_service` `volumes: []` and sets no `AURA_RECEIPT_KEY_DIR`, and the Helm chart sets nothing, so the keyring lives in the container's filesystem and, with replicas, in each replica's own.
 - **Failure scenario:** a redeploy creates a new signing key; receipts already issued name a key the service no longer lists, and scaled replicas sign with different keys.
-- **Fix:** pending, for the owners of those deployments: mount a persistent volume (shared between replicas) and set `AURA_RECEIPT_KEY_DIR`. The quickstart says so.
+- **Fix:** `docker-compose.prod.yml` keeps the keys on the `aura-data` volume, which all copies of UASR on the machine share (PR #855). Pending for the chart: mount a persistent volume and set `AURA_RECEIPT_KEY_DIR`. The quickstart says so.
 
 ## BUG-632: A column that some rows of the baseline have, and no row of a later batch has, is reported as a missing column
 - **Status:** open
@@ -5880,12 +5869,20 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** pending. Count a key absent from every row as nulls and let the null-rate check judge it; report a missing column only when the baseline had it in most rows.
 
 ## BUG-633: quarantine_only on a source with an approved shim files a new PENDING_APPROVAL recovery on every batch
-- **Status:** open
+- **Status:** fixed (PR #851)
 - **Found by:** independent review of PR #829, 2026-12-01 (three batches gave 1, 2 and 3 pending recoveries, against 0 in `auto_heal_proven`).
 - **Severity:** low
 - **Root cause:** `quarantine_only` does not apply the standing shim (BUG-624), so the drift the shim answered is detected again on every batch and the recovery loop proposes for it each time.
 - **Failure scenario:** an operator's approval queue fills with one duplicate proposal per batch.
-- **Fix:** pending. Skip the proposal when an approved shim already covers the drift, or deduplicate proposals per source and drift.
+- **Fix:** PR #851. `_prove_or_propose` proposes nothing when the repairs already approved for the source would make the batch right. `/uasr/ingest`, which returns no rows, asked again in the same way and no longer does; both still report the fault, because the caller's data still has it.
+
+## BUG-645: Every example audit on the front page fails on the live site
+- **Status:** fixed (PR #844)
+- **Found by:** pressing the front page's own buttons on the live site after the owner asked why the website is so untrue, 2026-12-23. All five had answered 503 there since the first deployment.
+- **Severity:** high (the page's main button, "Run the COMPAS audit", and all five rows of its table end in "The audit could not be started. Try again.")
+- **Root cause:** `run_demo` in `aurabackend/counterfactual_service/main.py` served an example only from a result computed ahead of time by `python -m counterfactual_service.warm_demos`, and answered 503 without one. No deploy script, compose file or image ever ran that command. It refused to compute the example itself because an audit would hold up the gateway's event loop, a reason that ended when audits of a user's own file moved to a process pool. `scripts/verify_live_deployment.py` never pressed the button, so 21 of 21 live checks passed.
+- **Failure scenario:** a visitor signs up, presses the page's main button and gets an error, every time.
+- **Fix:** PR #844. An example with no result yet runs in that same process pool, and the result, which has no tenant, is kept for the next visitor until the gateway restarts. The live checks now run the COMPAS example and check its certificate without signing in. All five examples were run with the real engine: signed, both or all three estimators, 18 to 53 s on a developer machine.
 
 ## BUG-639: The landing page's `.grid` class breaks every grid of the signed-in app
 - **Status:** fixed (PR #838)
@@ -5895,6 +5892,86 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** at 1440 px the cockpit's six tiles fill half the row, the radar's text runs down a 98 px strip, a dashboard card is 98 px wide with its name cut to "Sales …", and the initials and icons that a grid centers sit at the left edge of their box.
 - **Fix:** PR #838. The class is `.landing__grid`. `src/styles/globalClassNames.test.ts` fails when any stylesheet gives a Tailwind utility's name a plain rule, and `e2e/render-smoke.spec.ts` checks in a real browser that the tiles fill the row and the radar text has room.
 - **Also fixed there (phones):** the leak had been hiding that the radar panel keeps two columns on a 390 px screen, so it now stacks below 640 px. The query history ran off the screen (it scrolls sideways now), the audit panel's last role button was cut off, and the closed menu cast its shadow on the page's left edge. The same browser test fails when anything in the cockpit is cut off at 390 px.
+
+## BUG-640: In the light theme, a third of the signed-in app's text is too pale to read
+- **Status:** fixed (PR #839)
+- **Found by:** measuring the contrast of every text on every screen, after the owner asked whether the frontend looks good, 2026-12-23. Live since 2026-10-28 (d536d19), when the light theme arrived.
+- **Severity:** medium (readability, WCAG AA); the dark theme is fine, and no data is wrong
+- **Root cause:** two. `workbench.css` and `terminal.css` still held colours from when the app was dark-only: `--text3: #87919d`, a near-black label on the blue button, the old green brand's wash behind blue text, near-white dataset sizes. And the light theme's own blue, green, amber, red and third grey reach 4.5:1 on the page's ground but not on its darker panels. The radar also read colour names that exist only in the cockpit, so in the terminal its hub was a black dot.
+- **Failure scenario:** in the light theme 493 of 1,379 texts on the signed-in screens are below 4.5:1 (the grey labels 2.1:1, the terminal's dataset sizes 1.5:1), and 8 of 172 on the public pages.
+- **Fix:** PR #839. Both stylesheets take every colour from `tokens.css`, the light theme's text colours are deeper, and app panels are lighter than the page, as they are in the dark theme. `e2e/render-smoke.spec.ts` opens every screen in both themes and fails on any text under 4.5:1.
+
+## BUG-643: Screens call decisions and answers signed when nothing signs them
+- **Status:** fixed (PR #843)
+- **Found by:** checking the Healing Queue's wording against the code, 2026-12-23. Live today.
+- **Severity:** medium (false security claims, one of them on the public /audit page; no data is wrong)
+- **Root cause:** wording that was never true. A Healing Queue decision is a database row with a name and a time, plus one line in the request log; the only code that signs is `counterfactual_service/signing.py` (audits) and `uasr/receipts.py` (heal receipts), and nothing on the chat path uses either. The self-healing code never touches NetSuite or Workday: their adapters only map payloads in the ingestion service.
+- **Failure scenario:** the cockpit says "every approve/reject is a signed override in the WORM audit log"; Ask AURA says "SQL is generated, checked, and signed" for every answer, although the check can be skipped; /audit says pipelines repair themselves "across NetSuite, Workday, and Kafka", every override is signed and "nothing crosses the boundary unsigned or unmasked".
+- **Fix:** PR #843. The screens say what is true, in plain words, and each chat answer says whether the second calculation agreed, disagreed or did not run.
+
+## BUG-644: The Healing Queue asks a person to approve a repair without saying what it does
+- **Status:** fixed (PR #851)
+- **Found by:** the same check, 2026-12-23
+- **Severity:** medium (an approval changes every later batch from that source, on a guess the approver cannot see)
+- **Root cause:** `actuator_agent.py` treats its templates as guesses (a value that will not convert becomes empty, new columns are dropped, columns are renamed by their order, extreme values are cut) and holds them for a person. `GET /uasr/recovery/pending` returns the code, but no screen shows it or says what it does; some of these repairs change nothing at all.
+- **Failure scenario:** a source starts sending a new column; the queue shows "TEMPLATE" in the colour of success and "Approve & deploy"; approving it removes that column from every later batch.
+- **Fix:** PR #851. Every template states its effect in one sentence. All three screens (Healing Queue, cockpit card, terminal) show it with the code and the waiting time before the buttons. A "repair" that changes nothing can only be dismissed, and the API refuses to approve it (409).
+
+## BUG-653: Every faulty batch files another copy of the same repair, and approving the copies repairs the data twice
+- **Status:** fixed (PR #851)
+- **Found by:** reproducing BUG-644 with three doubled batches, 2026-12-23. Live today.
+- **Severity:** high (wrong amounts returned as healed)
+- **Root cause:** a recovery record was filed per batch and never compared with those already waiting, and each approval appends its code to the source's standing shims, which all run in turn.
+- **Failure scenario:** a vendor doubles a feed for three days; the queue shows three identical repairs; a person approves all three, and the next batch's 73.22 comes back as 9.15 instead of 36.61.
+- **Fix:** PR #851. A copy of a waiting repair is closed with a note that names the one to decide on, and the caller gets that one's id. An approval closes every other repair waiting for the source, because they were made for data without it; a rejection closes only the copies.
+
+## BUG-654: A type repair changes values in silence: "false" becomes True, 6.7 becomes 6
+- **Status:** fixed (PR #851)
+- **Found by:** reading each template for BUG-644's sentence, 2026-12-23
+- **Severity:** medium (only after a person approves the repair, but nothing warned them)
+- **Root cause:** the cast template called `bool()`, `int()`, `float()` and `str()` as they are: `bool("false")` is True, `int(6.7)` is 6 and `str(None)` is "None".
+- **Failure scenario:** a flag column starts to arrive as text; the approved repair turns every "false" into True.
+- **Fix:** PR #851. A value that cannot be converted without loss becomes empty, and the repair's sentence says so.
+
+## BUG-655: When several columns are replaced at once, the rename repair pairs them by position
+- **Status:** fixed (PR #851)
+- **Found by:** the same reading, 2026-12-23
+- **Severity:** high (values land under the wrong column name; only after an approval)
+- **Root cause:** the template zipped the added columns with the removed ones. Both came from sets, so the pairs even differed between runs.
+- **Failure scenario:** `cost` and `price` are replaced by `c1` and `c2`; the approved repair may store prices as costs.
+- **Fix:** PR #851. A rename is offered only for exactly one added and one removed column, and its sentence says that the values do not prove it. Otherwise AURA says that it has no repair. Renames that the data proves are not affected.
+
+## BUG-656: The queue's own words are false for several faults
+- **Status:** fixed (PR #851)
+- **Found by:** the same reading, 2026-12-23
+- **Severity:** medium
+- **Root cause:** three. A repair that was never tested was stored with `validation_passed=False` and shown as "failed its test run". The diagnosis sentence had fixed texts that were wrong for a change of format, for the rank test and for a rise of empty values. And the repair that cuts extreme values used ±1e9 for a column whose baseline has no spread.
+- **Failure scenario:** a column that was constant in the baseline starts to vary above one billion; the approved repair turns every value into 1000000000.
+- **Fix:** PR #851. Untested is stored as unknown, every kind of finding has its own sentence, and only columns with a baseline spread are cut.
+
+## BUG-657: An approved repair keeps running after the source is right again
+- **Status:** fixed (PR #851) for `/uasr/heal` and the Kafka worker; the worker's optional canary router (off by default) still runs its own routes
+- **Found by:** the same reproduction, 2026-12-23: after the vendor fixed the doubled feed, a true 36.07 came back as 18.04 in a batch that UASR held.
+- **Severity:** high (right values are changed; small batches pass as healed)
+- **Root cause:** an approved shim runs on every batch before detection, and nothing compared the result with the batch as it was sent.
+- **Failure scenario:** a person approves "divide amount by 2"; the vendor repairs the feed a week later; from then on every amount is halved until someone calls `/uasr/rollback`.
+- **Fix:** PR #851. Each approved repair is judged on its own, on every batch: one that makes a right batch wrong is undone and ends, with a `repair_ended` alert. That also ends the copies approved before BUG-653 was fixed. When too few rows arrive to tell the two apart, the version nearer to the baseline is kept: measured on a wide column (200 batches per size), a halved batch of 5 rows passes every check, and the nearer version is the right one in 199 of them (190 with 3 rows, 159 with a single row); for a source that is still doubled in 194, 188 and 160.
+
+## BUG-642: The cockpit counts the gateway's own checks as services, so it says "all systems verified" while the healing service is down
+- **Status:** fixed (PR #841)
+- **Found by:** naming the dots on the cockpit's radar, 2026-12-23: they were `db` and `data_dir`. Live since the radar shipped (63af4d7c); the live gateway's `/health` lists the same two.
+- **Severity:** medium (a false claim of health; no data is wrong)
+- **Root cause:** the cockpit and the terminal's radar read the gateway's `/health`, whose `checks` are its database and data folder. The services are in `GET /api/v1/system/health`, which only the terminal's ops view read. The badge did not look at services at all, only at the gateway and the ledger.
+- **Failure scenario:** stop UASR: the cockpit still shows "Services healthy 2/2" and "ALL SYSTEMS VERIFIED", with two blue dots on the radar.
+- **Fix:** PR #841. Both read the service report; the tile and the badge name what is not healthy, and services count as unknown when the report cannot be read. The gateway also asked a stopped UASR two questions in turn (4.7 s, against the page's 5 s limit); it now asks them together (2.5 s).
+
+## BUG-641: Some style classes do nothing: `text-base` sets a colour, `text-2xl` is 28 px, and form labels ignore every class
+- **Status:** fixed (PR #840)
+- **Found by:** putting the signed-in app's text on one type scale, 2026-12-23.
+- **Severity:** low (looks only)
+- **Root cause:** three. `tailwind.css` called the page background `--color-base`, so `text-base` compiled to `color: var(--bg-base)` and set no size. `design-system.css` still held a "legacy alias" that made `--font-2xl` equal to `--font-3xl`. And `components.css` styled `label` with a plain rule, which beats every utility because those are in `@layer utilities` (the same trap as BUG-639).
+- **Failure scenario:** on the Pipelines screen "Use Kafka source" is in capitals and touches its checkbox; on the Exception Queue whole sentences are in capitals because they are labels.
+- **Fix:** PR #840. The background is `--background-color-base`, the alias is gone and `label` is in `@layer base`. `e2e/render-smoke.spec.ts` checks what the three classes draw, and now also fails on any text under 11 px.
 
 ## BUG-634: UASR's diagnosis step could send a summary of a drift to an external AI provider
 - **Status:** fixed (PR #830)
@@ -5913,12 +5990,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** both names are in `FILE_DIRS` (and in the drill's copy of the list). `tests/test_deploy_compose_env_names.py` fails when the compose file puts a folder or a database on the volume that `backup.sh` does not copy.
 
 ## BUG-637: A streaming pipeline's output, and the rows UASR held from it, are deleted by the next deploy
-- **Status:** fixed (PR #837) for the deployed stack; pending for `docker-compose.prod.yml` and the Helm chart
+- **Status:** fixed for the deployed stack (PR #837) and `docker-compose.prod.yml` (PR #855); open for the Helm chart, with the rest of BUG-673
 - **Found by:** the same check, 2026-12-23, by listing where the code writes files. Nothing had been lost at that time: `docker diff` showed no such file on the live server, which runs no streaming pipeline.
 - **Severity:** medium (ADR-002 promises that a held row is never lost; for streams on the server it was, at the next image update)
 - **Root cause:** `STREAMING_OUTPUT_ROOT` in `aurabackend/pipeline/streaming/path_confinement.py` was the fixed relative path `data/streaming_output`, so `/app/data/streaming_output` inside the gateway's container. The file sink, the DuckDB sink and `_aura_quarantine.duckdb` (`pipeline/streaming/heal.py`) all live there, and a deploy replaces the container. The checkpoints were on the volume only by accident: their default climbs four folders from `state_manager.py`, which in the image is `/`.
 - **Failure scenario:** UASR holds a bad batch from a stream for review; a merge to `main` deploys within 15 minutes; the held rows no longer exist, and the run's record still says they were quarantined.
-- **Fix:** `AURA_STREAMING_OUTPUT_ROOT` sets the folder, and the deployed compose file points it and `AURA_CHECKPOINT_DIR` at `/data`; both folders are in the nightly backup. The production compose file and the Helm chart still lack a volume for it, the same gap as BUG-630.
+- **Fix:** `AURA_STREAMING_OUTPUT_ROOT` sets the folder, and the deployed compose file points it and `AURA_CHECKPOINT_DIR` at `/data`; both folders are in the nightly backup. `docker-compose.prod.yml` does the same since PR #855. The Helm chart still lacks a volume for it, the same gap as BUG-630.
 
 ## BUG-638: Every run of redeploy.sh adds a line to root's git settings
 - **Status:** fixed (PR #837)
@@ -5927,3 +6004,289 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-675: The rows UASR holds back from a pipeline, and all pipeline output, are deleted by the next deploy
+- **Status:** fixed for the deployed stack (PR #856) and `docker-compose.prod.yml` (PR #855); open for the Helm chart, with the rest of BUG-673
+- **Found by:** independent review of PR #855, 2026-12-24, which asked where ETL output files go in a container. Whether anything was lost on the live server is not known yet.
+- **Severity:** high. The README and ADR-002 promise that a held row is never lost. On the live site it was, with every merge to `main`.
+- **Root cause:** `OUTPUT_DIR` in `aurabackend/pipeline/engine.py` was the fixed path `aurabackend/data/processed`, so `/app/data/processed` inside the gateway's container, and `api_gateway/routers/etl.py` and `pipelines.py` worked the same path out for themselves. That folder holds the output files of pipelines and ETL jobs and, for each tenant, `pipeline_tables.duckdb`: the tables of the DuckDB sink and `_aura_quarantine_<pipeline>`. BUG-637 was the same fault for streams; the batch side was missed then.
+- **Failure scenario:** UASR holds ten rows of a load for review; a merge deploys within 15 minutes; the ten rows no longer exist anywhere, while the run's record still names their table. A pipeline that appends to a DuckDB table every day starts again from nothing.
+- **Fix:** `AURA_PIPELINE_OUTPUT_ROOT` sets the folder, one function (`tenant_output_dir`) names it for the engine's callers, and the deployed compose file points it at `/data/pipeline_output`, which is in the nightly backup. `tests/test_deploy_compose_env_names.py` now fails when the code keeps data in a folder that has no setting on the volume, so the next such folder is found before a deploy deletes it. **The deploy that brings this fix still deletes what is in the running container:** copy `/app/data/processed` to `/data/pipeline_output` on the server first.
+
+## BUG-650: Three of the four checks of the lending example run out of time, so its certificate says they did not pass
+- **Status:** fixed (this PR)
+- **Found by:** timing all five examples before the front page called them "ready to run", 2026-12-23.
+- **Severity:** medium (a certificate that understates its evidence, after a wait of about two minutes)
+- **Root cause:** `run_refuters` in `counterfactual_service/engine.py` makes one baseline estimate, and each DoWhy refuter repeats it 100 times and reads only its value. When the DAG has effect modifiers (columns that act on the outcome alone, here `income` and `dti`), DoWhy also splits the data into up to 25 groups and estimates each one, in every repetition. That took about 40 s per refuter against a limit of 30 s.
+- **Failure scenario:** run the lending example, or an audit through the API whose DAG has a column with an arrow to the outcome only. After about two minutes the placebo, data-subset and random-common-cause checks read "timeout after 30.0s" and count as not passed.
+- **Fix:** the baseline is told not to estimate the groups (`need_conditional_estimates=False`). `tests/test_counterfactual_refuter_speed.py` fails on the old code with that very timeout.
+- **Measured:** the four checks together, old and new: lending 123 s and 11 s, healthcare 44 s and 14 s, insurance 42 s and 14 s, hiring 26 s and 12 s, COMPAS 12 s and 13 s (it has no effect modifiers). Without a time limit both versions give the same values (largest difference 4e-12) and the same passes.
+
+## BUG-649: On the server, a test of a cause in a user's own file loses one of its two methods
+- **Status:** fixed (this PR); measure again after the deploy
+- **Found by:** running an own-file audit during the rehearsal of the server move, 2026-12-23. Double machine learning answered "timeout after 30.0s"; the same audit finishes in under a second per method elsewhere.
+- **Severity:** medium (the certificate is honest about it, but rests on one method instead of two; users do not see why)
+- **Root cause:** `mem_limit: 520m` for the gateway in `deploy/aws-free-tier/docker-compose.yml` was set when the machine had 1 GB. The gateway at rest fills about 480 MiB of it, and an own-file audit runs in a second process inside the same limit, which needs up to 440 MiB. Measured during the rehearsal: 519 MiB plus 48 MiB of swap while that process loaded its libraries, which used up the first method's 30 s. On the live server the limit had been hit 373 times within 40 minutes.
+- **Failure scenario:** upload a file, pick a treatment, an outcome and what else could explain it, and run. After about 40 s the certificate lists double machine learning as failed.
+- **Fix:** the limit is 1100m on the 1,840 MiB machine, and one audit process runs at a time (`AUDIT_POOL_WORKERS: "1"`), since two would not fit; the next one waits. `tests/test_deploy_compose_memory.py` fails when the limit has no room for the audits it may run at once, or when all limits together exceed the machine.
+- **Measured on the server, in a separate container with 900m:** loading the libraries 7 s, the COMPAS test 7 s, the hiring test 18 s, peak 439 MiB, every method finished.
+
+## BUG-647: Chat asks the model for PostgreSQL and runs the query on DuckDB, so most questions about months fail
+- **Status:** fixed (this PR)
+- **Found by:** asking the live site "How did revenue change month by month?" for the front page's examples, 2026-12-23. The answer was `Scalar Function with name to_char does not exist`.
+- **Severity:** high (chat is the analyst's main tool; with the live model 5 of 6 ordinary date questions ended in an error)
+- **Root cause:** `_SQL_GEN_PROMPT` in `agents/specialists/sql_generator_agent.py` said "PostgreSQL dialect", but `ExecutionAgent` runs every chat query on the request's DuckDB connection, which has no `TO_CHAR`. The model never saw DuckDB's answer: `execution_node` in `agents/langgraph_orchestrator.py` passed the first refusal straight to the user. The two parsers behind chat (`_sanitise`, `dpc_verifier.extract_single_table`) read the query as PostgreSQL too, so one with DuckDB's own syntax, such as `//`, skipped the second calculation. Pipeline drafts said only "SQL".
+- **Failure scenario:** any question whose answer needs a date written as text: per month, per quarter, by weekday, month over month.
+- **Why the live checks missed it:** `check_chat` asks "What can you help me analyze?" and nothing of a file.
+- **Fix:** the prompts name DuckDB and its date functions, and both parsers read DuckDB. When DuckDB refuses a query because the query is wrong, the model gets the reason once, without the cell values DuckDB quotes, and writes a corrected one; a blocked file, a timeout or lack of memory is not tried again. `tests/test_chat_duckdb_sql.py` runs the real chat graph on a real DuckDB connection. The live checks ask a month question of their own file (`chat_month_question`); it fails on the old code and passes on the new.
+- **Measured:** six date questions with the live model: 1 of 6 answered before, 6 of 6 after; two queries that DuckDB had refused were both corrected.
+- **Left as it is:** `transform_agent.py` also says PostgreSQL. Only the agent routes use it, and they are switched off on the live server.
+
+## BUG-648: The README describes a repair engine that ADR-002 replaced, and defaults the code no longer has
+- **Status:** fixed (this PR)
+- **Found by:** the owner, 2026-12-23. The rest of the file was then checked line by line against `main` and the live server.
+- **Severity:** medium (a public page and the package's first example promised what the product does not do; no code was wrong)
+- **Root cause:** ADR-002 (proven repairs only, PRs #806 to #829) changed what UASR does without changing the README. It still said that repairs deploy themselves by default (`UASR_RISK_TIERED=false`, true in no build since DSR-015), that repair state is lost on a restart, that the actuator's KL threshold decides what is repaired, and that Healing Queue decisions are signed. `uasr_sdk/README.md` opened with a x100 unit fault that "deploys a shim"; UASR holds that batch. Also stale: the second calculation on chat "off by default" (on since DSR-012), `double_ml` falling back "with no signal" (the estimate says `degraded`), backups "script only" (nightly and off the box since BUG-581), internal ports published by `docker-compose.prod.yml` (BUG-443), `dataset_profiles` without a tenant column, Redis in the live stack.
+- **Failure scenario:** a design partner reads that AURA repairs a unit change on its own and relies on it; the batch is held. An operator reads that a restart loses repairs, or that approval is off by default, and works around a risk that is not there.
+- **Fix:** the repair section states what each kind of fault leads to, with the benchmark's own numbers, and the known gaps list what is still open. `ARCHITECTURE.md`, `ENTERPRISE.md` and `docs/SUPERVISED_SELF_HEALING.md` say at the top that they describe the original design. `tests/test_readme_claims.py` compares the accuracy table with `accuracy_floor.json`, checks the stated default, and runs the package's first example as printed against the real service.
+
+## BUG-646: The public pages sell causal audits only, with claims the product does not keep
+- **Status:** fixed (this PR)
+- **Found by:** the owner, 2026-12-23: "I have seen the live website why is it so untrue." Live since 2026-10-28 (d536d19).
+- **Severity:** high for trust (the first thing every visitor reads); no data is wrong or lost
+- **Root cause:** the front page was written around the audit certificate, one part of a suite for the analyst's, the engineer's and the scientist's work. Its main sentence (AURA tests whether a protected attribute caused a lending, hiring, insurance, healthcare or sentencing decision) was true of none of the five examples: four test a flag on made-up data, and COMPAS tests race and two-year reoffending, not a sentence. Its "From records to a seal" was a mock-up with a shortened hash nobody can check. Sign-in and sign-up said that every result is sealed with a signature (only certificates and heal receipts are) and promised a check in under a minute, never measured. The upload step of `/audit/new` said "nothing is shared until you run the audit", but `AuditWizard.pickFile` uploads the file as soon as it is picked.
+- **Failure scenario:** a visitor decides on a claim that is false, or picks a confidential file believing it stays in the browser.
+- **Fix:** the page tells the three jobs, each with a recorded run: a question asked of a file the visitor can download, four batches of one supplier through a live pipeline (one of them held whole), and the COMPAS result with the engine's exact verdict. It names what is sent to an outside AI model. `tests/test_public_page_examples.py` replays all three on the real code (the COMPAS figures in the causal lane), and CI runs it when only the front page changes. `frontend/CLAUDE.md` has the rule. The page promises no database connection, schedule or repair of a unit change.
+- **Also fixed there:** the courthouse picture was cropped 1,280 px tall (its `height` attribute beat the ratio), and the table's heads were indented past their columns.
+
+## BUG-651: A tenant sees and decides on the held repairs of a tenant whose name differs only in letter case
+- **Status:** fixed (PR #850)
+- **Found by:** an adversarial review of PR #842, 2026-12-22, reproduced by hand against `/uasr/recovery/pending` on SQLite.
+- **Severity:** medium (one tenant reads and decides for another, but no one can be in it today: password sign-ups get a random lower-case id, email domains are lower-cased, and the live site has no single sign-on. It takes an identity provider that sends hand-written organisation names, two of them equal but for case, on a SQLite deployment.)
+- **Root cause:** `_owned` (`aurabackend/uasr/service.py`) and `load_watches` (`aurabackend/uasr/repair_canary.py`) turned `owns_source`, a case-sensitive prefix test, into `column.startswith(...)`. That is `LIKE`, which SQLite compares without regard to the case of ASCII letters. Postgres does not.
+- **Failure scenario:** tenants `acme` and `Acme` exist; a member of `acme` who opens the Healing Queue sees `Acme`'s held repairs and drift events, column names and shim code included. When they approve one, the answer is "404 not found" and the repair is marked approved all the same: `_claim_pending_recovery` commits its UPDATE, which has the same condition, before `_visible` compares in Python. After the next restart the repair runs on `Acme`'s batches.
+- **Fix:** `tenancy.owned_by`, the SQL twin of `owns_source` (`substr(column, 1, n) = prefix`), at both places. Tests: `test_a_tenant_whose_name_differs_only_in_letter_case_is_another_tenant` (pending repairs, repairs of an event, drift events; member and admin), `test_a_refused_decision_leaves_the_repair_of_a_tenant_spelled_in_another_case_waiting` and the watch case in `test_status_view_reads_only_the_callers_tenant_rows`.
+
+## BUG-652: An organisation whose name holds "::" signs in as a part of another tenant
+- **Status:** fixed (PR #850)
+- **Found by:** checking where tenant ids come from while fixing BUG-651, 2026-12-23.
+- **Severity:** low (needs single sign-on with an organisation claim that holds `::`; the live site has no single sign-on)
+- **Root cause:** `map_org` (`aurabackend/shared/oidc.py`) returned the identity provider's claim as it came. Workspaces and UASR sources are named `<tenant>::<name>` and split at the first `::`, so nothing told tenant `bank::emea` from the folder `emea` of tenant `bank`.
+- **Failure scenario:** a provider sends `bank::emea` as the organisation of one customer and `bank` of another. Every UASR source of `bank::emea` belongs to `bank` too: `bank` can list, heal and roll it back, and a saved query or a webhook-started pipeline of `bank::emea` works on `bank`'s files (`tenant_from_workspace_id`).
+- **Fix:** the sign-in is refused, with the reason. The check is on the result, so it covers every claim and an email domain that is an IPv6 literal. Test: `test_an_organisation_whose_name_holds_the_tenant_separator_is_refused`.
+
+## BUG-662: The UASR client's own tests never ran in CI, and one of them never exits
+- **Status:** fixed (PR #852)
+- **Found by:** running the client's tests while finishing PR #842, 2026-12-23: the run was still there after 15 minutes.
+- **Severity:** medium (the package design partners install could break without any check noticing)
+- **Root cause:** no workflow runs `uasr_sdk/tests`. `tests/test_integration_real_service.py` started the service's lifespan, which leaves its database engine open when it stops; the driver's thread is not a daemon, so pytest printed "1 passed" and then waited for ever (the hang `.claude/rules/backend.md` warns about). It also skipped itself when the service could not be imported, so a broken import would have passed.
+- **Failure scenario:** a change to the service's answers breaks the client; every check is green, and the first to notice is a partner.
+- **Fix:** the test creates the tables and closes both databases itself, and skips only when there is no backend folder beside the package. The "Streaming Tests" job runs the client's tests after the UASR ones. Measured: 11 tests, 5 seconds, and the process ends.
+
+## BUG-663: "Add connection" offers three databases that can never hold a table
+- **Status:** fixed (PR #853)
+- **Found by:** calling the Connectors screen's own endpoints on the live site, 2026-12-23.
+- **Severity:** medium (the preselected choice in the form reports success and does nothing)
+- **Root cause:** the form offered every connector the registry calls available, DuckDB first because the list is sorted by name. An embedded database (DuckDB, DuckDB spatial, FAISS) may open only `:memory:` or a file in the caller's own uploads (BUG-232), and since BUG-477 uploads take only .csv, .xlsx, .json and .parquet, so there is never such a file. FAISS was also listed as available without its library: the registry checked that the connector class exists, and the class imports faiss only when it connects. No server image contains faiss.
+- **Failure scenario:** a new user opens "Add connection", leaves "DuckDB" and ":memory:" as they are, saves, and reads "Connected. Found 0 tables." With FAISS the connection is saved and then fails.
+- **Fix:** the form leaves out embedded databases (PostgreSQL, MySQL and BigQuery remain). The registry reports FAISS as available only where faiss is installed, so `POST /connections` refuses it with that reason. Regression tests: `ConnectorsPanel.test.tsx`, `test_connector_registry.py`; both fail on the old code.
+
+## BUG-671: An empty SECRET_KEY passes the production check, and anyone can then sign an admin login
+- **Status:** fixed (PR #854)
+- **Found by:** testing the deployment guide's sentence "boot fails closed without the first four [secrets]", 2026-12-24.
+- **Severity:** critical for an installation whose `.env` has the line as both templates ship it (`SECRET_KEY=`). The live site is not affected: a token signed with the empty key, and one signed with the default, both got 401 there on 2026-12-24.
+- **Root cause:** the validator in `aurabackend/shared/config.py` refused only the literal default `change-me-in-production`. An empty value is a value, so it passed, and PyJWT signs and verifies with an empty key.
+- **Failure scenario:** `cp aurabackend/.env.prod.example .env`, one of the four secrets forgotten, `docker compose up`. Every service starts and reports healthy. `GET /api/v1/files` without a token answers 401; with a token that anyone makes as `jwt.encode({"sub": "x", "role": "admin", "org_id": "<any tenant>"}, "")` it answers 200.
+- **Fix:** production refuses an empty or blank `SECRET_KEY` like the default one, and the error says so. `tests/test_config.py` has both cases; they fail on the code before.
+
+## BUG-668: The documented self-hosted install does not start, and where it does it runs the host's source folder
+- **Status:** fixed (PR #855)
+- **Found by:** running `docs/DEPLOYMENT.md` option A1 word for word on an empty machine (a GitHub runner), 2026-12-24.
+- **Severity:** high for anyone who installs AURA themselves. The live site uses another Compose file.
+- **Root cause:** `docker-compose.prod.yml` was checked by nothing, and had four faults.
+  1. Production needs `AURA_AUDIT_ENABLED` and refuses `http://` browser origins, which are the default. The file set neither, so the gateway, the metadata store, the scheduler and UASR refused their settings. `AURA_CREDENTIAL_ENCRYPTION_KEY`, without which no database connection can be saved, was in neither the file nor its template.
+  2. `volumes: []` in an override removes nothing, because Compose adds the two lists. Every service had the host's `./aurabackend` mounted over its image.
+  3. The upload and webhook volumes sat on `/data/uploads` and `/data/webhooks`, folders the image does not have. Docker makes such a folder for root, and the app is not root.
+  4. The request trail, certificates, receipt keys and streaming output were on no volume (BUG-630, BUG-637).
+- **Failure scenario:** `docker compose up` ends with four services restarting for ever. With the two settings added by hand, uploads fail with "permission denied", and every update deletes the certificates.
+- **Fix:** the file sets what production needs, takes the source mounts away with `!reset` and `!override` (Compose 2.24, already needed since BUG-443), and keeps everything the services write on one volume, `aura-data`, mounted on `/data`, which belongs to the app in the image. `.github/workflows/production-install.yml` boots the documented install, runs the guide's checks, replaces every container and looks for what was made; `tests/test_production_install.py` checks the files without Docker (13 of its 15 first tests fail on the files before). An older install with data in `aura-uploads` or `aura-webhooks` has to copy it into the new volume.
+
+## BUG-669: Two processes that write the request trail break its hash chain and lose records, and UASR writes none
+- **Status:** fixed (PR #855)
+- **Found by:** the trail check of the same trial, 2026-12-24.
+- **Severity:** medium. The trail exists to show tampering, and a chain broken by its own writers cannot. The live gateway has one worker and is alone with its file, so its chain is not affected.
+- **Root cause:** `aurabackend/shared/audit_log.py` kept the hash of the last record in the memory of each process, so a second writer of the same day's file continued from its own last record. And no Compose file gave `uasr_service` an `AURA_AUDIT_DIR`, so UASR tried `/var/log/aura/audit`, which the app may not create, and dropped every record with a line in its log.
+- **Failure scenario:** four processes write 25 records each: 6 are lost and `verify_chain` reports the file as altered. Requests that reach UASR leave no trace at all.
+- **Fix:** each append locks the file and continues from the record that is last at that moment. Both Compose files give UASR the folder on the data volume. The gateway's question for `/uasr/metrics` every five seconds is left out of the trail like the other health and metrics paths: it alone would have added 6.5 MB a day, copied again by every nightly backup. The first version of the fix had a hole, which the review of PR #855 found before it was merged: a writer continued from whatever was last, so records that somebody had removed from the end of the file under a running service no longer showed. A writer now checks first that its own last record is still in its place, and otherwise lets the chain break there. `tests/test_audit_log_several_writers.py` has several writers taking turns and at the same time, a folder that cannot be made, and four ways to tamper with the end of the file.
+
+## BUG-670: On PostgreSQL no account can be registered, because 21 time columns refuse what the code writes
+- **Status:** fixed (PR #855)
+- **Found by:** the first request of the same trial, 2026-12-24: `POST /api/v1/auth/register` answered 500.
+- **Severity:** critical for the documented PostgreSQL install (nobody can sign in). The live site runs on SQLite and is not affected.
+- **Root cause:** the tables in `metadata_store/models.py` and `evolution/models.py` declare plain `DateTime` columns, and the code writes `datetime.now(timezone.utc)`. asyncpg refuses a time with a zone for a column without one ("can't subtract offset-naive and offset-aware datetimes"); SQLite drops the zone in silence, and all tests run on SQLite. BUG-356 fixed this for the scheduler and BUG-463 for UASR, each in its own file.
+- **Failure scenario:** the install starts, and the first person to sign up gets "Internal server error".
+- **Fix:** UASR's column type moved to `metadata_store/db.py` as `NaiveUTCDateTime`, and all four model files use it. Values are stored as before, so there is no migration. `tests/test_postgres_time_columns.py` puts a time with a zone through every time column of every table, as the PostgreSQL driver gets it, so a new table with the old type fails.
+
+## BUG-672: The self-hosted gateway runs four workers, and most questions about a running audit are answered "not found"
+- **Status:** fixed (PR #855)
+- **Found by:** the same trial, 2026-12-24.
+- **Severity:** high for the self-hosted install. The live gateway has one worker.
+- **Root cause:** running audits, streaming pipelines, live progress, collaboration rooms and sign-ins with an outside provider are kept in the gateway's memory. `docker-compose.prod.yml` started it with `--workers 4`, so a request reaches the worker that knows the audit one time in four: in the trial five of five audits ended in "job not found". It also built the gateway from the image without the causal packages, in which double ML and TMLE cannot run, and gave it 512 MB, of which 501 to 512 were in use.
+- **Failure scenario:** a user starts an audit and the progress page says it does not exist.
+- **Fix:** one worker, the causal image and a 2 GB limit, as on the live site. More than one gateway needs that state in Redis or the database first.
+
+## BUG-673: The Helm chart does not start with its default values
+- **Status:** open
+- **Found by:** loading the backend's settings with exactly what the chart gives a pod, 2026-12-24. The chart itself has not been run on a cluster, and no CI job renders it.
+- **Severity:** high for anyone who installs on Kubernetes; nobody is known to.
+- **Root cause:** `deploy/helm/aura/values.yaml` sets `ENVIRONMENT=production` but neither `AURA_AUDIT_ENABLED` nor `CORS_ALLOWED_ORIGINS`, so every backend pod refuses its settings (BUG-668, fault 1). The chart's README creates the secret without `SECRET_KEY`, which production requires. Also read and not run: the gateway has four workers in each of two pods (BUG-672), and the receipt keys, certificates and streaming output are on no volume while the root filesystem is read-only (BUG-630, BUG-637).
+- **Failure scenario:** `helm install` as documented, and all nine backend services restart for ever.
+- **Fix:** pending. The guide and the chart's README say so and name the settings that let the pods start (`audit.enabled=true`, `env.CORS_ALLOWED_ORIGINS`, `SECRET_KEY`). The rest needs a run on a cluster, which GitHub's runners can do with `kind`.
+
+## BUG-676: Through the self-hosted install's web server, every upload over 1 MB fails
+- **Status:** fixed (PR #855)
+- **Found by:** independent review of PR #855, 2026-12-24, by reading `frontend/nginx.conf`.
+- **Severity:** high for the self-hosted install. On the live site `/api` goes past this web server.
+- **Root cause:** `frontend/nginx.conf` passes `/api/` on without `client_max_body_size`, and nginx refuses a body over 1 MB by default. The gateway takes uploads of 25 MB.
+- **Failure scenario:** a user of the install picks a 2 MB CSV file and gets "413 Request Entity Too Large", in nginx's own words.
+- **Fix:** the web server lets 26 MB through, the gateway's own largest limit; `tests/test_production_install.py` compares the two. The install's check on GitHub now goes through the web server, as a browser does, and uploads a file of 23 MB.
+
+## BUG-677: After a half-written line in the request trail, the next record is lost and the one after it looks altered
+- **Status:** fixed (PR #855)
+- **Found by:** independent review of PR #855, 2026-12-24, with an experiment.
+- **Severity:** low. It takes a crash or a full disk in the middle of a write; the trail then loses one more record than it had to, without counting it.
+- **Root cause:** `_AuditWriter.append` in `aurabackend/shared/audit_log.py` wrote the next record straight onto a last line that has no end, so neither can be read. `verify_chain` and the daily tree of hashes also stopped with an error at a line that is JSON but no record.
+- **Failure scenario:** the disk fills up while a record is written. The first record after that is reported as written and is not there, and the check then reports two damaged places instead of one.
+- **Fix:** an unfinished line gets its end before the next record is written, the chain continues from the last record that can be read, and the check names a line that is no record.
+## BUG-678: A failed database connection says only "Connection failed", after a minute or more
+- **Status:** fixed
+- **Found by:** checking the sentences about database connections for BUG-674 on the live site, 2026-12-24: for an address that does not answer the test of a PostgreSQL connection took 60 seconds and that of a MySQL connection 138. `aurabackend/connectors/`, `aurabackend/api_gateway/routers/connections.py`, `aurabackend/api_gateway/routers/queries.py`, `aurabackend/pipeline/engine.py`.
+- **Severity:** medium
+- **Root cause:** `connect()` answers False and drops the driver's error, so nobody above it could say why: a wrong password, a misspelled database, a closed port and a firewall all read "Connection failed". Two routes (tables, profile) did not even look at the answer: tables came back empty with `success: true`. A connection refused before connecting, for example over a certificate that cannot be read, read "Internal server error". Neither driver had a limit for the whole connection: asyncpg's is 60 seconds, aiomysql's ends when the socket opens, so a server that then says nothing held the request for ever. A saved MySQL connection without a port was tried on PostgreSQL's 5432.
+- **Failure scenario:** Somebody connects their database for the first time. Its firewall does not let AURA in. The screen waits two minutes and says "The connection test failed: Connection failed". They cannot tell whether to change the password or to ask their network team, and give up.
+- **Fix:** both drivers stop after 10 seconds, and every place that connects passes on one sentence that names the cause (`aurabackend/connectors/connect_failure.py`): no answer, nothing listens, name not found, login refused, no such database, no right on it, no free connection, encryption required or not offered, certificate not accepted, not a PostgreSQL server. The driver's own text stays in the log, because it can name hosts, users and files; a cause that is not on the list says that the details are there. Tests `aurabackend/tests/test_connect_failure_bug678.py`: servers that answer the real drivers with the messages PostgreSQL and MySQL send, 14 places that connect, and in CI a real PostgreSQL.
+
+## BUG-679: A database connection that asks for encryption can run without it, and nothing says so
+- **Status:** fixed
+- **Found by:** reading the MySQL driver while working on BUG-678, 2026-12-24; proven with a small server that offers no encryption. `aurabackend/connectors/mysql_connector.py`, `aurabackend/pipeline/engine.py`, `aurabackend/api_gateway/routers/queries.py`, `aurabackend/pipeline/streaming/sinks/database_sink.py`.
+- **Severity:** high
+- **Root cause:** BUG-560 passed the TLS settings to both drivers, and two gaps stayed. (1) `aiomysql` treats an `ssl` context as a wish: `if self._ssl_context and self.server_capabilities & CLIENT.SSL`, else it logs in as usual. The server's greeting that carries this flag is not protected, so anyone on the path can take the flag out. (2) Three places open a database without a saved connection and never passed the settings on: a pipeline's database source and sink, the PostgreSQL pool behind `POST /execute/query`, and a stream's PostgreSQL sink. That pool was also shared by host, database, user and password only, so a request that asked for encryption could get an unencrypted pool. And an unknown wish, `ssl: "require"` or `sslmode` in a pipeline, counted as none.
+- **Failure scenario:** A customer saves a MySQL connection with "Use SSL" on. The server has no certificate configured, or somebody sits between the two. The login and every row travel in plain text and the screen says "Connected". A pipeline with `"tls_mode": "verify-full"` in its connection accepts any certificate, or none.
+- **Fix:** the MySQL connector refuses before it sends the login if encryption was asked for and the server offers none. Pipelines, the query pool and the stream sink pass the TLS settings on; the pool's key contains them. A setting that cannot be kept is refused with the values that can (`shared/db_tls.tls_settings`, `effective_tls_mode`). A saved MySQL connection with "Use SSL" on whose server has no encryption worked before and now fails, which is what the switch says. Tests `aurabackend/tests/test_db_tls_never_dropped_bug679.py`: seven ways to open a database against servers that offer no encryption, and note what they are sent; 28 of its 39 tests fail on the old code.
+
+## BUG-680: A stream's connection string can name an internal host behind a public one
+- **Status:** fixed
+- **Found by:** work on BUG-679, 2026-12-24. `aurabackend/pipeline/streaming/sinks/database_sink.py`.
+- **Severity:** high
+- **Root cause:** the sink checked `urlparse(dsn).hostname` and gave the whole string to `asyncpg.connect`. For `postgresql://u:p@8.8.8.8:5432,127.0.0.1:5432/db` the first says `8.8.8.8`, and the driver tries both hosts in turn. The driver also reads names of files on this server from such a string (`passfile`, `sslcert`, `sslkey`).
+- **Failure scenario:** A signed-in user starts a stream with that sink. AURA connects to a PostgreSQL server in its own private network, or shows by its answers which internal ports are open: what BUG-404 closed.
+- **Fix:** the sink opens its connection like every other one, through `shared.connector_policy.open_connector` and `PostgreSQLConnector`, from host, port, database, user and password. A `dsn` is refused with that hint; no screen and no document offers it. This also closes the sink's half of BUG-557. Tests in `aurabackend/tests/test_connector_host_ssrf.py`; the sink is no longer on the list of raw driver connections in `test_connector_door.py`.
+
+## BUG-681: A stream can never write to PostgreSQL
+- **Status:** fixed
+- **Found by:** running the sink against a real PostgreSQL while working on BUG-680, 2026-12-24. `aurabackend/pipeline/streaming/sinks/database_sink.py`.
+- **Severity:** low (no screen offers this sink; DuckDB, the documented one, works)
+- **Root cause:** the table has `TIMESTAMP` columns and the sink passed the window's start and end with a time zone, which asyncpg refuses ("can't subtract offset-naive and offset-aware datetimes"). No test ran the sink against PostgreSQL.
+- **Failure scenario:** The stream starts and creates its table. Every closed window counts as a sink error and the table stays empty.
+- **Fix:** start and end are written in UTC without the zone. Test `test_a_stream_writes_its_closed_windows_and_a_repeat_replaces_them` in `aurabackend/tests/test_pipeline_pg_sink_transaction.py`, which CI runs against a real PostgreSQL.
+## BUG-674: ENTERPRISE.md and ARCHITECTURE.md promise things AURA does not have
+- **Status:** fixed (this PR)
+- **Found by:** following up BUG-648 (the README), 2026-12-24, by checking both files against the code, name by name.
+- **Severity:** medium (public documents that a buyer's reviewer reads; no code was wrong)
+- **Root cause:** both were written for an earlier design and patched by hand since. Nothing compared them with the code.
+- **Failure scenario:** a reviewer reads "0 open Dependabot alerts", an MIT licence, enterprise support, sizes with prices, a three-node database and a table of compliance standards, and finds none of them. An operator sets `AURA_CORS_ORIGINS` as the checklist says; no code reads that name, and production refuses to start.
+- **Fix:** both files are rewritten from the code and are half as long. `ENTERPRISE.md` begins with what is missing. `tests/test_readme_claims.py` fails when a file, a setting, a route or a link in one of the three root documents does not exist, or when a limit in the guide is not the default.
+
+## BUG-682: Without an AI model, a signed certificate says the critic had no objections
+- **Status:** fixed (this PR)
+- **Found by:** the check of ARCHITECTURE.md against the code for BUG-674, 2026-12-24.
+- **Severity:** medium. The critic is one of the checks an audit lists, and the certificate presented it as done.
+- **Root cause:** `aurabackend/agents/specialists/adversarial_critic_agent.py` read the answer as `generate(prompt) or "{}"`. `generate()` returns `None` when no model is set up or none of them gave anything, so that became an empty list of objections, and was stored in the critic cache as well.
+- **Failure scenario:** an install without an AI key runs an audit. The certificate has no "critic skipped" warning, and its page says that there were no objections.
+- **Fix:** no answer is a failed run, which the engine already writes into the certificate (BUG-294). An empty list that an earlier version stored is still replayed until the folder of the critic cache is emptied. `tests/test_critic_timeout.py` runs the real agent with a model that gives nothing.
+
+## BUG-683: The on-premises profile starts with a Google key, and prompts go to Google
+- **Status:** fixed (this PR)
+- **Found by:** the same check, for ENTERPRISE.md.
+- **Severity:** medium. The profile's one promise is that nothing goes to an outside model.
+- **Root cause:** `_enforce_deployment_profile` in `aurabackend/shared/config.py` refuses `GROQ_API_KEY`, `GEMINI_API_KEY` and `OPENAI_API_KEY`. The Gemini provider also accepts `GOOGLE_API_KEY`, and `.env.example` names it.
+- **Failure scenario:** an operator sets `AURA_DEPLOYMENT_PROFILE=onprem` and has `GOOGLE_API_KEY` from an earlier setup in the environment. AURA starts, and chat sends questions and example rows to Google.
+- **Fix:** that name is refused too, and `tests/test_deployment_profiles.py` tries it.
+
+## BUG-684: The address of a webhook is checked when it is saved, not when it is called
+- **Status:** open
+- **Found by:** the same check, for ENTERPRISE.md.
+- **Severity:** low to medium. It takes an account and a domain of one's own, and the caller sees only the status code or the connection error, not the answer.
+- **Root cause:** `aurabackend/api_gateway/routers/webhooks.py` checks the address with `shared/ssrf.py` when a webhook is saved. `_deliver` in `aurabackend/shared/webhook_dispatcher.py` then posts to the name without looking at where it points by then. The webhook sink of a stream checks at the start of the stream only.
+- **Failure scenario:** a user saves `https://hook.example.com`, which points to a public address, and later points the name at an address inside the server's network. The gateway posts there and reports the status code.
+
+## BUG-685: After the certificate key is revoked, a new key does not sign either
+- **Status:** open
+- **Found by:** the same check, for ENTERPRISE.md.
+- **Severity:** low. Revoking is rare, and there is a way around it.
+- **Root cause:** every key gets the same id, `aura-ed25519`, in `aurabackend/counterfactual_service/cryptography.py`, and revoking stores that id in `revoked_kids.json`. A new key has the revoked id from its first day.
+- **Failure scenario:** a key leaks, an admin revokes it and sets a new one. Every later certificate is unsigned until somebody deletes `revoked_kids.json` by hand, and then the leaked key counts as valid again wherever it is still set.
+
+## BUG-687: A pipeline's source query can delete the customer's data
+- **Status:** fixed
+- **Found by:** checking the sentence "AURA lets only SELECT through" for BUG-674, 2026-12-24, with a real PostgreSQL and a real MySQL. `aurabackend/connectors/postgresql_connector.py`, `aurabackend/connectors/mysql_connector.py`, `aurabackend/pipeline/engine.py`.
+- **Severity:** high
+- **Root cause:** the query of a pipeline's database source ran as written, in a session that may write. A plain `DELETE` on PostgreSQL failed only because AURA appends a LIMIT to every query. `WITH gone AS (DELETE FROM orders RETURNING id) SELECT * FROM gone` ran and emptied the table. The MySQL driver takes several statements at once, so `DROP TABLE orders; SELECT 1` dropped the table and `DELETE FROM orders; COMMIT; SELECT 1` emptied it; on a MyISAM table a plain `DELETE` was enough. `POST /execute/query` checks its text first; a pipeline did not. No test had ever used a real MySQL.
+- **Failure scenario:** Somebody pastes a statement from their maintenance scripts as a source, or the pipeline generator writes one. The run says "Source query returned no data" and the table is gone, again at every scheduled run.
+- **Fix:** every query to a connected PostgreSQL runs in a read-only transaction; a MySQL session is read-only from its first statement on, so a COMMIT in the text does not help. The database itself refuses, whatever the text looks like. Its answer now reaches the person who wrote the query: a mistyped column also read only "Pipeline execution failed; the details are in the server log". A database that speaks MySQL's protocol but cannot be set to read-only can no longer be connected, and the message says that. Tests `aurabackend/tests/test_source_query_only_reads_bug687.py` against both servers; the CI lane with a real PostgreSQL now has a real MySQL too.
+
+## BUG-691: UASR cannot watch a customer's table that has an amount or a date
+- **Status:** fixed
+- **Found by:** doing what a first customer would do, with a real PostgreSQL and a real MySQL, 2026-12-24: connect a database and let UASR watch a table. `aurabackend/api_gateway/routers/connections.py`.
+- **Severity:** high (it is the first step of the drop-in package)
+- **Root cause:** `POST /connectors/{type}/ingest` gave the rows to `httpx` as `json=`, and Python's JSON writer knows numbers, texts, lists and NULL only. Of 14 PostgreSQL column types, 8 ended in "Internal server error": numeric, date, timestamp, timestamptz, uuid, bytea, interval, inet. The tests of this route read whole numbers and floats from DuckDB.
+- **Failure scenario:** somebody points AURA at their `orders` table. Every attempt answers HTTP 500, and nothing says that it is the column `amount`.
+- **Fix:** one place turns what a database driver hands over into what JSON can carry (`aurabackend/shared/db_values.py`); an amount goes as a number, so that UASR can check it for a unit fault. Test `test_uasr_watches_a_real_table` in `aurabackend/tests/test_real_database_tables_bug691.py`: both servers, 15 and 12 column types, UASR's own app; two clean loads stay quiet, amounts times 100 are reported.
+
+## BUG-692: "Sync to chat" fails for some tables and changes values in others
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/connections.py`.
+- **Severity:** high (wrong numbers without a message)
+- **Root cause:** the copy went through pandas. A column of whole numbers with one NULL in it became floating point, which is exact only up to 2^53, so a long id was stored as another number. A UUID failed the copy. A number with more than 38 digits, and a duration (`TIME` in MySQL, `interval` in PostgreSQL), read back as different numbers. An empty table was written as a file without columns, which chat's DuckDB cannot open. If the database refused the query, the message said only that it "may have failed".
+- **Failure scenario:** a customer copies a table with 64-bit ids and asks chat for one order by its id: it is not found, because the copy holds a neighbouring number.
+- **Fix:** each column is written with the type its values have, and as text where no type holds them exactly. An empty table keeps its columns. A refusal is passed on in the database's words. Test `test_a_copied_table_keeps_every_value` and its neighbours, against both servers.
+
+## BUG-693: Tables with capitals, spaces or dashes in their name, or outside the schema "public", cannot be used
+- **Status:** fixed; for BigQuery not tried against a real project
+- **Found by:** the same work, 2026-12-24. `aurabackend/connectors/`, `aurabackend/api_gateway/routers/connections.py`, `aurabackend/pipeline/engine.py`.
+- **Severity:** high
+- **Root cause:** profile, sync and ingest refused every name outside letters, digits, `_` and `.`, and put the rest into the SQL without quotes: PostgreSQL looked up `Orders` as `orders`, and `SELECT * FROM user` answered with the name of the login instead of the table's rows. A pipeline quoted the name, but always in PostgreSQL's style, which is a text to MySQL: a MySQL pipeline that names a table never worked. BigQuery needs project and dataset in front and got the bare name. PostgreSQL's list of tables looked in `public` only, DuckDB's in `main` only.
+- **Failure scenario:** a customer keeps their tables in the schema `sales`. AURA connects and says "No tables found on this connection".
+- **Fix:** every connector says how SQL writes the name of a table that it lists (`table_reference`). PostgreSQL lists every table, view, materialized view and foreign table this login may read, with the schema in front where the plain name does not reach it; DuckDB lists all schemas. A name that is not there is refused with the name. The row limit no longer takes `--` inside a MySQL name for a comment. Tests `test_a_table_may_have_any_name` and `test_a_table_outside_the_public_schema`.
+
+## BUG-694: One cell that JSON cannot write fails the whole answer
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/queries.py`, `aurabackend/api_gateway/routers/connections.py`, `aurabackend/agents/specialists/execution_agent.py`, `aurabackend/connectors/main.py`.
+- **Severity:** medium
+- **Root cause:** BUG-491 repaired this for dashboards only. A result with NaN or infinity, or with binary data that is not UTF-8, was built, and then the web framework failed while writing it, outside every error handler of the route.
+- **Failure scenario:** somebody uploads a CSV with the text `nan` in a number column, which DuckDB reads as "not a number". Every query that returns this row answers "Internal Server Error".
+- **Fix:** queries, table profiles, chat and the connectors service use the same function as BUG-691: such a number is shown as empty, binary data as `0x…`, a duration as `-01:00:00`. Tests `aurabackend/tests/test_db_values_bug691.py`.
+
+## BUG-695: A pipeline fails on lists of UUIDs, amounts or dates, and on very long numbers
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/engine.py`.
+- **Severity:** medium
+- **Root cause:** a list is loaded as JSON text, written by a function that knows neither UUIDs nor amounts nor dates. A number with more than 38 digits got a type that DuckDB does not have. Both errors ended the run.
+- **Failure scenario:** a pipeline that names a table with a column `uuid[]` as its source can never run, whether it uses that column or not.
+- **Fix:** the same functions as BUG-691 and BUG-692. Test `test_a_pipeline_reads_lists_and_very_long_numbers`.
+
+## BUG-696: The screen offers the first 50 tables of a connection and hides why something failed
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `frontend/src/workbench/panels/ConnectorsPanel.tsx`, `frontend/src/services/api.ts`.
+- **Severity:** medium
+- **Root cause:** `GET /connections/{id}/schema` reads the columns of 50 tables at most, and the screen took the names from there. Its error handlers dropped the server's sentence.
+- **Failure scenario:** a customer's database has 120 tables in alphabetical order. `orders` is not on the list, and nothing says that the list is cut.
+- **Fix:** the answer has the names of all tables and the screen shows them; a failed list or copy shows the reason. Tests `connectionSchema.test.ts`, `ConnectorsPanel.test.tsx`.
+
+## BUG-697: Two tables can share one copy, and chat answers from the wrong one
+- **Status:** fixed; two connections with the same name that were saved before still share their copies (the live site had none on 2026-12-24)
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/connections.py`, `aurabackend/shared/data_utils.py`.
+- **Severity:** high (an answer from another table's rows, without a message)
+- **Root cause:** a copy is called `<connection>__<table>.parquet`, and every character outside `A-Z a-z 0-9 _ . -` became `_`: "Order Items" and "Order_Items" were one file, and all names without a Latin letter were `x`. Two connections may have had the same name. On the server `Orders` and `orders` are two files, but DuckDB compares table names without capitals, so the second one loaded replaced the first.
+- **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
+- **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.

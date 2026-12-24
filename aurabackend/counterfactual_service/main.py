@@ -19,7 +19,7 @@ import pathlib
 import re
 import uuid
 from concurrent.futures import BrokenExecutor
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 import pandas as pd
 from fastapi import Depends, HTTPException
@@ -55,7 +55,7 @@ from shared.exceptions import ForbiddenError
 from shared.service_factory import create_service
 
 from . import cryptography, pdf_renderer, persistence, signing
-from .audit_worker import discard_audit_pool, get_audit_pool, run_audit_subprocess
+from .audit_worker import discard_audit_pool, get_audit_pool, run_audit_subprocess, run_demo_subprocess
 from .demo_scenarios import get_scenario, list_scenarios
 from .engine import dowhy_available, econml_available, run_job
 from .renderers import render
@@ -87,11 +87,10 @@ _DEMO_METHODS = ["double_ml", "tmle", "iv"]
 _demo_last_good: Dict[str, Dict[str, Any]] = {}  # scenario_id → artifact dict
 _prewarm_tasks: set = set()
 
-# Demo artifacts are pre-computed by a separate one-shot process
-# (`python -m counterfactual_service.warm_demos`) and persisted here, so the
-# gateway — which mounts this service IN-PROCESS — can serve the instant /demo
-# path by LOADING the JSON at startup rather than running a GIL-bound dowhy
-# audit that would starve its event loop. See warm_demos.py.
+# Optional: `python -m counterfactual_service.warm_demos` computes every demo
+# ahead of time and persists it here; the gateway loads the JSON at startup, so
+# even a scenario's first visitor gets it at once. Without it, that first visitor's
+# run is live and its result is kept for the next one (BUG-645).
 _DEMO_ARTIFACT_DIR = pathlib.Path(
     os.getenv("AURA_DEMO_ARTIFACT_DIR", "data/demo_artifacts")
 )
@@ -112,17 +111,17 @@ def load_persisted_demo_artifacts() -> int:
     """Load pre-computed demo artifacts from disk into the in-memory cache.
 
     Instant + CPU-free — safe to call from the gateway's startup. Returns the
-    number of scenarios loaded. Missing dir / files is fine (returns 0): the
-    deploy just hasn't run warm_demos yet.
+    number of scenarios loaded. Missing dir / files is fine (returns 0): each
+    scenario is then computed when it is first asked for.
 
     Boundary check (enterprise trust): a persisted artifact signed with a key
     the running process no longer holds renders "✓ SIGNED" on the certificate
     page yet fails ``/verify`` — a silent trust contradiction. Rather than
     serve that, re-verify each *signed* artifact against the CURRENT key here
-    and refuse to cache any that don't verify. The demo endpoint then returns
-    an honest 503 ("run warm_demos") instead of a signed-but-unverifiable
-    certificate. Uses the same strip_for_hashing/verify path as verify_artifact
-    so the check can't drift from the real verification."""
+    and refuse to cache any that don't verify. The demo endpoint then computes the
+    scenario again instead of serving a signed-but-unverifiable certificate. Uses
+    the same strip_for_hashing/verify path as verify_artifact so the check can't
+    drift from the real verification."""
     n = 0
     skipped = 0
     if not _DEMO_ARTIFACT_DIR.exists():
@@ -164,7 +163,7 @@ def load_persisted_demo_artifacts() -> int:
         logger.info("loaded %d pre-computed demo artifact(s) from %s", n, _DEMO_ARTIFACT_DIR)
     if skipped:
         logger.error(
-            "%d demo artifact(s) skipped (signature mismatch) — those scenarios will 503 until re-warmed",
+            "%d demo artifact(s) skipped (signature mismatch) — computed again when first asked for",
             skipped,
         )
     return n
@@ -269,15 +268,23 @@ async def _run_async(job_id: str, query: CounterfactualQuery) -> None:
         )
 
 
-async def _run_demo_async(job_id: str, scenario_id: str, query: CounterfactualQuery) -> None:
-    """Demo job worker: runs all 7 estimators; on failure serves the last
-    good artifact (degraded) so the demo never shows a broken state."""
+async def _in_audit_process(fn: Callable[[Any], Dict[str, Any]], arg: Any) -> Dict[str, Any]:
+    """Run ``fn(arg)`` in the audit process pool, so the GIL-bound fan-out never
+    holds up the event loop this service shares with the whole gateway."""
+    pool = get_audit_pool()
+    try:
+        return await asyncio.get_running_loop().run_in_executor(pool, fn, arg)
+    except BrokenExecutor:
+        discard_audit_pool(pool)
+        raise
+
+
+async def _run_demo_async(job_id: str, scenario_id: str) -> None:
+    """Demo job worker. The result is kept for the next visitor; on failure the last
+    good one is served (degraded) so the demo never shows a broken state."""
     _jobs[job_id]["state"] = "running"
     try:
-        df = await _resolve_dataset(query.dataset.source_id, _jobs[job_id].get("tenant"))
-        artifact = await run_job(query, df=df, methods=_DEMO_METHODS, tenant=_jobs[job_id].get("tenant"))
-        artifact.rendered = render(artifact, query.audience)
-        art_dict = artifact.model_dump(mode="json")
+        art_dict = await _in_audit_process(run_demo_subprocess, scenario_id)
         _demo_last_good[scenario_id] = art_dict
         _jobs[job_id].update(state="succeeded", artifact=art_dict)
     except Exception as exc:
@@ -422,15 +429,21 @@ async def run_demo(scenario_id: str, fresh: bool = False,
                    user: Dict[str, Any] = Depends(require_user)) -> Dict[str, Any]:
     """Run the pre-loaded compliance audit. Poll GET /counterfactual/jobs/{id}.
 
-    Fast path: once a scenario is pre-warmed, return its sealed artifact as an
-    already-complete job (instant, deterministic). ``fresh=true`` forces a live
-    run for the "watch it compute" progress view.
+    Fast path: once a scenario has a result (pre-warmed, or an earlier run's),
+    return that sealed artifact as an already-complete job (instant,
+    deterministic). ``fresh=true`` forces a live run for the "watch it compute"
+    progress view.
+
+    BUG-645: a scenario with no result yet used to be refused (503, "run
+    warm_demos"), and no deployment ever ran warm_demos, so every example on the
+    front page failed. It runs live instead, in the process pool that audits a
+    caller's own file.
 
     Authenticated like every other job producer: the poll endpoint it hands the
     caller off to is tenant-scoped, so an anonymous demo job would be one nobody
     could then read. The UI reaches this behind a login already."""
     try:
-        scenario = get_scenario(scenario_id)
+        get_scenario(scenario_id)
     except KeyError:
         raise HTTPException(404, f"unknown demo scenario: {scenario_id!r}")
 
@@ -441,27 +454,9 @@ async def run_demo(scenario_id: str, fresh: bool = False,
         _jobs[job_id].update(state="succeeded", artifact=cached)
         return {"job_id": job_id, "scenario_id": scenario_id, "degraded": False, "cached": True}
 
-    if not fresh:
-        # No pre-warmed artifact and the caller didn't explicitly opt into a
-        # live run. Refuse rather than launch a GIL-bound dowhy audit in-
-        # request: in the gateway's in-process mount that would starve the
-        # event loop and freeze every other request. Pre-warm out-of-process.
-        raise HTTPException(
-            503,
-            f"demo scenario {scenario_id!r} is not pre-warmed. Run "
-            f"`python -m counterfactual_service.warm_demos`, or retry with "
-            f"?fresh=true to run a live audit (only safe when this service "
-            f"runs as its own process).",
-        )
-
     _refuse_when_engine_busy()
-    df = scenario.build_dataset()
-    query = scenario.query()
-    register_dataset(query.dataset.source_id, df)
     job_id = _new_job("demo", tenant)
-    _jobs[job_id]["_task"] = asyncio.create_task(
-        _run_demo_async(job_id, scenario_id, query)
-    )
+    _jobs[job_id]["_task"] = asyncio.create_task(_run_demo_async(job_id, scenario_id))
     return {"job_id": job_id, "scenario_id": scenario_id, "degraded": False, "cached": False}
 
 
@@ -566,14 +561,8 @@ async def _append_review_to_ledger(*, tenant_id: str, audit_cert_hash: str,
 
 async def _run_audit_job_async(job_id: str, payload: Dict[str, Any]) -> None:
     _jobs[job_id]["state"] = "running"
-    loop = asyncio.get_event_loop()
     try:
-        pool = get_audit_pool()
-        try:
-            result = await loop.run_in_executor(pool, run_audit_subprocess, payload)
-        except BrokenExecutor:
-            discard_audit_pool(pool)
-            raise
+        result = await _in_audit_process(run_audit_subprocess, payload)
         # BUG-299: the ledger append comes first. The job used to be marked succeeded
         # before it, so a poller could read a success that a failed append then
         # flipped to failed.

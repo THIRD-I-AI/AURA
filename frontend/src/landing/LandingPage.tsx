@@ -4,52 +4,89 @@ import { auditApi } from '@/audit/auditApi';
 import type { Scenario } from '@/audit/types';
 import { useAuth } from '@/auth/AuthContext';
 import { ThemeToggle } from '@/ui/ThemeToggle';
+import { BatchesFragment } from './BatchesFragment';
 import { COMPAS } from './compasResult';
-import { SealFragment } from './SealFragment';
+import examples from './examples.json';
 import { useDocumentScroll } from './useDocumentScroll';
 import './landing.css';
 
+// Every claim on this page is one the live site keeps, and every example is a recorded
+// run, never a mock-up (BUG-646). The rule is in frontend/CLAUDE.md, and
+// aurabackend/tests/test_public_page_examples.py replays the examples.
+
 const COMPAS_ID = 'compas_recidivism';
 
-/** What each shipped scenario audits, and whether its data is real. Keyed by
+/** What each shipped scenario tests, and whether its data is real. Keyed by
  *  scenario id so the table stays honest when the API adds or drops one. */
-const SCENARIO_FACTS: Record<string, { data: string; question: string }> = {
-  compas_recidivism: { data: 'Real ProPublica records', question: 'Race and two-year reoffending' },
-  fair_lending: { data: 'Synthetic, known effect', question: 'A high-risk flag and loan approval' },
-  healthcare_prior_auth: { data: 'Synthetic, known effect', question: 'A non-urgent flag and prior-auth approval' },
-  hiring_fairness: { data: 'Synthetic, known effect', question: 'A low-fit screen and advancing' },
-  insurance_underwriting: { data: 'Synthetic, known effect', question: 'A high-risk tier and claim approval' },
+const SCENARIO_FACTS: Record<string, { area: string; data: string; question: string }> = {
+  compas_recidivism: { area: 'Criminal justice', data: 'Real ProPublica records', question: 'Race and two-year reoffending' },
+  fair_lending: { area: 'Lending', data: 'Made up, known effect', question: 'A high-risk flag and loan approval' },
+  healthcare_prior_auth: { area: 'Healthcare', data: 'Made up, known effect', question: 'A non-urgent flag and treatment approval' },
+  hiring_fairness: { area: 'Hiring', data: 'Made up, known effect', question: 'A low-fit flag and reaching the next round' },
+  insurance_underwriting: { area: 'Insurance', data: 'Made up, known effect', question: 'A high-risk tier and claim approval' },
 };
 
-const STEPS = [
-  { lead: 'Name the decision first.', line: 'Pick the outcome, the attribute it must not depend on, and what may explain it.' },
-  { lead: 'Then estimate it two ways.', line: 'Double machine learning and TMLE adjust for the stated causes; four checks try to break the result.' },
-  { lead: 'The verdict gets a seal.', line: 'The result is signed with ED25519 and stored at its own address, replayable byte for byte.' },
+const JOBS = [
+  {
+    lead: 'Answer a question.',
+    line: 'Upload a CSV, Excel, JSON or Parquet file and ask in plain words. You get the answer, its table and the SQL behind them, with a chart where one fits. Where it can, a second calculation checks the numbers.',
+  },
+  {
+    lead: 'Load a new batch.',
+    line: 'A pipeline compares each batch with that source’s own history before your steps run. It repairs what the batch proves. Rows it can’t load go to a table of their own, each with the reason.',
+  },
+  {
+    lead: 'Test a cause.',
+    line: 'Name an outcome, what may have caused it and what else could explain it. Two methods estimate the effect and four checks try to break it. The result is an audit certificate, signed so that anyone can check nobody changed it.',
+  },
 ];
 
 const METHODS: { kind: string; names: string[] }[] = [
-  { kind: 'Estimators', names: ['Double machine learning', 'Targeted maximum likelihood', 'Forest doubly robust', 'Instrumental variables', 'Propensity score matching', 'Inverse propensity weighting', 'Linear regression'] },
-  { kind: 'Checks', names: ['Placebo treatment', 'Random common cause', 'Data subset', 'E-value sensitivity'] },
-  { kind: 'Sealing', names: ['ED25519 signatures', 'SHA-256 content address', 'Merkle ledger, RFC 6962', 'Byte-identical replay'] },
+  { kind: 'Repairs, when the batch proves them', names: ['A renamed column', 'Numbers sent as text', 'A new column, kept as it is'] },
+  { kind: 'Flags, or holds for you', names: ['Repeated ids', 'More empty cells than usual', 'Text where a number belongs', 'A missing column', 'Values far from their history', 'Amounts in another unit'] },
+  { kind: 'Estimates of a cause', names: ['Double machine learning', 'Targeted maximum likelihood', 'Instrumental variables, if you name one', 'Four more through the API'] },
+  { kind: 'Checks that try to break it', names: ['Placebo treatment', 'Random common cause', 'Data subset', 'E-value sensitivity'] },
 ];
 
-function StageState({ step }: { step: number }) {
-  if (step === 0) {
+function JobExample({ job }: { job: number }) {
+  if (job === 0) {
+    const { text, sql, rows } = examples.question;
     return (
-      <dl className="stage__form">
-        <dt>Outcome</dt><dd><code>two_year_recid</code></dd>
-        <dt>Must not depend on</dt><dd><code>african_american</code></dd>
-        <dt>May explain it</dt><dd><code>priors_count</code>, <code>age</code></dd>
-        <dt>Records</dt><dd>{COMPAS.records}</dd>
-      </dl>
+      <>
+        <p className="stage__title">{text}</p>
+        <table className="stage__table">
+          <thead><tr><th scope="col">Product</th><th scope="col">Average order</th></tr></thead>
+          <tbody>
+            {rows.map((r) => <tr key={r.product}><td>{r.product}</td><td className="num">${r.average.toFixed(2)}</td></tr>)}
+          </tbody>
+        </table>
+        <pre className="stage__sql"><code>{sql}</code></pre>
+        <p className="stage__note">A second calculation gave the same numbers.</p>
+      </>
     );
   }
-  if (step === 1) {
+  if (job === 1) {
+    const batch = examples.batches[1];
     return (
+      <>
+        <p className="stage__title">The second batch above</p>
+        <dl className="stage__facts">
+          <dt>Read</dt><dd>{batch.sent} rows</dd>
+          <dt>Repaired</dt><dd><code>order_total</code> back to <code>amount</code>, <code>qty</code> from text to numbers</dd>
+          <dt>Held</dt><dd>{batch.held} rows, because a <code>qty</code> such as <code>N/A</code> is not a number</dd>
+          <dt>Loaded</dt><dd>{batch.loaded} rows</dd>
+        </dl>
+      </>
+    );
+  }
+  return (
+    <>
+      <p className="stage__title">Does race change who reoffends within two years?</p>
       <table className="stage__table">
-        <caption className="sr-only">Estimates in percentage points</caption>
-        <thead><tr><th scope="col">Estimator</th><th scope="col">Effect</th><th scope="col">Interval</th></tr></thead>
+        <caption>{COMPAS.records} real court records, effect in percentage points</caption>
+        <thead><tr><th scope="col">Estimate</th><th scope="col">Effect</th><th scope="col">95% interval</th></tr></thead>
         <tbody>
+          <tr><td>Raw gap, unadjusted</td><td className="num">{COMPAS.rawGap}</td><td className="num">—</td></tr>
           {COMPAS.estimates.map((e) => (
             <tr key={e.method}><td>{e.method}</td><td className="num">{e.point}</td><td className="num">{e.ci}</td></tr>
           ))}
@@ -58,14 +95,8 @@ function StageState({ step }: { step: number }) {
           ))}
         </tbody>
       </table>
-    );
-  }
-  return (
-    <div className="stage__cert">
-      <p className="stage__verdict">{COMPAS.verdict}</p>
-      <p className="stage__addr"><code>/certificate/aefd338662be…a94551c0b</code></p>
-      <p className="stage__signed">Signed ED25519 · replayable</p>
-    </div>
+      <p className="stage__note">{COMPAS.verdict}</p>
+    </>
   );
 }
 
@@ -99,12 +130,11 @@ export function LandingPage() {
   const [scenarioError, setScenarioError] = useState(false);
   const [launching, setLaunching] = useState<string | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
-  const [rowSealed, setRowSealed] = useState(false);
-  const [step, setStep] = useState(0);
+  const [job, setJob] = useState(0);
   const [email, setEmail] = useState('');
   const [verifyHash, setVerifyHash] = useState('');
   const [fingerprint, setFingerprint] = useState<string | null>(null);
-  const stepRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const jobRefs = useRef<(HTMLDivElement | null)[]>([]);
 
   useDocumentScroll();
   useReveal();
@@ -123,10 +153,10 @@ export function LandingPage() {
     if (typeof IntersectionObserver === 'undefined') return;
     const io = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        if (e.isIntersecting) setStep(Number((e.target as HTMLElement).dataset.step));
+        if (e.isIntersecting) setJob(Number((e.target as HTMLElement).dataset.job));
       }
     }, { rootMargin: '-45% 0px -45% 0px' });
-    stepRefs.current.forEach((el) => el && io.observe(el));
+    jobRefs.current.forEach((el) => el && io.observe(el));
     return () => io.disconnect();
   }, []);
 
@@ -144,10 +174,10 @@ export function LandingPage() {
       const message = e instanceof Error ? e.message : String(e);
       // BUG-255: a failed run names its own cause and keeps the list on screen.
       setRunError(/^HTTP 401/.test(message)
-        ? 'Sign in to run an audit.'
+        ? 'Sign in to run an example.'
         : /^HTTP 429/.test(message)
-          ? 'Too many audits are running. Try again in a moment.'
-          : 'The audit could not be started. Try again.');
+          ? 'Too many examples are running. Try again in a moment.'
+          : 'The example could not be started. Try again.');
       setLaunching(null);
     }
   };
@@ -174,116 +204,65 @@ export function LandingPage() {
           <Link to="/" className="landing__mark" aria-label="AURA home">AURA</Link>
           <div className="hero__copy">
             <h1 className="hero__title lines">
-              <span className="line"><span data-line>Causal audits</span></span>{' '}
-              <span className="line"><span data-line>anyone can verify</span></span>
+              <span className="line"><span data-line>Data work</span></span>{' '}
+              <span className="line"><span data-line>you can check</span></span>
             </h1>
             <p className="hero__lead" data-arrive>
-              AURA tests whether a protected attribute caused a lending, hiring, insurance,
-              healthcare or sentencing decision, then seals the answer in a signed certificate.
+              Ask questions about a file in plain words. Have each new batch checked before it
+              loads. Test whether one thing caused another. You see the query, the repair or the method
+              that AURA used.
             </p>
             <div className="hero__actions" data-arrive>
-              <button type="button" className="btn btn--accent" onClick={() => run(COMPAS_ID)} disabled={launching !== null}>
-                {launching === COMPAS_ID ? 'Starting…' : 'Run the COMPAS audit'}
-              </button>
-              <a className="link" href="#how">How it works</a>
+              {user
+                ? <Link className="btn btn--accent" to="/workbench">Open workspace</Link>
+                : <Link className="btn btn--accent" to="/signup">Create an account</Link>}
+              <a className="link" href="#jobs">See what it does</a>
             </div>
-            {runError && <p role="alert" data-testid="scenario-run-error" className="landing__error">{runError}</p>}
           </div>
         </div>
         <div className="hero__right">
           <nav className="hero__nav" aria-label="Account">
             <ThemeToggle />
-            {user ? (
-              <Link className="link" to="/workbench">Open workspace</Link>
-            ) : (
-              <Link className="link" to="/login">Sign in</Link>
-            )}
+            {!user && <Link className="link" to="/login">Sign in</Link>}
           </nav>
-          <SealFragment />
+          <BatchesFragment />
         </div>
       </header>
 
       <main id="main">
-        {/* ── Showcase: one audit row, three states ──────────────── */}
-        <section className="showcase landing__grid" aria-labelledby="showcase-h">
-          <h2 id="showcase-h" className="section-title showcase__title" data-reveal>From records to a seal</h2>
-          <p className="showcase__state" data-reveal>Arrives</p>
-          <div data-ui className="row row--queued" data-reveal>
-            <span className="row__name">COMPAS recidivism</span>
-            <span className="row__detail">{COMPAS.records} records · queued 09:41</span>
-            <span className="row__badge">Queued</span>
-          </div>
-          <p className="showcase__state" data-reveal>Estimated</p>
-          <div data-ui className={`row ${rowSealed ? 'row--sealed' : 'row--estimated'}`} data-reveal>
-            <span className="row__name">COMPAS recidivism</span>
-            <span className="row__detail">Adjusted effect +2.4 pts · interval −3.0 to +7.8</span>
-            {rowSealed ? (
-              <span className="row__badge row__badge--ok">Sealed</span>
-            ) : (
-              <button type="button" className="row__action" onClick={() => setRowSealed(true)}>Seal result</button>
-            )}
-          </div>
-          <p className="showcase__state" data-reveal>Sealed</p>
-          <div data-ui className="row row--sealed" data-reveal>
-            <span className="row__name">COMPAS recidivism</span>
-            <span className="row__detail">Signed ED25519 · <code>aefd3386…a94551c0b</code></span>
-            <span className="row__badge row__badge--ok">Verified</span>
-          </div>
-        </section>
-
-        {/* ── How it works: pinned fragment ──────────────────────── */}
-        <section id="how" className="how landing__grid" aria-labelledby="how-h">
+        {/* ── Three jobs: pinned example ─────────────────────────── */}
+        <section id="jobs" className="how landing__grid" aria-labelledby="jobs-h">
           <div className="how__steps">
-            <h2 id="how-h" className="section-title">How an audit runs</h2>
-            {STEPS.map((s, i) => (
+            <h2 id="jobs-h" className="section-title">Three jobs, one place</h2>
+            {JOBS.map((j, i) => (
               <div
-                key={s.lead}
-                ref={(el) => { stepRefs.current[i] = el; }}
-                data-step={i}
-                className={`how__step ${step === i ? 'is-active' : ''}`}
+                key={j.lead}
+                ref={(el) => { jobRefs.current[i] = el; }}
+                data-job={i}
+                className={`how__step ${job === i ? 'is-active' : ''}`}
               >
-                <p className="how__lead">{s.lead}</p>
-                <p className="how__line">{s.line}</p>
-                {/* Phones: no pinned stage over the text; each statement shows its state. */}
-                <div data-ui className="stage how__inline" aria-hidden="true"><StageState step={i} /></div>
+                <h3 className="how__lead">{j.lead}</h3>
+                <p className="how__line">{j.line}</p>
+                {i === 0 && (
+                  <p className="how__line">
+                    <a className="link link--shown" href="/landing/orders.csv" download>Get the file</a> behind this example and ask it yourself.
+                  </p>
+                )}
+                {/* Phones: no pinned stage over the text; each job shows its own example. */}
+                <div data-ui className="stage how__inline" aria-hidden="true"><JobExample job={i} /></div>
               </div>
             ))}
           </div>
           <div className="how__stage">
             <div data-ui className="stage" aria-live="polite">
-              <StageState step={step} />
+              <JobExample job={job} />
             </div>
           </div>
         </section>
 
-        <div className="band" aria-label="Where these decisions are made">
-          <figure className="band__main" data-reveal>
-            <img
-              src="/landing/courtroom-u-s-courthouse-and-post-office.jpg"
-              width={1920}
-              height={1304}
-              alt="A wood-panelled federal courtroom with the bench under a painted mural"
-              loading="lazy"
-              decoding="async"
-            />
-            <figcaption>Sentencing. Courtroom, U.S. Courthouse, Pittsburgh.</figcaption>
-          </figure>
-          <figure className="band__side" data-reveal>
-            <img
-              src="/landing/arbacoochee-fire-insurance-map.jpg"
-              width={1353}
-              height={799}
-              alt="A hand-drawn 1922 fire insurance map of Main Street, Arbacoochee, marking each building's risk"
-              loading="lazy"
-              decoding="async"
-            />
-            <figcaption>Underwriting, by hand. Fire insurance map, Arbacoochee, Alabama, 1922.</figcaption>
-          </figure>
-        </div>
-
-        {/* ── Proof: methods you can look up ─────────────────────── */}
+        {/* ── What it repairs, flags and tests ───────────────────── */}
         <section className="proof landing__grid" aria-labelledby="proof-h">
-          <h2 id="proof-h" className="section-title proof__title" data-reveal>Methods you can look up</h2>
+          <h2 id="proof-h" className="section-title proof__title" data-reveal>What it repairs, flags and tests</h2>
           <div className="proof__cols" data-reveal>
             {METHODS.map((m) => (
               <ul key={m.kind} className="proof__col">
@@ -294,10 +273,10 @@ export function LandingPage() {
           </div>
         </section>
 
-        {/* ── List: the five scenarios ───────────────────────────── */}
+        {/* ── List: the five examples ────────────────────────────── */}
         <section className="scenarios landing__grid" aria-labelledby="scen-h">
           <h2 id="scen-h" className="scenarios__title" data-reveal>
-            <span className="scenarios__indent">Five decisions,</span> ready to audit
+            <span className="scenarios__indent">Five tests of a cause,</span> ready to run
           </h2>
           <figure className="scenarios__photo" data-reveal>
             <img
@@ -311,15 +290,16 @@ export function LandingPage() {
             <figcaption>Broward County, Florida, where the COMPAS records were collected.</figcaption>
           </figure>
           <div className="scenarios__table" data-reveal>
+            {runError && <p role="alert" data-testid="scenario-run-error" className="landing__error">{runError}</p>}
             {scenarioError && (
               <p className="landing__error" data-testid="scenarios-error">
-                The scenario list did not load. <button type="button" className="link" onClick={loadScenarios}>Try again</button>
+                The list did not load. <button type="button" className="link link--shown" onClick={loadScenarios}>Try again</button>
               </p>
             )}
-            {!scenarios && !scenarioError && <p className="scenarios__loading" data-testid="scenarios-loading">Loading the scenarios…</p>}
+            {!scenarios && !scenarioError && <p className="scenarios__loading" data-testid="scenarios-loading">Loading the examples…</p>}
             {scenarios && (
               <table>
-                <caption className="sr-only">Audit scenarios</caption>
+                <caption className="sr-only">Example tests</caption>
                 <thead>
                   <tr><th scope="col">Area</th><th scope="col">Question</th><th scope="col">Data</th><th scope="col"><span className="sr-only">Run</span></th></tr>
                 </thead>
@@ -328,12 +308,12 @@ export function LandingPage() {
                     const facts = SCENARIO_FACTS[s.id];
                     return (
                       <tr key={s.id} data-testid={`scenario-row-${s.id}`}>
-                        <td className="scenarios__kind">{s.vertical.charAt(0).toUpperCase() + s.vertical.slice(1)}</td>
+                        <td className="scenarios__kind">{facts?.area ?? s.vertical}</td>
                         <td>{facts?.question ?? s.title}</td>
                         <td className="scenarios__data">{facts?.data ?? ''}</td>
                         <td className="scenarios__run">
                           <button type="button" className="link" onClick={() => run(s.id)} disabled={launching !== null}
-                            aria-label={`Run the ${s.title} audit`}>
+                            aria-label={`Run the ${s.title} example`}>
                             {launching === s.id ? 'Starting…' : 'Run →'}
                           </button>
                         </td>
@@ -344,17 +324,17 @@ export function LandingPage() {
               </table>
             )}
             <p className="scenarios__more">
-              Have your own data? <Link className="link" to="/audit/new">Audit an uploaded file</Link>
+              Have a file of your own? <Link className="link link--shown" to="/audit/new">Test a cause in it</Link>
             </p>
           </div>
         </section>
 
         {/* ── CTA: a sentence with a blank ───────────────────────── */}
         <section className="cta" aria-labelledby="cta-h">
-          <h2 id="cta-h" className="section-title">Start auditing</h2>
+          <h2 id="cta-h" className="section-title">Start with a file you have</h2>
           <form className="cta__form" onSubmit={startSignup}>
             <p className="cta__sentence">
-              Audit your first decision as{' '}
+              Open a workspace for{' '}
               <label className="sr-only" htmlFor="cta-email">Work email</label>
               <input
                 id="cta-email"
@@ -367,15 +347,15 @@ export function LandingPage() {
               />{' '}
               <button type="submit" className="cta__go">today</button>
             </p>
-            <p className="cta__note">Creates your workspace. The first certificate takes about a minute.</p>
+            <p className="cta__note">We ask for a name, an email and a password.</p>
           </form>
-          <div data-ui className="cta__receipt" aria-label="What you receive">
-            <p className="cta__receipt-title">Certificate</p>
+          <div data-ui className="cta__facts" role="group" aria-labelledby="ai-h">
+            <h3 id="ai-h" className="cta__facts-title">What an outside AI model sees</h3>
             <dl>
-              <dt>Decision</dt><dd>{email ? `Audited by ${email}` : 'Yours'}</dd>
-              <dt>Verdict</dt><dd>Stated in one sentence</dd>
-              <dt>Signature</dt><dd>ED25519, checkable by anyone</dd>
-              <dt>Address</dt><dd><code>/certificate/&lt;its hash&gt;</code></dd>
+              <dt>Chat and pipeline drafts</dt><dd>Your request, the column names, a few sample rows and, in chat, part of the result.</dd>
+              <dt>A file with no header row</dt><dd>A few of its rows, to name the columns.</dd>
+              <dt>Checks and repairs</dt><dd>Nothing. They use rules and statistics.</dd>
+              <dt>Tests of a cause</dt><dd>The finished figures and the column names, not your rows.</dd>
             </dl>
           </div>
         </section>
@@ -384,19 +364,19 @@ export function LandingPage() {
       {/* ── Footer of tiles ──────────────────────────────────────── */}
       <footer className="tiles">
         <div className="tile tile--statement">
-          <p>Every verdict AURA issues carries its own signature.</p>
+          <p>Ask a question, load a batch, test a cause.</p>
           <p className="tile__small">© 2026 AURA</p>
         </div>
         <nav className="tile tile--nav" aria-label="Footer">
           <ul>
-            <li><button type="button" className="link" onClick={() => run(COMPAS_ID)}>Run the COMPAS audit</button></li>
-            <li><Link className="link" to="/audit/new">Audit your own data</Link></li>
-            <li><Link className="link" to="/login">Sign in</Link></li>
             <li><Link className="link" to="/signup">Create an account</Link></li>
+            <li><Link className="link" to="/login">Sign in</Link></li>
+            <li><button type="button" className="link" onClick={() => run(COMPAS_ID)}>Run the COMPAS example</button></li>
+            <li><Link className="link" to="/audit/new">Test a cause in your own file</Link></li>
           </ul>
         </nav>
         <div className="tile tile--key">
-          <p>Signing key</p>
+          <p>Key that signs certificates</p>
           <p className="tile__key" data-testid="key-fingerprint">{fingerprint ? <code>{fingerprint}</code> : 'Unavailable right now'}</p>
           <p className="tile__small">SHA-256 of the live ED25519 public key</p>
         </div>
@@ -406,14 +386,12 @@ export function LandingPage() {
           <button type="submit" className="link">Check →</button>
         </form>
         <div className="tile tile--word" aria-hidden="true">AURA</div>
-        <button type="button" className="tile tile--accent" onClick={() => run(COMPAS_ID)}>
-          <span>Start with COMPAS</span>
+        <Link className="tile tile--accent" to={user ? '/workbench' : '/signup'}>
+          <span>{user ? 'Open workspace' : 'Create an account'}</span>
           <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true"><path d="M10 38 38 10M16 10h22v22" fill="none" stroke="currentColor" strokeWidth="4" /></svg>
-        </button>
+        </Link>
         <p className="tile tile--credits"><span className="tile__credits-text">
-          Photographs: “Courtroom, U.S. Courthouse and Post Office, Pittsburgh” by Carol M. Highsmith, public domain;
-          “Arbacoochee fire insurance map” by the Alabama Inspection and Rating Bureau, public domain;
-          “Ft. Lauderdale, FL, Courthouse, Broward County” by Georgia Guercio,{' '}
+          Photograph: “Ft. Lauderdale, FL, Courthouse, Broward County” by Georgia Guercio,{' '}
           <a className="link" href="https://creativecommons.org/licenses/by-sa/3.0/" rel="license noreferrer" target="_blank">CC BY-SA 3.0</a>, via Wikimedia Commons.
         </span></p>
       </footer>
