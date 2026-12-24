@@ -7,6 +7,8 @@ import connectors.main as connectors_main
 
 
 class _Connector:
+    connect_error = "Nothing accepts connections at this address and port."
+
     def __init__(self, connects: bool):
         self.connects = connects
         self.disconnected = False
@@ -33,6 +35,7 @@ def _post(monkeypatch, connector):
 def test_a_failed_connection_is_a_502(monkeypatch):
     r = _post(monkeypatch, _Connector(connects=False))
     assert r.status_code == 502, r.text
+    assert _Connector.connect_error in r.json()["detail"]
 
 
 def test_a_failed_statement_is_an_error_and_the_connection_is_released(monkeypatch):

@@ -5928,6 +5928,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
 
+## BUG-678: A failed database connection says only "Connection failed", after a minute or more
+- **Status:** fixed
+- **Found by:** checking the sentences about database connections for BUG-674 on the live site, 2026-12-24: for an address that does not answer the test of a PostgreSQL connection took 60 seconds and that of a MySQL connection 138. `aurabackend/connectors/`, `aurabackend/api_gateway/routers/connections.py`, `aurabackend/api_gateway/routers/queries.py`, `aurabackend/pipeline/engine.py`.
+- **Severity:** medium
+- **Root cause:** `connect()` answers False and drops the driver's error, so nobody above it could say why: a wrong password, a misspelled database, a closed port and a firewall all read "Connection failed". Two routes (tables, profile) did not even look at the answer: tables came back empty with `success: true`. A connection refused before connecting, for example over a certificate that cannot be read, read "Internal server error". Neither driver had a limit for the whole connection: asyncpg's is 60 seconds, aiomysql's ends when the socket opens, so a server that then says nothing held the request for ever. A saved MySQL connection without a port was tried on PostgreSQL's 5432.
+- **Failure scenario:** Somebody connects their database for the first time. Its firewall does not let AURA in. The screen waits two minutes and says "The connection test failed: Connection failed". They cannot tell whether to change the password or to ask their network team, and give up.
+- **Fix:** both drivers stop after 10 seconds, and every place that connects passes on one sentence that names the cause (`aurabackend/connectors/connect_failure.py`): no answer, nothing listens, name not found, login refused, no such database, no right on it, no free connection, encryption required or not offered, certificate not accepted, not a PostgreSQL server. The driver's own text stays in the log, because it can name hosts, users and files; a cause that is not on the list says that the details are there. Tests `aurabackend/tests/test_connect_failure_bug678.py`: servers that answer the real drivers with the messages PostgreSQL and MySQL send, 14 places that connect, and in CI a real PostgreSQL.
+
 ## BUG-679: A database connection that asks for encryption can run without it, and nothing says so
 - **Status:** fixed
 - **Found by:** reading the MySQL driver while working on BUG-678, 2026-12-24; proven with a small server that offers no encryption. `aurabackend/connectors/mysql_connector.py`, `aurabackend/pipeline/engine.py`, `aurabackend/api_gateway/routers/queries.py`, `aurabackend/pipeline/streaming/sinks/database_sink.py`.

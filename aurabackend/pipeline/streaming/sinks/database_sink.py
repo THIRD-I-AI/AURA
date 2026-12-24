@@ -15,6 +15,7 @@ from pipeline.streaming.models import WindowState
 from pipeline.streaming.sinks.base import BaseSink
 from shared.connector_policy import open_connector
 from shared.db_tls import tls_settings
+from shared.exceptions import DatabaseError
 from shared.sql_identifiers import quote_identifier
 
 logger = logging.getLogger("aura.streaming.sink.database")
@@ -104,7 +105,7 @@ class DatabaseSink(BaseSink):
                 **tls_settings(self.config),
             ), files_root=None, build=PostgreSQLConnector)
             if not await connector.connect():
-                raise ConnectionError("database sink: cannot connect to PostgreSQL")
+                raise DatabaseError(f"database sink: cannot connect to PostgreSQL. {connector.connect_error}")
             self._conn = connector.pool
             await self._conn.execute(
                 _PG_CREATE_TABLE.format(table=self._quoted_table)

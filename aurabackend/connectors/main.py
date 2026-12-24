@@ -131,7 +131,7 @@ async def test_connector(request: ConnectorTestRequest):
             return ConnectorTestResponse(
                 success=False,
                 message="Failed to connect",
-                error="Connection test failed",
+                error=connector.connect_error,
             )
 
     except HTTPException:
@@ -161,7 +161,8 @@ async def list_tables(request: TableListRequest):
         connector = await _open_connector(connector_type, connector_config)
 
         # List tables
-        await connector.connect()
+        if not await connector.connect():
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=connector.connect_error)
         tables = await connector.list_tables()
         await connector.disconnect()
 
@@ -325,7 +326,8 @@ async def introspect_database(request: IntrospectRequest):
         connector = await _open_connector(connector_type, connector_config)
 
         # Connect and discover schema
-        await connector.connect()
+        if not await connector.connect():
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=connector.connect_error)
         tables = await connector.list_tables()
 
         schema_info: List[Dict[str, Any]] = []
@@ -443,7 +445,7 @@ async def execute_query(connection_id: str, request: QueryRequest):
         if not await connector.connect():
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Could not connect to the database for this connection",
+                detail=f"Could not connect to the database for this connection. {connector.connect_error}",
             )
         try:
             if "raise_errors" in inspect.signature(connector.execute_query).parameters:
