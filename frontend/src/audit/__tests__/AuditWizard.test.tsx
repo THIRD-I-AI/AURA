@@ -58,6 +58,16 @@ describe('AuditWizard (audit your own data)', () => {
     await waitFor(() => expect(screen.getByTestId('wizard-run')).toBeEnabled());
   });
 
+  // BUG-646: the page said "nothing is shared until you run the audit" and uploaded the file at once.
+  it('says that the file is uploaded as soon as it is picked, which is what happens', async () => {
+    const upload = vi.spyOn(auditApi, 'uploadDataset').mockResolvedValue({ filename: 'loans.csv' });
+    const user = userEvent.setup();
+    render(<MemoryRouter><AuditWizard /></MemoryRouter>);
+    expect(screen.getByTestId('wizard-step-upload')).toHaveTextContent('uploaded to your workspace as soon as you pick it');
+    await user.upload(screen.getByTestId('wizard-file-input'), csvFile());
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+  });
+
   it('the Next button renders through the shared ui-kit Button, not the legacy one', async () => {
     vi.spyOn(auditApi, 'uploadDataset').mockResolvedValue({ filename: 'loans.csv' });
     const user = userEvent.setup();

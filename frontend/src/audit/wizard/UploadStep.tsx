@@ -19,7 +19,7 @@ export function UploadStep({ file, columns, previewRows, types, uploading, error
   return (
     <div data-testid="wizard-step-upload">
       <h3>1 · Upload your dataset</h3>
-      <p className="text-text-tertiary text-sm">A CSV with one row per decision. We parse it in your browser instantly; nothing is shared until you run the audit.</p>
+      <p className="text-text-tertiary text-sm">A CSV with one row per decision. It is uploaded to your workspace as soon as you pick it.</p>
       {/* The native input stays in the DOM (hidden) so programmatic
           uploads — and the existing wizard tests — keep working. */}
       <input

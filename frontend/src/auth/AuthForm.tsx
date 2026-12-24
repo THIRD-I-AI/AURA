@@ -86,10 +86,12 @@ export function AuthForm({ mode }: { mode: Mode }) {
       </header>
       <section className="auth__intro">
         <h2 className="auth__lead">
-          {isSignup ? 'Run your first audit on real data.' : 'Your audits are where you left them.'}
+          {isSignup ? 'Start with a file you have.' : 'Pick up where you left off.'}
         </h2>
         <p className="auth__line">
-          Every result is sealed with an ED25519 signature, so anyone can check it without an account.
+          {isSignup
+            ? 'Ask it a question, check each new batch of it, or test whether one thing caused another.'
+            : 'Your files, pipelines and results are in your workspace.'}
         </p>
         {!isSignup && (
           <form className="auth__verify" onSubmit={verify}>
@@ -114,7 +116,7 @@ export function AuthForm({ mode }: { mode: Mode }) {
             {isSignup ? 'Create your account' : 'Welcome back'}
           </h1>
           <p className="auth-form__sub">
-            {isSignup ? 'Check your data in under a minute.' : 'Sign in to your workspace.'}
+            {isSignup ? 'Then upload a file and ask your first question.' : 'Sign in to your workspace.'}
           </p>
 
           <form onSubmit={onSubmit}>

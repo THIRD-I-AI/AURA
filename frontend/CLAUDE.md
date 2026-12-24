@@ -29,6 +29,14 @@ shadcn/ui + Tailwind v4. This is non-negotiable — do not hand-roll inline
   mono ONLY for hashes, code and numbers. Long pages call `useDocumentScroll()`
   because the app shell fixes `html/body/#root` at `overflow: hidden`.
 - **The Workbench** keeps the dense terminal-authority rules below.
+- **Public pages say only what is true on the live site** (BUG-646). AURA is one
+  suite for the analyst's, the engineer's and the scientist's work; audits are one
+  part of it. Every example is a recorded run in `src/landing/examples.json` or
+  `compasResult.ts`, never a mock-up, and `tests/test_public_page_examples.py`
+  replays both on the real code. Do not promise database connections or schedules
+  (those services do not run on the live server), automatic repair of a change of
+  unit, or signatures on anything but certificates and heal receipts. A line about
+  privacy names what is sent, where and when; check it against the code that sends.
 
 ## Rules
 
