@@ -272,17 +272,19 @@ class AuraSettings(BaseSettings):
     @field_validator("secret_key", mode="after")
     @classmethod
     def _warn_default_secret(cls, v, info):
-        if v == "change-me-in-production":
+        # BUG-671: the .env templates ship this line empty, and a token signed with
+        # the empty key was accepted: anyone could sign in as an admin of any tenant.
+        if v.strip() in ("", "change-me-in-production"):
             env = info.data.get("environment", "development")
             if _is_production_env(env):
                 raise ValueError(
                     "SECRET_KEY must be set in production. "
-                    "The default 'change-me-in-production' value is not allowed. "
+                    "An empty value or the default 'change-me-in-production' is not allowed. "
                     "Set the SECRET_KEY environment variable to a secure random string."
                 )
             import warnings
             warnings.warn(
-                "SECRET_KEY is still the default value. "
+                "SECRET_KEY is empty or still the default value. "
                 "Set SECRET_KEY in your .env for production use.",
                 stacklevel=2,
             )
