@@ -361,6 +361,7 @@ jobs:
           AURA_EVAL_GATE_COLUMNS: "75"
           AURA_AUDIT_ENABLED: "false"
         run: |
+          [ -n "$GROQ_API_KEY$GEMINI_API_KEY" ] || echo "::warning title=No real AI tested::The repository has no secret GROQ_API_KEY or GEMINI_API_KEY, so every test of this job is skipped."
           python -m pytest tests/test_e2e_eval_gate_real.py -v --tb=short
 
   # ── SDK codegen sync (regenerate + git-diff) ────────────────────────────
