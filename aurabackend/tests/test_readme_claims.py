@@ -52,7 +52,7 @@ _LOOK_IN = [_REPO / folder for folder in ("", "aurabackend", "frontend/src", "do
 @pytest.fixture(scope="module")
 def source_code() -> str:
     skip = {"node_modules", "tests", ".venv", "dist"}
-    kinds = {".py", ".ts", ".tsx", ".yml", ".yaml", ".example"}
+    kinds = {".py", ".ts", ".tsx", ".yml", ".yaml", ".sh", ".example"}
     return "\n".join(
         path.read_text(encoding="utf-8", errors="replace")
         for top in ("aurabackend", "frontend/src", "deploy", "uasr_sdk") for path in (_REPO / top).rglob("*")
@@ -73,7 +73,8 @@ def test_files_settings_and_routes_a_root_document_names_exist(doc, source_code,
     files = set(re.findall(r"`([\w./-]+(?:\.(?:py|md|yml|yaml|ts|tsx|sh|ps1|html|json)|/))`", text))
     missing = [f for f in files if not f.startswith((".", "/"))
                and not any((base / f).exists() for base in _LOOK_IN)
-               and not ("/" not in f and any(_REPO.glob(f"*/**/{f}")))]
+               and not ("/" not in f and any(_REPO.glob(f"*/**/{f}")))
+               and f'"{f}"' not in source_code]  # a file that AURA writes while it runs
 
     settings = set(re.findall(r"\b(?:AURA|UASR)_[A-Z0-9_]*[A-Z0-9]\b(?!\.md)", text))
     missing += [s for s in settings if not re.search(rf"\b{s}\b", source_code)]
