@@ -109,11 +109,17 @@ def deployment(client: UASRClient) -> None:
 @click.option("--file", "-f", "path", required=True, help="CSV/JSON of baseline rows ('-' for stdin JSON).")
 @click.pass_obj
 def baseline(client: UASRClient, source_id: str, path: str) -> None:
-    """Register the reference baseline for SOURCE_ID from a file."""
+    """Register the reference baseline for SOURCE_ID from a file.
+
+    It replaces the baseline the source has, and ends the approvals given for that one.
+    """
     rows = _load_rows(path)
     res = _run(lambda: client.register_baseline(source_id, rows))
     click.echo(f"registered baseline for '{res.source_id}': "
                f"{res.row_count} rows, {len(res.columns)} cols, ref={res.reference_version}")
+    if res.approvals_ended:
+        click.secho(f"{res.approvals_ended} approval(s) given for the old baseline ended: the next batch that needs the "
+                    "repair is held and proposed again", fg="yellow")
 
 
 @cli.command()
@@ -201,6 +207,8 @@ def proposals(client: UASRClient, status: str, source: str, limit: int) -> None:
         by = f" by={p['decided_by']}" if p.get("decided_by") else ""
         click.echo(f"{p['id']:<16} {p['source_id']:<24} {what:<22} {p['status']:<9} "
                    f"seen={p['times_seen']} held={p['rows_held']}{by}")
+        if p.get("warning"):
+            click.secho(f"  {p['warning']}", fg="yellow")
 
 
 @cli.command("approve-proposal")
@@ -213,7 +221,8 @@ def proposals(client: UASRClient, status: str, source: str, limit: int) -> None:
 def approve_proposal(client: UASRClient, proposal_id: str, approver: str, note: str, expires_in_days: int) -> None:
     """Approve a proposed repair for its source.
 
-    From the next batch on it is applied whenever that batch still proves it, until the approval lapses.
+    From the next batch on it is applied whenever that batch still proves it, until the approval lapses or the source
+    gets another baseline.
     """
     _echo_json(_run(lambda: client.approve_proposal(
         proposal_id, approver=approver, note=note, expires_in_days=expires_in_days)))

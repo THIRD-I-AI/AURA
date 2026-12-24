@@ -250,8 +250,9 @@ describe('PipelinesPanel degraded runs (ADR-002 phase 2b)', () => {
 // lets UASR rewrite the column on every later batch and is ledger-logged, so (as for a
 // recovery, BUG-143) the first click only arms it and a second, explicit click commits.
 describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
-  const APPROVED = 'Approved for 90 days. The next run applies it.';
-  const VOUCH = 'Confirm that this feed is in plain integer units and one currency. The approval lasts 90 days.';
+  const APPROVED = 'Approved for 90 days. Later runs apply it when their data still proves it.';
+  const ALL_OF_THEM = 'A source\'s rows stay held until every repair proposed for it is approved.';
+  const VOUCH = 'Confirm that this feed changed only its unit, not its currency. The approval lasts 90 days.';
 
   const proposal = (id: string, extra: Record<string, unknown> = {}) => ({
     type: 'rescale', column: 'amount', proof: { factor: 100 }, proposal_id: id,
@@ -325,14 +326,16 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
 
     expect(approveMock()).toHaveBeenCalledExactlyOnceWith('ab12cd34', 90);
     expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
-    // Approving one proposal leaves the other waiting.
+    // Approving one proposal leaves the other waiting, and the rows held.
     expect(screen.getByTestId('approve-proposal-ef56ab78')).toBeEnabled();
+    expect(notice).toHaveTextContent(ALL_OF_THEM);
   });
 
   it('arms on the first click and sends nothing until Confirm approve', async () => {
     approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
     await showRunWithHeal(onePending());
     const notice = await screen.findByTestId('heal-notice');
+    expect(notice).not.toHaveTextContent(ALL_OF_THEM); // there is only this one
 
     arm('ab12cd34');
 
@@ -426,8 +429,8 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
   });
 
   it.each([
-    [409, 'already decided on this repair, or their decision is still being recorded'],
-    [503, 'could not be recorded, so it is not in force'],
+    [409, 'not in force: someone else decided on this repair, or its source got a new baseline'],
+    [503, 'could not be confirmed yet. Run the pipeline again in a minute'],
     [500, 'Could not approve the repair'],
   ])('explains a %i, keeps the button, and does not claim an approval', async (status, wording) => {
     approveMock().mockRejectedValue(httpError(status));
@@ -444,6 +447,18 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
     expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
     expect(screen.queryByTestId('confirm-approve-proposal-ab12cd34')).not.toBeInTheDocument();
     expect(screen.queryByText(APPROVED)).not.toBeInTheDocument();
+  });
+
+  it('does not claim an approval that a new baseline ended while it was made', async () => {
+    approveMock().mockResolvedValue({ status: 'expired', proposal: { approval_ended: 'new_baseline' } });
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+
+    approve('ab12cd34');
+
+    expect(await within(notice).findByRole('alert')).toHaveTextContent('not in force');
+    expect(within(notice).queryByText(APPROVED)).not.toBeInTheDocument();
+    expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
   });
 
   it('gives the generic message when the failure carries no HTTP status', async () => {
@@ -534,36 +549,24 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
     expect(within(notice).queryByRole('button')).not.toBeInTheDocument();
   });
 
-  it('offers an approval that lapsed again, and says it lapsed', async () => {
-    // UASR puts a lapsed approval back to pending when a batch needs it.
+  it.each([
+    ['lapsed', 'An earlier approval lapsed.'],
+    ['new_baseline', 'An earlier approval was for a baseline that has since been replaced.'],
+  ])('offers a repair whose approval ended again, and says why it ended (%s)', async (approval_ended, why) => {
     approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
     await showRunWithHeal(healFor([source('orders', [
-      proposal('aaaa1111'),
-      proposal('eeee5555', { column: 'tax', decided_by: 'sam', decided_at: '2026-06-03T10:00:00', expires_at: '2026-09-01T10:00:00' }),
+      // An approval that waits for the audit ledger has an expiry too, but has not ended.
+      proposal('aaaa1111', { decided_by: 'sam', expires_at: '2026-09-01T10:00:00', approval_ended: null }),
+      proposal('eeee5555', { column: 'tax', decided_by: 'sam', expires_at: '2026-09-01T10:00:00', approval_ended }),
     ])], { proposals: 2 }));
 
     const notice = await screen.findByTestId('heal-notice');
-    expect(notice.textContent?.match(/An earlier approval lapsed\./g)).toHaveLength(1);
-    expect(notice).toHaveTextContent('Column tax changed units by a factor of 100: restoring it is proposed, not applied. An earlier approval lapsed.');
+    expect(notice.textContent?.match(/An earlier approval/g)).toHaveLength(1);
+    expect(notice).toHaveTextContent(`Column tax changed units by a factor of 100: restoring it is proposed, not applied. ${why}`);
 
     approve('eeee5555');
     await waitFor(() => expect(notice).toHaveTextContent(APPROVED));
     expect(approveMock()).toHaveBeenCalledExactlyOnceWith('eeee5555', 90);
-  });
-
-  it('does not call an approval that is still being recorded lapsed', async () => {
-    // Its expiry is already on the proposal, a quarter ahead. UASR's times are UTC without a zone: an hour from
-    // now must not read as the past in a zone east of Greenwich.
-    const inAnHour = new Date(Date.now() + 3_600_000).toISOString().slice(0, 19);
-    const anHourAgo = new Date(Date.now() - 3_600_000).toISOString().slice(0, 19);
-    await showRunWithHeal(healFor([source('orders', [
-      proposal('aaaa1111', { decided_by: 'sam', expires_at: inAnHour }),
-      proposal('bbbb2222', { column: 'tax', decided_by: 'sam', expires_at: anHourAgo }),
-    ])], { proposals: 2 }));
-
-    const notice = await screen.findByTestId('heal-notice');
-    expect(notice).toHaveTextContent('Column tax changed units by a factor of 100: restoring it is proposed, not applied. An earlier approval lapsed.');
-    expect(notice.textContent?.match(/An earlier approval lapsed\./g)).toHaveLength(1);
   });
 
   it('passes on what UASR says to check before approving', async () => {
@@ -598,7 +601,7 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
     expect(within(notice).getByRole('group', { name: 'Confirm approval of the repair for column amount' })).toHaveTextContent(VOUCH);
     const other = within(notice).getByRole('group', { name: 'Confirm approval of the repair for column sku' });
     expect(other).toHaveTextContent('Confirm that this repair is right for this feed. The approval lasts 90 days.');
-    expect(other).not.toHaveTextContent('integer');
+    expect(other).not.toHaveTextContent('unit');
   });
 
   it('still says so when a pending proposal has no id to approve it by', async () => {
@@ -610,6 +613,7 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
     const notice = await screen.findByTestId('heal-notice');
     expect(within(notice).getAllByRole('button')).toHaveLength(1);
     expect(notice).toHaveTextContent('1 repair is proposed, not applied, and needs a person\'s decision.');
+    expect(notice).toHaveTextContent(ALL_OF_THEM);
   });
 
   it('never leaves the notice empty when proposals are counted but none can be listed', async () => {

@@ -173,7 +173,7 @@ class SourceHealSummary(BaseModel):
     repairs: List[Dict[str, Any]] = Field(default_factory=list)
     alerts: List[Dict[str, Any]] = Field(default_factory=list)
     # Not in ``repairs``: a proposal is a fix UASR supports but cannot prove (a unit change in
-    # whole units), so it changed no row and the batch's rows were quarantined instead.
+    # integer cents), so it changed no row and the batch's rows were quarantined instead.
     # One entry per proposal, as UASR last reported it during the run.
     proposed_repairs: List[Dict[str, Any]] = Field(default_factory=list)
 

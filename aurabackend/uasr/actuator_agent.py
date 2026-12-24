@@ -511,7 +511,7 @@ _MIN_FINGERPRINT_VALUES = 20    # fewer values cannot tell two columns apart
 _SCALE_INSIDE = 0.999           # ADR-002: >= 99.9% of values back inside the baseline range
 _SCALE_POWERS = tuple(n for n in range(-9, 10) if n != 0)
 _SCALE_NEIGHBOURS = (0.5, 0.8, 1.25, 2.0)  # factors a proven power of ten must beat
-_WHOLE_UNITS_MEAN_Z = 3.0  # BUG-622: standard errors a whole-unit batch's mean may be from the baseline's
+_RATE_MEAN_Z = 3.0  # BUG-622: standard errors the mean of a batch a rate explains too may be from the baseline's
 # The baseline's range is the min/max of a finite sample, so clean values land past it
 # (about 2n/(n0+1) of n values -- more than 0.1% for any batch of real size): widen it
 # by half its span on each side. A wrong power of ten still lands far outside, and the
@@ -874,9 +874,9 @@ def restore_scaled(
     35.7 * 100 is 3570.0000000000005, so the float check above refused a tenth to a third of
     the cent values of a two-decimal column and one refusal voids the column. With the
     precision known (``decimals``), a value that scales back exactly in decimal
-    arithmetic (``_restore_scaled_decimal``) is restored too. Whole units carry no
-    evidence of the factor, so a batch that needs that route is held to a stricter
-    scale proof (``prove_scale``, ``_in_whole_units``).
+    arithmetic (``_restore_scaled_decimal``) is restored too. Such values may carry no
+    evidence of the factor, and a batch of them is held to a stricter scale proof
+    (``prove_scale``, ``_rate_not_excluded``).
     """
     restored = _restore_scaled(value, power)
     if restored is None and decimals is not None:
@@ -949,25 +949,56 @@ def in_baseline_range(value: float, dist: ColumnDistribution) -> bool:
     return bounds is not None and bounds[0] <= value <= bounds[1]
 
 
-def _in_whole_units(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
-    """Whether the batch is the column in a smaller unit, written to no finer a precision than the column (BUG-622).
+def reads_better_as_sent(sent: float, restored: float, dist: ColumnDistribution) -> bool:
+    """Whether a value of a rescaled column may still be in the old unit (BUG-659): as sent it lies in the range the
+    baseline itself spans (``_baseline_range`` without its margin for values not seen yet), restored it does not, and as
+    sent it is the nearer of the two in size to what the column usually holds. A column that starts at 0 spans every
+    value sent in a much larger unit, so the range alone does not say that one is ordinary."""
+    edges = DriftDetector._baseline_edges(dist.histogram)
+    usual = math.hypot(dist.mean, dist.std)
+    return (edges[0] <= sent <= edges[-1] and not edges[0] <= restored <= edges[-1]
+            and abs(math.log(abs(sent) / usual)) <= abs(math.log(abs(restored) / usual)))
 
-    Integer cents of a two-decimal amount carry no digit the amount does not: every whole number restores to a valid
-    amount whatever the factor behind it, so "every value restores exactly" proves nothing about them, and a
-    conversion by an exchange rate rounded to whole units gives whole numbers just the same. That holds while the
-    power is no more than the column's decimals, and the batch is written to no more places than a restored amount
-    would be recorded to once scaled: cents of a two-decimal amount (power 2), tenths of a one-decimal height
-    (power 1), a whole float such as 8555.0 (how a float64 column writes cents) or a float column whose cents happen to
-    multiply out exactly, which is the same data as the integers. A float product such as 1998.9999999999998 is
-    different: only the true factor restores it. Past the column's precision (a one-decimal height sent x1000) a
-    restored value must be a multiple of 10**(power - decimals), which a rate rounded to whole units misses, so the
-    exact restore is evidence there.
+
+def _rate_not_excluded(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
+    """Whether a conversion by a rate near 10**power, rounded the way these values are, could have given this batch too:
+    then "every value restores exactly" proves nothing about the factor, and a person has to say which it was.
+
+    Two things exclude a rate, both only in a column recorded to a fixed precision:
+
+    * The digits a float multiplication leaves: only the true factor restores 1998.9999999999998. They speak for the
+      batch only if multiplying explains every value: 35.7 * 100 is 3570.0000000000005, so a 3570 was not made that
+      way, and one noisy row says nothing about the rows beside it.
+    * Zeros a rate would not leave: a one-decimal height sent x1000 ends in 00, which a rate rounded to whole units
+      misses 99 times in 100. Round numbers are the exception (BUG-658): 94,000 at 9.8 divides by ten to 92,120, a whole
+      number in a column of thousands. So the restored values must also be as round as the column's are.
+
+    Everything else leaves no trace of the factor. Integer cents of a two-decimal amount (BUG-622): every whole number
+    restores to a valid amount. Salaries sent in whole thousands (BUG-635): every 92 restores to 92,000. A column that
+    carries a float's full digits (BUG-661): every value does.
     """
-    if dist.decimals is None or not 0 < power <= dist.decimals:
-        return False
+    if dist.decimals is None:
+        return True
+    if power > dist.decimals:
+        return dist.round_shares is None or _less_round(values, power, dist)  # None: a baseline an older version stored
     allowed = dist.decimals - power
     # a whole float (8555.0) has no places; _decimal_places counts its ".0"
-    return all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values)
+    return (all(float(v).is_integer() or DriftDetector._decimal_places(v) <= allowed for v in values)
+            or any(_restore_scaled(v, power) is None for v in values))
+
+
+def _less_round(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
+    """Whether the values restored by 10**power are less often round than the baseline's (``round_shares``), at 1 in
+    1,000: the probability of so few multiples of a step is at most exp(-n KL(share here, share there)) (Chernoff)."""
+    units = np.abs(np.rint(np.asarray([float(v) for v in values]) / 10.0 ** power * 10.0 ** dist.decimals))
+    units = units[units > 0]
+    for step, there in (dist.round_shares or {}).items():
+        here = float((units % step == 0).mean())
+        if here < there:
+            kl = (here * math.log(here / there) if here else 0.0) + (1 - here) * math.log((1 - here) / (1 - there))
+            if len(units) * kl > math.log(1000):
+                return True
+    return False
 
 
 def prove_scale(
@@ -981,9 +1012,9 @@ def prove_scale(
     (``_SCALE_NEIGHBOURS``) fits either. Otherwise ``(None, {"reason": ...})``.
 
     ``approved`` holds the factors (as ``repr(float)``, the signature's param) a person approved for this
-    column (ADR-002 phase 2c). A batch in whole units is held to a mean test that guesses whether the factor is a
-    unit change or an exchange rate near it (``_WHOLE_UNITS_MEAN_Z``); a person has answered that, so the test
-    is waived for an approved factor and the ordinary proof still decides. The proof then says ``approved``.
+    column (ADR-002 phase 2c). A batch that a rate near the factor explains too (``_rate_not_excluded``) is held to a
+    mean test that guesses which of the two it was (``_RATE_MEAN_Z``); a person has answered that, so the test is
+    waived for an approved factor and the ordinary proof still decides. The proof then says ``approved``.
     ``lapsed`` holds the factors whose approval ended with nobody having decided since. The test is waived for them
     too, but the proof does not say ``approved``: the repair is proposed, so that a person is asked again instead of
     the batch being held in silence.
@@ -1007,28 +1038,26 @@ def prove_scale(
             else f"more than one factor fits ({[10.0 ** n for n in passing]}), so the scale is ambiguous"
         )}
     n = passing[0]
-    # BUG-622: values that restore only in decimal arithmetic (whole cents of a two-decimal amount) are
-    # whole numbers, and a conversion by an exchange rate followed by rounding to whole units gives
-    # whole numbers just the same (USD dollars to EUR cents at 0.8 are 80 times the dollars). Their digits
-    # say nothing about the factor, so the batch's distribution alone must pin it, and it must do so
+    # BUG-622: when the digits say nothing about the factor (USD dollars to EUR cents at 0.8 are 80 times the
+    # dollars, and whole numbers like the USD cents), the batch's distribution alone must pin it, and it must do so
     # beyond the noise of one sample: a neighbouring factor the mean and the histogram still accept is
     # not ruled out by a standard deviation that happens to differ (a heavy tail's does, often), and the
     # chosen factor must hold the mean tightly: a true unit change is within 3 standard errors 99.7% of the time.
-    whole_units = _in_whole_units(values, n, dist)
+    rate_not_excluded = _rate_not_excluded(values, n, dist)
     # "No other factor does": a batch that also fits at 0.8x or 1.25x the factor does
     # not pin the factor down -- a x7 or x12 fault would pass as x10 (ADR-002).
-    near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m, spread=not whole_units)[1]]
+    near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m, spread=not rate_not_excluded)[1]]
     if near:
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits, but so do {[10.0 ** n * m for m in near]}; "
             "the values do not pin the scale down")}
     param = repr(10.0 ** n)
-    z = _mean_z(list(nums / 10.0 ** n), dist) if whole_units else 0.0
-    if z > _WHOLE_UNITS_MEAN_Z and param not in approved and param not in lapsed:
+    z = _mean_z(list(nums / 10.0 ** n), dist) if rate_not_excluded else 0.0
+    if z > _RATE_MEAN_Z and param not in approved and param not in lapsed:
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits only loosely (the batch's mean is {z:.1f} standard errors from the "
-            "baseline's) and the values arrive as whole units, which a conversion rate near that factor "
-            "would also produce; the values do not pin the scale down")}
+            "baseline's), and a conversion rate near it would give values like these too; "
+            "the values do not pin the scale down")}
     return n, {
         "rule": "unit_scale",
         "factor": 10.0 ** n,
@@ -1038,6 +1067,7 @@ def prove_scale(
         # The mean test an approval waives is not forgotten: how far this batch's mean sits from the baseline's is
         # on the proof, so a drift after the approval (a conversion rate near the factor replacing the unit change)
         # is a number somebody can watch, and ``_prove_repairs`` raises it as a warning past the test's own limit.
-        **({"whole_units": True, "mean_z": round(z, 2)} if whole_units else {}),
-        **({"approved": True} if whole_units and param in approved else {}),
+        # ``baseline`` names what the batch was measured against, which is what an approval of it is given for.
+        **({"rate_not_excluded": True, "mean_z": round(z, 2), "baseline": dist.identity()} if rate_not_excluded else {}),
+        **({"approved": True} if rate_not_excluded and param in approved else {}),
     }

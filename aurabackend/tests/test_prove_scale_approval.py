@@ -38,7 +38,7 @@ def test_a_mean_a_few_standard_errors_off_is_refused_unless_the_factor_is_approv
 
     power, proof = prove_scale(values, dist, {"100.0"})
     assert power == 2 and proof["factor"] == 100.0
-    assert proof["whole_units"] is True and proof["approved"] is True
+    assert proof["rate_not_excluded"] is True and proof["approved"] is True
 
 
 def test_a_lapsed_approval_lets_the_batch_be_proposed_and_never_marks_it_approved():
@@ -76,9 +76,20 @@ def test_an_approval_does_not_waive_the_neighbour_test():
 def test_a_clean_batch_in_whole_units_is_proven_with_or_without_an_approval_and_is_marked_only_when_approved():
     dist, values = _dist(), _cents(0.0)
     power, proof = prove_scale(values, dist)
-    assert power == 2 and proof["whole_units"] is True and "approved" not in proof
+    assert power == 2 and proof["rate_not_excluded"] is True and "approved" not in proof
     power, proof = prove_scale(values, dist, {"100.0"})
     assert power == 2 and proof["approved"] is True
+
+
+def test_a_baseline_stored_before_roundness_was_measured_leaves_the_question_to_a_person():
+    # Cents sent x1000 end in a zero that a rate would not leave, unless the column's own numbers are round. A baseline
+    # an older version stored does not say whether they are.
+    dist = _dist()
+    values = [int(round(v * 10)) for v in _cents(0.0)]
+    power, proof = prove_scale(values, dist)
+    assert power == 3 and "rate_not_excluded" not in proof
+    power, proof = prove_scale(values, dist.model_copy(update={"round_shares": None}))
+    assert power == 3 and proof["rate_not_excluded"] is True
 
 
 def test_a_batch_that_is_not_in_whole_units_is_never_marked_approved():
@@ -87,7 +98,7 @@ def test_a_batch_that_is_not_in_whole_units_is_never_marked_approved():
     rnd = random.Random(9)
     values = [round(rnd.gauss(100, 8), 2) * 1000.0 + 0.000001 for _ in range(300)]  # past the column's decimals, noisy
     power, proof = prove_scale(values, dist, {"1000.0"})
-    assert "approved" not in proof and "whole_units" not in proof
+    assert "approved" not in proof and "rate_not_excluded" not in proof
 
 
 @pytest.mark.parametrize("approved", [(), [], set(), frozenset(), {"100.0"}])

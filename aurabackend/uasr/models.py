@@ -5,6 +5,8 @@ Pydantic models for API contracts and SQLAlchemy models for persistence.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 
 # Re-use the metadata store's Base so all tables live in the same DB
@@ -15,8 +17,8 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 
 from metadata_store.db import Base
@@ -167,7 +169,10 @@ class RepairProposal(Base):
 
     One row per source and repair: a feed that sends the same unit change every day files it once and counts the
     batches. Approving it authorizes exactly this repair for exactly this source; every heal still proves it on its
-    own batch (``RecoveryLoop.prove_repairs``), the canary still watches it, and a revoke ends it."""
+    own batch (``RecoveryLoop.prove_repairs``), the canary still watches it, and a revoke ends it.
+
+    Only batches write this row, and people only add to ``decisions``, so neither can undo the other. Where the
+    proposal stands is not stored: it is read from the two (``repair_proposals.status_of``)."""
     __tablename__ = "uasr_repair_proposals"
     __table_args__ = (UniqueConstraint("source_id", "repair_type", "column_name", "param",
                                        name="uq_uasr_repair_proposals_repair"),)
@@ -179,21 +184,36 @@ class RepairProposal(Base):
     # What pins the repair down beyond its column: the factor, as ``repair_canary.repair_signature`` writes it.
     param: Mapped[str] = mapped_column(String(64), nullable=False)
     proof: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
-    # pending | approved | rejected | revoked | expired (an approval lapses: the feed's unit and currency are vouched for
-    # for a while, not for ever; the next batch that needs the repair makes the proposal pending again)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     times_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rows_held: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_batch_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # the caller's, of any length
     last_recovery_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     first_seen_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
     last_seen_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, default=lambda: datetime.now(timezone.utc))
-    # The last decision, which can be one the audit ledger does not have yet (``ledger_hash`` null): a rejection or a
-    # revoke is in ``status`` all the same, an approval only once its record is there (``repair_proposals.decide``).
-    decided_by: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    decision_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    decided_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
-    expires_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)  # only an approval has one
+    decisions: Mapped[List["RepairDecision"]] = relationship(order_by="RepairDecision.seq", lazy="selectin")
+
+
+class RepairDecision(Base):
+    """One decision a person made on a proposal: approved, rejected or revoked.
+
+    Rows are added and never changed, except that ``ledger_hash`` is filled in once the audit ledger has the decision.
+    ``seq`` numbers a proposal's decisions, so of two made at once only one is taken."""
+    __tablename__ = "uasr_repair_decisions"
+    __table_args__ = (UniqueConstraint("proposal_id", "seq", name="uq_uasr_repair_decisions_seq"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: uuid.uuid4().hex[:16])
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("uasr_repair_proposals.id"), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    decided_by: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime] = mapped_column(NaiveUTCDateTime, nullable=False)
+    # An approval lapses (the feed's unit and currency are vouched for for a while, not for ever) and holds only against
+    # the baseline it was given for (``ColumnDistribution.identity``). Null on the other decisions.
+    expires_at: Mapped[Optional[datetime]] = mapped_column(NaiveUTCDateTime, nullable=True)
+    baseline: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    proof_sha256: Mapped[str] = mapped_column(String(80), nullable=False)  # of the proof the person had before them
     ledger_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
 
@@ -279,6 +299,18 @@ class ColumnDistribution(BaseModel):
     # float's full digits (more than _RECORDED_DECIMALS), which pins nothing down. A
     # rescale must restore values of the column's own precision.
     decimals: Optional[int] = None
+    # BUG-658: how round the column's numbers are: {step: share of them that are multiples of it}, the step counted in
+    # the last decimal place, so 1000 is thousands in a whole-number column and 25 a quarter of a dollar in a two-decimal
+    # one. Only shares chance does not explain, and each at least this large (``DriftDetector._round_shares``). A rate
+    # near a power of ten leaves round numbers whole but less round. None where ``decimals`` is, and in a baseline
+    # stored before this was measured.
+    round_shares: Optional[Dict[int, float]] = None
+
+    def identity(self) -> str:
+        """The name of exactly these statistics: what an approval is given for (``repair_proposals``). The same
+        baseline registered again has the same name, and any other one has another."""
+        text = json.dumps(self.model_dump(exclude_none=True), sort_keys=True, default=str)
+        return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class BatchPayload(BaseModel):
@@ -413,8 +445,8 @@ class ProvenHealPlan(BaseModel):
     repairs: List[ProvenRepair] = Field(default_factory=list)
     alerts: List[Dict[str, Any]] = Field(default_factory=list)
     unproven: List[str] = Field(default_factory=list)
-    # Repairs the batch supports but that are never applied (BUG-622: whole-unit scale changes): the batch is
-    # held as unproven and these are returned as ``proposed_repairs``.
+    # Repairs the batch supports and does not prove (BUG-622: a unit change that a conversion by a rate near it would
+    # explain too): the batch is held as unproven and these are returned as ``proposed_repairs``.
     proposals: List[ProvenRepair] = Field(default_factory=list)
     # What the post-heal canary reads (uasr/repair_canary.py); internal, never serialised.
     canary_evidence: Dict[str, Any] = Field(default_factory=dict, exclude=True)

@@ -61,7 +61,7 @@ def _proposal(proposal_id: str = "ab12cd34ef56ab12", status: str = "pending", ti
     """One entry of a heal answer's ``proposed_repairs``, shaped as uasr/repair_proposals.as_repair."""
     decided = status != "pending"
     return {
-        "type": "rescale", "column": column, "proof": {"factor": factor, "whole_units": True},
+        "type": "rescale", "column": column, "proof": {"factor": factor, "rate_not_excluded": True},
         "proposal_id": proposal_id, "status": status, "times_seen": times_seen,
         "decided_by": "ops@acme.test" if decided else None,
         "decided_at": "2026-12-01T09:30:00+00:00" if decided else None,
@@ -89,7 +89,7 @@ def _applied(rows: List[Dict[str, Any]], proposal_id: str = "ab12cd34ef56ab12", 
     repair is in ``repairs`` and its proof names the approval (uasr/recovery_loop.py, ADR-002 phase 2c)."""
     restored = [{**r, "amount": r["amount"] / 100} for r in rows]
     repair = {"type": "rescale", "column": "amount", "proof": {
-        "factor": 100.0, "whole_units": True, "approved": True, "mean_z": 0.4,
+        "factor": 100.0, "rate_not_excluded": True, "approved": True, "mean_z": 0.4,
         "approval": {"proposal_id": proposal_id, "decided_by": "ops@acme.test",
                      "decided_at": "2026-12-01T09:30:00", "expires_at": "2027-03-01T09:30:00"}}}
     return _healed(restored, repairs=[repair], **extra)

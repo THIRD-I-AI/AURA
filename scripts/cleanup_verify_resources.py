@@ -30,9 +30,9 @@ production box's bare python3, exactly like verify_live_deployment.py does:
      dataset_profiles: the upload profiles), default /data/state/metadata.db,
      override with --metadata-db.
   2. The UASR service's database (uasr_drift_events, uasr_recovery_records,
-     uasr_repair_watches, uasr_repair_proposals, uasr_distribution_snapshots,
-     uasr_batch_embeddings -- all keyed by a source_id column), default
-     /data/state/uasr.db,
+     uasr_repair_watches, uasr_repair_decisions, uasr_repair_proposals,
+     uasr_distribution_snapshots, uasr_batch_embeddings -- all keyed by a
+     source_id column), default /data/state/uasr.db,
      override with --uasr-db.
   3. UASR's drift-state store (uasr_source_state, keyed by source_id),
      default /data/state/uasr_state.db, override with --uasr-state-db.
@@ -170,6 +170,7 @@ UASR_TABLES = (
     "uasr_drift_events",
     "uasr_recovery_records",
     "uasr_repair_watches",
+    "uasr_repair_decisions",  # before the proposals they point at
     "uasr_repair_proposals",
     "uasr_distribution_snapshots",
     "uasr_batch_embeddings",

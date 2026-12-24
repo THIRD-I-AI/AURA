@@ -68,7 +68,7 @@ async def _run():
             results.append(classify(trial, out))
             facts[(fault, seed)] = {
                 "proposed": any(p.get("type") == "rescale" for p in out.get("proposed_repairs") or []),
-                "whole_units_applied": any((r.get("proof") or {}).get("whole_units") for r in out.get("repairs") or []),
+                "unproven_applied": any((r.get("proof") or {}).get("rate_not_excluded") for r in out.get("repairs") or []),
                 "rows": len(out.get("rows") or []),
             }
     return results, facts
@@ -112,7 +112,7 @@ def test_precision_per_fault(lane, fault):
 
 def test_a_whole_unit_repair_is_never_applied(lane):
     _, facts = lane
-    applied = [key for key, v in facts.items() if v["whole_units_applied"]]
+    applied = [key for key, v in facts.items() if v["unproven_applied"]]
     assert not applied, f"a whole-unit repair was applied: {applied[:5]}"
 
 

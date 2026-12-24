@@ -225,10 +225,13 @@ data.
 ## Phase 2c contract (2026-12-02): a person can approve what no batch can prove
 
 Decision 1 (no human gate) stands for everything a batch proves. One class of repair cannot be proven by data at
-all: a unit change written in whole units (integer cents of a two-decimal amount). Every whole number restores to a
-valid amount whatever the factor behind it, and an exchange rate rounded to whole units looks the same, so a rate
-within a few percent of 1 cannot be told from the unit change by any batch (BUG-622: a version that applied it
-repaired 34 of 150 x0.98 conversions wrongly). Decision 2 therefore holds it: quarantine, with the reason. Phase 2c
+all: a unit change whose values a conversion by a rate near the factor could have left too. In integer cents of a
+two-decimal amount every whole number restores to a valid amount whatever the factor behind it, and a rate within a few
+percent of 1 cannot be told from the unit change by any batch (BUG-622: a version that applied it repaired 34 of 150
+x0.98 conversions wrongly). The same goes for whole units sent in a larger one (BUG-635), for round numbers that come
+back less round than the baseline's (BUG-658: `94000` at 9.8 divides by ten exactly) and for a column that uses all the
+digits of a float (BUG-661: every value restores by any factor). `actuator_agent._rate_not_excluded` is that rule.
+Decision 2 therefore holds it: quarantine, with the reason. Phase 2c
 adds what to do next, because a held batch that nobody is told about heals nothing.
 
 - **Filed, once.** The repair is returned in `proposed_repairs` and filed per source and repair
@@ -242,7 +245,7 @@ adds what to do next, because a held batch that nobody is told about heals nothi
 - **Authorization is not a transform.** It applies nothing by itself and it is not a standing shim (a shim applies last
   week's proof to today's data). `prove_repairs` re-proves the repair on every batch: the factor must be the one power
   of ten that fits, no neighbour (x0.5, x0.8, x1.25, x2) may fit, every value restores exactly, the rows land inside
-  the baseline's range, and the sandbox passes. Only the whole-unit mean test is waived, because that test exists to
+  the baseline's range, and the sandbox passes. Only the mean test for such batches is waived, because it exists to
   guess what the person has now said. The canary watches the repair like any other, and one it rolled back stays
   blocked for 1 hour, then 6, then 24, approval or not. After that the approval still authorizes it, so a person who
   wants it to stay off revokes the approval. A feed that returns to dollars needs nothing (a batch that fits the
@@ -251,9 +254,12 @@ adds what to do next, because a held batch that nobody is told about heals nothi
   and no proposal.
 - **It ends, and it warns.** An approval vouches that the feed is in this unit and this currency, which no batch
   can check: a conversion rate near the factor looks the same, and nothing in a batch notices when a feed switches
-  to one. So the approval expires (90 days unless the person grants 1 to 365), revoking is one call, and a new baseline
-  for the source ends it, because against another baseline the same factor can restore another currency. (That end is
-  not a decision and has no ledger record; the approval's own record stays.) The next batch that needs a lapsed one is
+  to one. So the approval expires (90 days unless the person grants 1 to 365), revoking is one call, and it names the
+  baseline it was given for (`ColumnDistribution.identity`, a digest of the column's statistics), because against another
+  one the same factor can restore another currency. While the column has another baseline the approval does not hold; the
+  same baseline registered again keeps it, and the old one registered again brings it back. (None of that is a decision
+  or has a ledger record; the approval's own record names its baseline.) The next batch that needs a repair whose
+  approval ended is
   held and puts the proposal back to `pending`, so runs count it and the list shows it like a new one. That includes a
   batch only the approval would have let through, which would otherwise be held with nobody asked: its proposal carries
   a `warning` to check the currency. The mean test the approval waives is not forgotten: every batch applied under it
@@ -263,25 +269,28 @@ adds what to do next, because a held batch that nobody is told about heals nothi
   rows per rate (the largest page a pipeline run sends), 92 or more were repaired at every rate from x0.9 to x1.03 and
   61 at x1.05, and the alert came with 23 at x0.9, none at x0.95 to x0.99, 4 at x1.02, 12 at x1.03 and 21 at x1.05.
   That is why a person approves only after the vendor confirms the unit and the currency.
+- **Nobody writes a status.** Batches write the proposal, a person adds a decision (`uasr_repair_decisions`, numbered
+  per proposal, so of two people deciding at once one is told that the other was first), and a baseline has a name of its
+  own. Where the proposal stands is read from the three, so a batch, a person and a new baseline can come at the same
+  moment, on different instances, without undoing each other.
 - **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, until when,
-  the repair, a digest of the note). The proposal and the ledger are two databases, so one write can land without the
-  other. An approval changes what UASR does to the next batch, so it is in force only once the ledger has it: until then
-  the proposal keeps the status it had, and if the ledger cannot record it the caller gets a 503. A rejection or a revoke
-  only stops a repair, so it holds at once. What a dead process or a slow ledger leaves without its record
-  (`ledger_hash` is null) is finished by the next batch, list or decision that touches it, a minute later at the
-  earliest: a decision the ledger turns out to have is confirmed, an approval it does not have goes back to a person, and
-  a rejection or a revoke is chained with the time it was made. Until then no other decision is taken on the proposal, so
-  the ledger has them in the order they were made. A source no tenant owns has its decisions in the chain `unscoped`,
-  where its receipts are, not in the chain of the admin who made them. The signed receipt of every batch an approval was
-  applied to names it (`repairs[].approval_id`, and `approvals` in the receipt's ledger record), so the ledger alone
-  answers which batches ran under which decision.
+  the repair, the baseline, a digest of the note). The two are different databases, so a decision is saved first and
+  chained second. An approval changes what UASR does to the next batch, so it holds only once the ledger has it: until
+  then what held before still does, and the caller gets a 503. A rejection or a revoke only stops a repair, so it holds
+  once saved. What a dead process or a slow ledger leaves without its record (`ledger_hash` is null) is chained by
+  the next batch, list or decision that touches it, with the time it was made and in the order they were made. Any number
+  of them may try: the ledger takes each decision once (`append_audit(once=True)`), and a try that arrives late finds
+  the record already there. A source no tenant owns has its decisions in the chain `unscoped`,
+  where its receipts are, not in the chain of the admin who made them. The signed receipt of every batch names the
+  proposals it applied or held rows for (`proposals`), and its ledger record the applied ones (`approvals`), so the
+  ledger alone answers which batches ran under which decision.
 - **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
   (`heal.proposals`, and `proposed_repairs` per source, at most 50 of them), in the stream's metrics (a count: the
   proposals that were pending when a micro-batch last needed them), through the gateway (`/api/v1/uasr/proposals`), the
   SDK and its CLI. The Pipelines page shows a run's pending proposals and can approve one; rejecting, revoking and the
-  full list are in the API, the SDK and the CLI. `quarantine_only` never applies an approved repair: the batch is held
-  as sent and the proposal comes back marked approved. Rows already held are not released by an approval; the next run,
-  or a re-send, is healed.
+  full list are in the API, the SDK and the CLI. An approved repair that was not applied comes back in
+  `proposed_repairs` marked approved: `quarantine_only` never applies one, and a batch another column holds returns
+  nothing. Rows already held are not released by an approval; the next run, or a re-send, is healed.
 - **Measured.** The fixed-point lane's approval part (`tests/accuracy/test_heal_accuracy_fixed_point.py`) approves
   every proposed trial and sends the batch again: it must come back as the exact original dollars.
 

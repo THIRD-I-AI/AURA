@@ -7,9 +7,9 @@ from typing import Any, List, Set
 def approved_ids(repairs: Any) -> Set[str]:
     """The ids of the proposals a heal answer's applied ``repairs`` ran under.
 
-    UASR lists a proposal in ``proposed_repairs`` only while it holds the batch. Once a person approved it, the
-    repair is applied and comes back in ``repairs`` with the approval in its proof (``proof.approval.proposal_id``),
-    so a run that read only ``proposed_repairs`` would keep calling an approved proposal pending."""
+    A repair applied under an approval comes back in ``repairs``, with the approval in its proof
+    (``proof.approval.proposal_id``), and not in ``proposed_repairs``, so a run that read only those would keep calling
+    the approved proposal pending."""
     found: List[str] = []
     for repair in repairs if isinstance(repairs, list) else []:
         proof = repair.get("proof") if isinstance(repair, dict) else None

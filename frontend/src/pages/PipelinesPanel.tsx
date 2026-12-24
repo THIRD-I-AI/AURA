@@ -1256,16 +1256,16 @@ type ApprovableProposal = HealProposal & { proposal_id: string };
 const APPROVAL_DAYS = 90;
 
 // Only a pending proposal is approved from this notice: a decided one needs no button. One whose
-// approval lapsed is pending again (UASR puts it back when a batch needs it).
+// approval ended is pending again as soon as a batch needs the repair.
 function isApprovable(p: HealProposal): p is ApprovableProposal {
   return p.status === 'pending' && !!p.proposal_id;
 }
 
-/** Whether an approval of `p` ended. UASR writes UTC without a zone, which a browser would
- *  read as local time; a time still to come belongs to an approval that is being recorded. */
-function approvalLapsed(p: HealProposal): boolean {
-  return !!p.expires_at && Date.parse(`${p.expires_at}Z`) < Date.now();
-}
+/** Why the person is asked again about a repair somebody approved before. */
+const APPROVAL_ENDED = {
+  lapsed: 'An earlier approval lapsed.',
+  new_baseline: 'An earlier approval was for a baseline that has since been replaced.',
+};
 
 /** The proposals a person can still approve, once each: every source that raised a
  *  proposal reports it, so the same id comes back from several sources. */
@@ -1282,11 +1282,14 @@ function pendingProposals(heal: PipelineHealSummary): ApprovableProposal[] {
 
 function approveFailureMessage(e: unknown): string {
   const status = (e as { status?: number } | null)?.status;
-  if (status === 409) return 'Someone already decided on this repair, or their decision is still being recorded. Run the pipeline again to see where it stands.';
-  // 503: the ledger did not confirm the approval, or UASR was unreachable.
-  if (status === 503) return 'The approval could not be recorded, so it is not in force. Try again in a minute.';
+  if (status === 409) return NOT_IN_FORCE;
+  // 503: UASR saved the approval and its audit ledger is away, so it takes effect by itself later, or UASR did not
+  // answer, and nobody knows. The next run tells either way.
+  if (status === 503) return 'The approval could not be confirmed yet. Run the pipeline again in a minute, and approve the repair again if it is still proposed.';
   return 'Could not approve the repair. Try again.';
 }
+
+const NOT_IN_FORCE = 'The approval is not in force: someone else decided on this repair, or its source got a new baseline. Run the pipeline again to see where it stands.';
 
 const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal }) => {
   // An approval lets UASR rewrite this column on every later batch, and it is ledger-logged, so
@@ -1298,7 +1301,7 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
   // No batch can tell a unit change from a currency conversion near the factor, so the person
   // vouches for the feed; the wording of what they vouch for depends on the repair.
   const vouch = proposal.type === 'rescale'
-    ? 'Confirm that this feed is in plain integer units and one currency.'
+    ? 'Confirm that this feed changed only its unit, not its currency.'
     : 'Confirm that this repair is right for this feed.';
 
   const arm = () => {
@@ -1308,8 +1311,9 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
   const approve = async () => {
     setPhase('approving');
     try {
-      await pipelineService.approveRepairProposal(id, APPROVAL_DAYS);
-      setPhase('approved');
+      const { status } = await pipelineService.approveRepairProposal(id, APPROVAL_DAYS);
+      if (status !== 'approved') setFailure(NOT_IN_FORCE);
+      setPhase(status === 'approved' ? 'approved' : 'idle');
     } catch (e) {
       setFailure(approveFailureMessage(e));
       setPhase('idle');
@@ -1325,7 +1329,7 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
           ) : (
             <>A {proposal.type} repair for column <code className="font-mono">{proposal.column}</code> is proposed, not applied.</>
           )}
-          {approvalLapsed(proposal) ? ' An earlier approval lapsed.' : null}
+          {proposal.approval_ended ? ` ${APPROVAL_ENDED[proposal.approval_ended]}` : null}
           {proposal.warning ? ` ${proposal.warning}` : null}
         </span>
         {phase === 'idle' && (
@@ -1342,7 +1346,7 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
           </Button>
         )}
         {phase === 'approved' && (
-          <span className="font-semibold text-signal">{`Approved for ${APPROVAL_DAYS} days. The next run applies it.`}</span>
+          <span className="font-semibold text-signal">{`Approved for ${APPROVAL_DAYS} days. Later runs apply it when their data still proves it.`}</span>
         )}
       </div>
       {(phase === 'armed' || phase === 'approving') && (
@@ -1405,6 +1409,9 @@ const HealNotice: React.FC<{ heal: PipelineHealSummary }> = ({ heal }) => {
         <span>
           {unlisted} repair{unlisted !== 1 ? 's are' : ' is'} proposed, not applied, and {unlisted !== 1 ? 'need' : 'needs'} a person's decision.
         </span>
+      )}
+      {proposals.length + unlisted > 1 && (
+        <span>A source's rows stay held until every repair proposed for it is approved.</span>
       )}
     </div>
   );

@@ -56,6 +56,11 @@ _DEFAULT_BINS = 50
 # float's full digits and the precision pins nothing down.
 _RECORDED_DECIMALS = 6
 
+# BUG-658: a decimal rate near a power of ten is a/b times it, and b is made of 2s and 5s (0.98 is 49/50). Only the
+# multiples of b stay whole, and they lose those 2s and 5s, so after a conversion fewer values are multiples of one of
+# these steps. (2 and 4 are left out: half and a quarter of all numbers are multiples of them.)
+_ROUND_STEPS = [5 ** i for i in range(1, 13)] + [2 ** i for i in range(3, 13)]
+
 # BUG-564: rows of the smaller sample per merged bin when comparing a batch
 # with the baseline on the baseline's edges -- see _aligned_kl.
 _MIN_ROWS_PER_BIN = 20
@@ -988,6 +993,26 @@ class DriftDetector:
                 return None
             most = max(most, places)
         return most
+
+    @staticmethod
+    def _round_shares(distinct: np.ndarray, counts: np.ndarray, decimals: Optional[int]) -> Optional[Dict[int, float]]:
+        """``ColumnDistribution.round_shares`` of a column whose ``distinct`` values occur ``counts`` times.
+
+        A share is the lower end of its Wilson interval at 3 standard errors, so a baseline of a few hundred rows does
+        not claim more than it shows. One that chance alone gives (1/step), or that is less than a quarter, is left out:
+        there most values are not round, and those a rate does not leave whole."""
+        if decimals is None:
+            return None
+        units = np.rint(np.abs(distinct) * 10.0 ** decimals)
+        usable = (units > 0) & (units < 2 ** 53)  # 0 is a multiple of everything; past 2**53 a float skips whole numbers
+        units, counts = units[usable], counts[usable]
+        n, shares = int(counts.sum()), {}
+        for step in _ROUND_STEPS if n else ():
+            p = int(counts[units % step == 0].sum()) / n
+            low = (p + 4.5 / n - 3 * math.sqrt(p * (1 - p) / n + 2.25 / n ** 2)) / (1 + 9 / n)
+            if low > max(0.25, 2 / step):
+                shares[step] = math.floor(low * 1e4) / 1e4  # never rounded up to 1
+        return shares
 
     # Declared snapshot type names for a float column ("number" and "unknown" are
     # not: they leave the recorded kind standing).
@@ -2018,13 +2043,14 @@ class DriftDetector:
                 dist.mean = float(numeric_arr.mean())
                 dist.std = float(numeric_arr.std())
                 dist.null_rate = 1.0 - len(values) / max(len(batch.rows), 1)
-                distinct = np.unique(numeric_arr)
+                distinct, counts = np.unique(numeric_arr, return_counts=True)
                 dist.distinct_count = int(distinct.size)
                 dist.decimals = self._recorded_decimals(distinct)
                 if bin_edges and col in bin_edges:
                     dist.histogram = self._histogram_on_edges(numeric_arr, bin_edges[col])
                 else:
                     dist.histogram = self._build_numeric_histogram(numeric_arr)
+                    dist.round_shares = self._round_shares(distinct, counts, dist.decimals)
             else:
                 # Categorical distribution
                 str_vals = [str(v) for v in values]

@@ -163,6 +163,9 @@ class UASRClient:
         columns: Optional[Sequence[str]] = None,
         schema_snapshot: Optional[Dict[str, Any]] = None,
     ) -> BaselineResult:
+        """Make ``rows`` the reference for ``source_id``, replacing the baseline it has. An approval people gave for the
+        source was given for that baseline, so another one ends it (``approvals_ended`` counts them): the next batch
+        that needs the repair is held and proposed again."""
         body = {"source_id": source_id, **_rows_to_payload(rows, columns)}
         if schema_snapshot is not None:
             body["schema_snapshot"] = schema_snapshot
@@ -193,7 +196,8 @@ class UASRClient:
     ) -> Dict[str, Any]:
         """Register ``batch`` (a list of dicts or a DataFrame) as the reference for ``source_id``. An
         existing baseline is kept unless ``replace=True``: replacing it makes today's drift the new normal, and
-        ends the approvals people gave for the source (``approvals_ended``), which were for the baseline it had."""
+        ends the approvals people gave for the source (``approvals_ended``), which were for the baseline it had.
+        The same rows registered again are the same baseline, and end nothing."""
         rows = to_rows(batch)
         out = self._request("POST", "/uasr/baseline", json={
             "source_id": source_id, "columns": columns_of(rows), "rows": rows, "only_if_absent": not replace,
@@ -332,13 +336,14 @@ class UASRClient:
         body = {"approver": approver, "reason": reason}
         return self._request("POST", f"/uasr/recovery/{recovery_id}/reject", json=body)
 
-    # Proposals: repairs a batch supports but cannot prove (a unit change in whole units, integer cents), held and
+    # Proposals: repairs a batch supports but cannot prove (a unit change in integer cents, for one), held and
     # filed once per source for a person to decide on. Approving one authorizes that repair for that source; every
     # heal still proves it on its own batch (ADR-002 phase 2c).
 
     def proposals(self, *, status: str = "pending", source_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
         """The proposed repairs, newest first. ``status`` is pending, approved, rejected, revoked, expired (an approval
-        that lapsed and that no batch has needed since) or all."""
+        that ended and that no batch has needed since) or all. ``approval_ended`` says why an approval no longer holds
+        (``lapsed`` or ``new_baseline``), and a ``warning`` is something to check before you approve."""
         params: Dict[str, Any] = {"status": status, "limit": limit}
         if source_id:
             params["source_id"] = source_id
@@ -351,11 +356,11 @@ class UASRClient:
 
         You vouch that the feed is in this unit and this currency, which no batch can check, so the approval lapses:
         after ``expires_in_days`` (1 to 365; the service's default, 90, when omitted) the repair is held and proposed
-        again until it is approved once more. One that is in force is not approved a second time: to change how long
-        it lasts, revoke it and approve it again.
+        again until it is approved once more. A new baseline ends it too. One that is in force is not approved a second
+        time: to change how long it lasts, revoke it and approve it again.
 
-        A 503 means the service's audit ledger did not confirm the approval, so it is not in force; the error says
-        whether it may still take effect."""
+        A 503 that says the approval is saved means that the audit ledger has not recorded it: it is not in force yet,
+        and takes effect by itself once the ledger has it. Approving again does no harm."""
         body: Dict[str, Any] = {"approver": approver, "note": note}
         if expires_in_days is not None:
             body["expires_in_days"] = expires_in_days
@@ -429,6 +434,7 @@ class AsyncUASRClient:
         columns: Optional[Sequence[str]] = None,
         schema_snapshot: Optional[Dict[str, Any]] = None,
     ) -> BaselineResult:
+        """See ``UASRClient.register_baseline``: it replaces the baseline and ends the approvals given for it."""
         body = {"source_id": source_id, **_rows_to_payload(rows, columns)}
         if schema_snapshot is not None:
             body["schema_snapshot"] = schema_snapshot

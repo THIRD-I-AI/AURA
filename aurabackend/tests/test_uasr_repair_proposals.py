@@ -14,7 +14,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import update
 
 _REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,8 +24,9 @@ import vendor_feed_demo as demo  # noqa: E402
 from uasr_client import UASRClient  # noqa: E402
 from uasr_client.client import UASRAPIError  # noqa: E402
 
+from uasr import repair_proposals, service  # noqa: E402
 from uasr.db import get_session_factory  # noqa: E402
-from uasr.models import RepairProposal  # noqa: E402
+from uasr.models import BatchPayload  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -105,7 +105,8 @@ def test_an_approved_proposal_is_applied_to_the_next_batch_and_proved_on_it(svc)
     assert repair["proof"]["approved"] is True and repair["proof"]["approval"]["proposal_id"] == pid
     assert repair["proof"]["approval"]["decided_by"] == "ops@acme.test"
     assert result.proposals == [] and result.verify().trusted
-    assert result.receipt["body"]["repairs"][0]["approval_id"] == pid  # and the signed receipt says so too
+    assert result.receipt["body"]["proposals"] == [  # and the signed receipt says so too
+        {"proposal_id": pid, "type": "rescale", "column": "amount", "status": "approved", "applied": True}]
 
 
 def test_an_approval_covers_one_source_and_one_repair(svc):
@@ -213,12 +214,15 @@ def test_decisions_are_made_once_and_only_from_the_states_that_allow_them(svc):
 
 # ── an approval lapses ──────────────────────────────────────────────────────────────────
 
-def _lapse(svc, proposal_id: str, days: int = 1) -> None:
-    """Move an approval's expiry into the past, as ``days`` days of waiting would."""
+def _lapse(svc, proposal_id: str) -> None:
+    """Wait until a day after the approval ran out: the approval and the last batch are that much older."""
     async def go():
         async with get_session_factory()() as db:
-            await db.execute(update(RepairProposal).where(RepairProposal.id == proposal_id).values(
-                expires_at=datetime.now(timezone.utc) - timedelta(days=days)))
+            p = await repair_proposals.get(db, proposal_id)
+            approval = p.decisions[-1]
+            waited = approval.expires_at - datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1)
+            p.last_seen_at -= waited
+            approval.expires_at -= waited
             await db.commit()
     svc._run(go())
 
@@ -239,6 +243,7 @@ def test_an_approval_lapses_and_the_batch_is_held_and_proposed_again_until_it_is
     # Waiting for a person again, so it is pending: a run counts it, the list shows it, and it says whose approval lapsed.
     again = only(held.proposals)
     assert (again["proposal_id"], again["status"], again["decided_by"]) == (pid, "pending", "ops@acme.test")
+    assert again["approval_ended"] == "lapsed"
     assert datetime.fromisoformat(again["expires_at"]) < datetime.now(timezone.utc).replace(tzinfo=None)
     assert [p["id"] for p in client.proposals(source_id=source)] == [pid]
 
@@ -272,14 +277,41 @@ def test_a_new_baseline_ends_the_approvals_given_for_the_old_one(svc):
     client, source = seeded(svc)
     pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
     client.approve_proposal(pid, approver="ops@acme.test")
-    assert client.baseline(source, demo.BASELINE())["status"] == "exists"  # kept, and so is the approval
+    assert client.baseline(source, demo.vendor_orders(1000, 1000, 2))["status"] == "exists"  # kept, and so is the approval
+    assert client.baseline(source, demo.BASELINE(), replace=True)["approvals_ended"] == 0  # the same one again
     sent, truth = cents(7000, 12)
     assert client.heal(source, sent).clean_rows == truth
 
-    assert client.baseline(source, demo.BASELINE(), replace=True)["approvals_ended"] == 1
+    assert client.baseline(source, demo.vendor_orders(1000, 1000, 2), replace=True)["approvals_ended"] == 1
     held = client.heal(source, cents(9000, 13)[0])
     again = only(held.proposals)
     assert held.clean_rows == [] and (again["proposal_id"], again["status"]) == (pid, "pending")
+    assert again["approval_ended"] == "new_baseline" and again["decided_by"] == "ops@acme.test"
+
+    client.approve_proposal(pid, approver="ops@acme.test")  # for the new one
+    sent, truth = cents(11000, 14)
+    assert client.heal(source, sent).clean_rows == truth
+
+
+def test_an_approval_read_before_the_baseline_was_replaced_repairs_nothing_after_it(svc):
+    # Another instance of the service replaces the baseline between a heal's two steps: reading the approvals, and
+    # proving the batch against the baseline.
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    client.approve_proposal(pid, approver="ops@acme.test")
+
+    async def read():
+        async with get_session_factory()() as db:
+            return await repair_proposals.approvals(db, source)
+
+    approvals = svc._run(read())
+    assert list(approvals.in_force) == [("rescale", "amount", "100.0")]
+    client.baseline(source, demo.vendor_orders(1000, 1000, 2), replace=True)
+    rows = cents(7000, 12)[0]
+    batch = BatchPayload(source_id=source, columns=list(rows[0]), rows=rows)
+    plan = svc._run(service._loop.prove_repairs(
+        service._detector.detect(batch), batch, frozenset(), approvals.in_force, approvals.lapsed))
+    assert plan.rows == [] and plan.repairs == [] and [p.column for p in plan.proposals] == ["amount"]
 
 
 # ── the warning an approval cannot silence ───────────────────────────────────────────────
@@ -329,11 +361,36 @@ def test_the_warning_names_every_column_it_is_about(svc):
     assert "column 'amount'" in warning["details"] and "column 'fee'" in warning["details"]
 
 
+def test_a_dry_run_gives_the_same_warning_and_does_not_say_that_anything_was_repaired(svc):
+    client, source, _ = _narrow_source(svc, "amount")
+    verdict = client.ingest(source, _narrow_feed(shift=1.2, seed=79))  # /uasr/ingest returns no rows
+    warning = only(verdict.alerts)
+    assert warning["type"] == "approval_mean_shift" and "rests on the approval of ops@acme.test" in warning["details"]
+    assert "was repaired" not in warning["details"]
+
+
+def test_an_approved_repair_that_another_column_keeps_from_running_comes_back_as_approved(svc):
+    # A run counts what still waits for a person. It never heard again of the approved one, and counted it for ever.
+    client, source, raised = _narrow_source(svc, "amount", "fee")  # amount is approved, nobody decided on fee
+    held = client.heal(source, _narrow_feed(seed=78, columns=("amount", "fee")))
+    assert held.clean_rows == [] and {p["column"]: p["status"] for p in held.proposals} == {
+        "amount": "approved", "fee": "pending"}
+    assert {p["proposal_id"] for p in held.proposals} == set(raised.values()) and held.verify().trusted
+    assert [p["column"] for p in held.proposals if p.get("decided_by") == "ops@acme.test"] == ["amount"]
+    assert {p["repair"]["column"]: p["times_seen"] for p in client.proposals(source_id=source, status="all")} == {
+        "amount": 1, "fee": 2}  # it is not asked for again
+
+    client.reject_proposal(raised["fee"], approver="ops@acme.test", reason="that is another currency")
+    held = client.heal(source, _narrow_feed(seed=80, columns=("amount", "fee")))
+    assert held.clean_rows == [] and {p["column"]: p["status"] for p in held.proposals} == {
+        "amount": "approved", "fee": "rejected"}
+
+
 def test_the_warning_comes_only_with_a_repair_that_was_applied(svc):
     client, source, _ = _narrow_source(svc, "amount", "fee")  # nobody decided on fee, so amount is not repaired either
     held = client.heal(source, [{**moved, "fee": steady["amount"]} for moved, steady in zip(
         _narrow_feed(shift=1.2, seed=79), _narrow_feed(seed=78))])
-    assert held.clean_rows == [] and held.alerts == [] and only(held.proposals)["column"] == "fee"
+    assert held.clean_rows == [] and held.alerts == [] and len(held.proposals) == 2
 
     client, source, _ = _narrow_source(svc, "amount")
     held = client.heal(source, _narrow_feed(shift=1.2, seed=79), mode="quarantine_only")
@@ -349,4 +406,5 @@ def test_a_lapsed_approval_is_asked_for_again_on_a_batch_only_the_approval_let_t
     again = only(client.heal(source, moved).proposals)
     assert (again["proposal_id"], again["status"]) == (raised["amount"], "pending") and again["proof"]["mean_z"] > 3.0
     assert "check the currency" in again["warning"]
-    assert only(client.proposals(source_id=source))["summary"].endswith(again["warning"])
+    listed = only(client.proposals(source_id=source))
+    assert listed["warning"] == again["warning"] and listed["summary"].endswith(again["warning"])

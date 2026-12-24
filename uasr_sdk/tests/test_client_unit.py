@@ -240,6 +240,26 @@ def test_cli_proposals_says_so_when_there_are_none(uasr) -> None:
     assert _ok(uasr("proposals", "--status", "all", "--source", "nowhere")).strip() == "no proposals"
 
 
+def test_cli_proposals_shows_what_to_check_before_approving(monkeypatch) -> None:
+    warning = "The last batch's mean is 4.7 standard errors from the baseline's: check the currency before you approve this."
+    found = [{**_PROPOSALS[0], "warning": warning}, _PROPOSALS[0]]
+    uasr = _cli_against(monkeypatch, lambda request: httpx.Response(200, json={"proposals": found, "count": 2}))
+    lines = _ok(uasr("proposals")).splitlines()
+    assert len(lines) == 3 and lines[1].strip() == warning
+
+
+@pytest.mark.parametrize("ended", [0, 2])
+def test_cli_baseline_says_how_many_approvals_it_ended(monkeypatch, tmp_path, ended) -> None:
+    history = tmp_path / "history.json"
+    history.write_text(json.dumps([{"amount": 1.0}]), encoding="utf-8")
+    uasr = _cli_against(monkeypatch, lambda request: httpx.Response(200, json={
+        "status": "registered", "source_id": "orders", "reference_version": "abc123", "row_count": 1,
+        "columns": ["amount"], "approvals_ended": ended}))
+    out = _ok(uasr("baseline", "orders", "--file", str(history)))
+    assert "registered baseline for 'orders'" in out and ("2 approval(s)" in out) == bool(ended)
+    assert "ends the approvals" in _ok(uasr("baseline", "--help"))
+
+
 def test_cli_approve_proposal_sends_the_decision_and_prints_the_proposal(uasr, sent) -> None:
     out = _ok(uasr("approve-proposal", "p1", "--approver", "alice", "--note", "the vendor moved to cents"))
     assert (sent[-1].method, sent[-1].url.path) == ("POST", "/uasr/proposals/p1/approve")

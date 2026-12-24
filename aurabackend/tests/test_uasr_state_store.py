@@ -38,6 +38,27 @@ def _mkbatch(source_id: str, mu: float = 0.0, n: int = 200, seed: int = 1) -> Ba
 # ────────────────────────────────────────────────────────────────────
 # SourceState serialization
 # ────────────────────────────────────────────────────────────────────
+def test_a_baseline_keeps_its_name_when_it_is_stored_and_read_back():
+    # The name is what a person's approval is given for (repair_proposals): if storing changed it, a restart would end
+    # every approval.
+    rnd = random.Random(3)
+    columns = {
+        "id": lambda i: i, "code": lambda i: f"ORD-{i:07d}", "amount": lambda i: round(rnd.lognormvariate(3, 0.5), 2),
+        "salary": lambda i: 1000 * rnd.randrange(40, 200), "digits": lambda i: rnd.gauss(0, 1),
+        "country": lambda i: rnd.choice(["DE", "US"]), "paid": lambda i: rnd.random() < 0.5, "same": lambda i: 7,
+        "day": lambda i: f"2026-12-{1 + i % 28:02d}", "gaps": lambda i: None if i % 3 else i / 4,
+        "large": lambda i: 10 ** 17 + i, "mixed": lambda i: i if i % 2 else "n/a",
+    }
+    detector = DriftDetector()
+    detector.register_baseline("s", BatchPayload(
+        source_id="s", columns=list(columns), rows=[{c: value(i) for c, value in columns.items()} for i in range(300)]))
+    state = detector._store.load("s")
+    read = SourceState.from_json(state.to_json()).baseline
+    names = {column: dist.identity() for column, dist in state.baseline.items()}
+    assert names.keys() == columns.keys() and names == {column: dist.identity() for column, dist in read.items()}
+    assert len(set(names.values())) == len(columns)
+
+
 class TestSourceStateSerialization:
     def test_empty_roundtrip(self):
         st = SourceState()
