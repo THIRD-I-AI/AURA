@@ -79,17 +79,29 @@ def test_profile_table_refuses_an_injected_name():
     assert not out or "error" in str(out).lower() or out == {}
 
 
-def test_gateway_profile_route_rejects_a_bad_table_name():
+def test_gateway_profile_route_rejects_a_bad_table_name(monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from api_gateway.routers.connections import router
+    from api_gateway.routers import connections
 
+    source = _connector()
+    asked = source.client.queries
+
+    async def _connect():
+        return True
+
+    async def _make(conn_type, config, request):
+        source.connect = _connect
+        return source
+
+    monkeypatch.setattr(connections, "_make_connector", _make)
     app = FastAPI()
-    app.include_router(router, prefix="/api/v1")
+    app.include_router(connections.router, prefix="/api/v1")
     r = TestClient(app).post("/api/v1/connectors/bigquery/profile", json={
         "connector_type": "bigquery", "connector_config": {}, "table_name": "x y; DROP TABLE z"})
     assert r.status_code == 400
+    assert asked == []
 
 
 def test_saved_bigquery_connection_uses_the_dataset_not_the_project_as_database():

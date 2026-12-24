@@ -8,7 +8,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import aiomysql
-from pymysql.constants import CLIENT, CR
+from pymysql.constants import CLIENT, CR, FIELD_TYPE
+from pymysql.converters import decoders
 
 from connectors.sql_limit import with_row_limit  # noqa: E402
 from shared.db_tls import build_ssl_context
@@ -56,6 +57,7 @@ class MySQLConnector(BaseConnector):
                     # BUG-687: for the session, because the driver takes several statements at once and a
                     # COMMIT among them would end a read-only transaction.
                     init_command="SET SESSION TRANSACTION READ ONLY",
+                    conv={**decoders, FIELD_TYPE.BIT: lambda bits: int.from_bytes(bits, "big")},  # Java's booleans
                     minsize=1,
                     maxsize=10,
                 )
@@ -99,6 +101,9 @@ class MySQLConnector(BaseConnector):
         except Exception as e:
             logger.warning("MySQL list_tables failed: %s", e)
             return []
+
+    async def table_reference(self, table_name: str) -> str:
+        return quote_mysql_identifier(table_name)
 
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:
         """Get schema for a MySQL table"""

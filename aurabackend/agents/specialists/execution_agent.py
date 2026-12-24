@@ -1,5 +1,4 @@
 import asyncio
-import datetime
 import decimal
 import os
 import re
@@ -9,6 +8,7 @@ import duckdb
 
 from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent
 from agents.params import ExecutionAgentParams
+from shared.db_values import json_safe
 from shared.sql_expression_guard import reject_logging_sql
 
 
@@ -67,10 +67,7 @@ class ExecutionAgent(BaseAgent):
     description = "Executes generated SQL securely against the database."
 
     def _serialize_value(self, val: Any) -> Any:
-        if isinstance(val, decimal.Decimal): return float(val)
-        if isinstance(val, (datetime.datetime,)): return val.isoformat()
-        if hasattr(val, 'isoformat'): return val.isoformat()
-        return val
+        return float(val) if isinstance(val, decimal.Decimal) else json_safe(val)
 
     async def _run(self, ctx: AgentContext, result: AgentResult) -> AgentResult:
         sql = ""

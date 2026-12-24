@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import os
 import re
 import sys
@@ -19,6 +20,7 @@ from starlette.requests import Request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api_gateway.routers import connections  # noqa: E402
+from shared.sql_identifiers import quote_identifier  # noqa: E402
 
 _N_ROWS = 10
 
@@ -38,6 +40,9 @@ class _UnorderedConnector:
 
     async def disconnect(self) -> bool:
         return True
+
+    async def table_reference(self, table_name):
+        return quote_identifier(table_name)
 
     async def profile_table(self, table_name):
         return {"rows": _N_ROWS}
@@ -155,9 +160,9 @@ def _fake_uasr(monkeypatch, status_code=200):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None, **k):
+        async def post(self, url, content, headers):
             if url.endswith("/uasr/ingest"):
-                sent.extend(r["id"] for r in json["rows"])
+                sent.extend(r["id"] for r in json.loads(content)["rows"])
             return _Resp()
 
     monkeypatch.setattr(connections.httpx, "AsyncClient", _UASR)
@@ -247,6 +252,9 @@ class _FakeConn:
 
     async def fetch(self, *a, **k):
         return []
+
+    async def fetchrow(self, *a):
+        return {"oid": 1, "schema": "public", "name": "orders"}
 
 
 class _FakePool:

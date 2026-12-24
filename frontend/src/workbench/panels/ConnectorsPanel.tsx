@@ -175,14 +175,13 @@ export default function ConnectorsPanel() {
     setSyncResult(null);
     const request = ++pickerSeq.current;
     try {
-      const schema = await connectorService.getSchema(id);
+      const names = await connectorService.listTables(id);
       if (request !== pickerSeq.current) return;
-      const names = Object.keys(schema);
       setTables(names);
       setSelectedTable(names[0] ?? '');
-    } catch {
+    } catch (err) {
       if (request !== pickerSeq.current) return;
-      setSchemaError(`Could not load tables for "${c.name || c.source_id || 'this connection'}".`);
+      setSchemaError(`Could not load tables for "${c.name || c.source_id || 'this connection'}". ${(err as Error).message}`);
       setTables([]);
     }
   }, [pickerRowId, closePicker]);
@@ -197,8 +196,8 @@ export default function ConnectorsPanel() {
       setPickerRowId(null);
       setTables(null);
       setSelectedTable('');
-    } catch {
-      setSyncError(`Could not sync "${selectedTable}" from "${c.name || c.source_id || 'this connection'}".`);
+    } catch (err) {
+      setSyncError(`Could not sync "${selectedTable}" from "${c.name || c.source_id || 'this connection'}". ${(err as Error).message}`);
     } finally {
       setSyncBusyId(null);
     }
