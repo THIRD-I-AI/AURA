@@ -134,6 +134,7 @@ def _local_test_server(monkeypatch):
     ("mysql", _mysql(1044), "may not open this database"),
     ("mysql", _mysql(1040, instead_of_greeting=True), "no free connection"),
     ("mysql", _mysql(3159), "only encrypted"),
+    ("mysql", _mysql(1235), "read-only"),
     ("mysql", _mysql(1105), "server log"),
     ("mysql", lambda sock: None, "closed the connection"),
 ])

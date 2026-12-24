@@ -34,6 +34,7 @@ _BY_CODE = {
     "1040": _FULL,
     "57P03": "The server is starting or shutting down. Try again in a moment.",
     "08003": _HUNG_UP,
+    "1235": "The server cannot be set to read-only, and AURA reads in no other way.",
     "2013": _HUNG_UP,
     "2026": _PLAIN_ONLY,
 }

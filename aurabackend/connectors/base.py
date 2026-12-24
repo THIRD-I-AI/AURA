@@ -8,7 +8,14 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from shared.exceptions import DatabaseError
+
 from .connect_failure import UNKNOWN
+
+
+def refused_query(answer: Any) -> DatabaseError:
+    """The database's own words about the caller's own statement: without them they cannot correct it."""
+    return DatabaseError(f"The database refused the query, which AURA runs read-only and with a LIMIT: {answer}")
 
 
 class SourceType(Enum):
