@@ -25,7 +25,7 @@ const testConnection = connectorService.testConnection as ReturnType<typeof vi.f
 
 // Shaped like GET /connectors/registry. postgresql lists `port` TWICE exactly as
 // the real registry does (the shared base field with no default, then the
-// connector's own with default 5432); bigquery/faiss carry connector-specific
+// connector's own with default 5432); bigquery carries connector-specific
 // fields that travel under `extra` (BUG-170).
 const field = (key: string, label: string, type: string, extra: Record<string, unknown> = {}) =>
   ({ key, label, type, required: false, ...extra });
@@ -257,13 +257,15 @@ describe('ConnectorsPanel', () => {
       expect(screen.queryByText(/bigquery/i)).not.toBeInTheDocument();
     });
 
-    it('offers every available connector, and lists a duplicated registry field once', async () => {
+    // BUG-663: "DuckDB" and "FAISS" were offered (DuckDB as the preselected one), saved, and reported "Connected.
+    // Found 0 tables", because the only thing they can open is an empty in-memory database.
+    it('offers the databases that can hold tables, and lists a duplicated registry field once', async () => {
       const user = userEvent.setup();
       render(<ConnectorsPanel />);
       await openForm(user);
 
       const options = Array.from(screen.getByLabelText('Type').querySelectorAll('option')).map((o) => o.textContent);
-      expect(options).toEqual(['PostgreSQL', 'MySQL', 'DuckDB', 'BigQuery', 'FAISS']);
+      expect(options).toEqual(['PostgreSQL', 'MySQL', 'BigQuery']);
       expect(screen.getAllByTestId('wb-conn-field-port')).toHaveLength(1);
       expect(screen.getByTestId('wb-conn-field-port')).toHaveValue(5432);
       expect(screen.getByTestId('wb-conn-field-password')).toHaveAttribute('type', 'password');
