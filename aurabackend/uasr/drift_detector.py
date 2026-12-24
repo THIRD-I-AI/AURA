@@ -102,13 +102,19 @@ _VOLUME_MIN_BASELINE_ROWS = 100  # too few baseline rows to judge volume below t
 # BUG-573 column roles -- see _infer_role.
 ROLE_IDENTIFIER, ROLE_DATE, ROLE_MEASURE = "identifier", "date", "measure"
 _NO_DISTRIBUTION = frozenset({ROLE_IDENTIFIER, ROLE_DATE})
-_ROLE_MIN_VALUES = 20       # fewer baseline values are no evidence of a role
-_ID_COLLISION_EVIDENCE = 10.0  # expected equal pairs a measure would show (P(none) ~ 5e-5)
-_SPARSE_ID_MIN_VALUES = 100  # unique ints on a sparse range need more values to count
-_SPARSE_ID_BOUND = 4.0       # x the baseline's largest magnitude a keyed id may reach
+_ROLE_MIN_VALUES = 20       # fewer baseline values prove nothing about uniqueness
+# Expected equal pairs a measure would show. From 3 (P(none) ~ 5%) the column is taken for
+# a counter, whose next values lie past these; from 10 (~ 5e-5) it is also proven unique.
+_ID_LIKELY = 3.0
+_ID_COLLISION_EVIDENCE = 10.0
+_SPARSE_ID_MIN_VALUES = 100  # a keyed id makes rows unique only from this many values on
+_SPARSE_ID_BOUND = 4.0       # x the baseline's largest magnitude a keyed id may reach,
+_ID_GROWTH = 100_000         # or this many more ids at the baseline's average distance,
+_ID_GROWTH_SMALL = 10_000_000  # or, after a first load too small to show a table's size, this many
+_OPEN_SET = 0.005            # share of values seen once from which new ones are to be expected
 _MAX_FORMATS = 3            # more shapes than this is no stable format
+_HUGE = 1e300               # no measurement is this large
 _DATE_KINDS = frozenset({"datetime", "date", "Timestamp", "datetime64"})
-_DECLARED_DATE = frozenset({"date", "datetime", "timestamp", "timestamptz", "datetime64", "datetime64[ns]"})
 _DECLARED_NOT_ID = frozenset({"float", "double", "float32", "float64", "real", "bool", "boolean"})
 # heal-acc1 review: a keyed id needs evidence beyond its values -- a declared key,
 # an id-like declared type, or a name whose last word names a key.
@@ -118,15 +124,83 @@ _DECLARED_NOT_ID = frozenset({"float", "double", "float32", "float64", "real", "
 # x1.5 and in-range shifts through. Such a column is a measure unless declared.
 _DECLARED_ID = frozenset({"id", "identifier", "key", "uuid", "guid", "serial", "bigserial", "smallserial"})
 _ID_NAME_WORDS = frozenset({"id", "ids", "key", "pk", "fk", "uuid", "guid"})
+# BUG-699: ...unless the first load is too small to tell (_SPARSE_ID_MIN_VALUES): there an
+# order_no is taken for the counter it mostly is, or the next load would be held for growing.
+_COUNT_NAME_WORDS = frozenset({"no", "nr", "num", "number", "nbr", "seq", "sequence"})
 _NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
+# BUG-698: a value's shape. "*" stands for a run in which letters and digits mix freely
+# (a hash, a base-36 number): how they alternate is chance, not format.
+_MIXED = "*"
+_RUN = re.compile(r"[9A*]+")
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+                   r"|(?=.*(?:9A|A9))[9A]+(?:-[9A]+){4}")  # or its shape in an older baseline
+# A second's fraction loses its trailing zeros in text, and an offset may name minutes.
+_CLOCK_FRACTION = re.compile(r"(?<=\d\d:\d\d:\d\d)\.\d+")
+_CLOCK_OFFSET = re.compile(r"(?<=:\d\d)[+-]\d\d(?::?\d\d)?$")
+_WHOLE_NUMBER = re.compile(r"-?[0-9]{1,38}")
+_PLAIN_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_LAST_NUMBER = re.compile(r"(.*?)([0-9]{1,38})([^0-9]*)", re.DOTALL)
+_DIGITS = re.compile(r"[0-9]+")
+_NUMBER_OR_DAY = re.compile(
+    r"[0-9]+|(?<![a-z])(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
+    r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?"
+    r"|fri(?:day)?|sat(?:urday)?|sun(?:day)?)(?![a-z])", re.IGNORECASE)
 
-def _id_like_name(name: Any) -> bool:
-    """The column's last name word names a key: customer_id, CustomerID, userId,
-    account_key -- not visit_num, order_no (BUG-576), population, bytes or
-    revenue_cents."""
+# BUG-701: numbers that name a time, by a word of the column's name.
+_CALENDAR = {
+    "year": (1900, 2100), "yr": (1900, 2100), "quarter": (1, 4), "qtr": (1, 4), "month": (1, 12),
+    "week": (0, 53), "day": (0, 366), "weekday": (0, 7), "dow": (0, 7), "hour": (0, 24), "minute": (0, 60),
+}
+_MONTH_WORDS = frozenset({"month", "period", "yyyymm", "ym", "date", "key", "id"})
+_MOMENT_WORDS = frozenset({"at", "time", "timestamp", "ts", "epoch", "date", "datetime", "seen", "created", "updated"})
+_MOMENTS = (946_684_800, 4_102_444_800)  # 2000 to 2100 in seconds since 1970
+
+
+def _missing(value: Any) -> bool:
+    """None, or NaN, which is how pandas writes a missing value (BUG-702)."""
+    return value is None or (isinstance(value, (float, np.floating)) and value != value)
+
+
+def _expected_range(name: Any, numbers: List[float]) -> Optional[List[float]]:
+    """The range of a column that names a time as a number (BUG-701), or None.
+
+    20260105 and 202601 are read from the values: few other numbers are all valid
+    dates. A year or an hour also needs its word in the column's name, and so does a
+    moment in seconds; milliseconds and finer are past what other columns count.
+    """
+    words = {w.lower() for w in _NAME_WORD.findall(str(name or ""))}
+    lo, hi = min(numbers), max(numbers)
+    whole = all(float(v).is_integer() for v in numbers)
+    if whole and 19_000_101 <= lo and hi <= 21_001_231 and all(_is_day(int(v)) for v in set(numbers)):
+        return [19_000_101, 21_001_231]
+    if whole and 190_001 <= lo and hi <= 210_012 and all(1 <= int(v) % 100 <= 12 for v in set(numbers)):
+        if words & _MONTH_WORDS:
+            return [190_001, 210_012]
+    if whole:
+        for word in words & _CALENDAR.keys():
+            if _CALENDAR[word][0] <= lo and hi <= _CALENDAR[word][1]:
+                return [float(v) for v in _CALENDAR[word]]
+    for scale in (1, 1e3, 1e6, 1e9):
+        if _MOMENTS[0] * scale <= lo and hi <= _MOMENTS[1] * scale and (scale > 1 or words & _MOMENT_WORDS):
+            return [_MOMENTS[0] * scale, _MOMENTS[1] * scale]
+    return None
+
+
+def _is_day(number: int) -> bool:
+    try:
+        _dt.date(number // 10_000, number // 100 % 100, number % 100)
+        return True
+    except ValueError:
+        return False
+
+
+def _name_ends_in(name: Any, wanted: frozenset) -> bool:
+    """The column's last name word is one of ``wanted``. For _ID_NAME_WORDS: customer_id,
+    CustomerID, userId, account_key -- not visit_num, order_no (BUG-576), population,
+    bytes or revenue_cents."""
     words = _NAME_WORD.findall(str(name or ""))
-    return bool(words) and words[-1].lower() in _ID_NAME_WORDS
+    return bool(words) and words[-1].lower() in wanted
 
 
 def _is_complete_run(batch: BatchPayload) -> bool:
@@ -540,10 +614,10 @@ class DriftDetector:
             # identifier and date columns every later batch's embedding leaves out.
             declared = batch.schema_snapshot or schema or {}
             declared_key = set((batch.metadata or {}).get("key_columns") or [])
+            counters = set((batch.metadata or {}).get("counters") or [])
             for col, dist in distributions.items():
-                values = [r.get(col) for r in batch.rows]
-                dist.role, dist.value_format, dist.value_bound = self._infer_role(
-                    values, dist, declared.get(col), name=col, keyed=col in declared_key)
+                self._infer_role(dist, [r.get(col) for r in batch.rows], declared.get(col),
+                                 name=col, keyed=col in declared_key, counter=col in counters)
             # Also register a reference embedding so semantic drift works
             emb = self._compute_batch_embedding(batch, exclude=self._no_distribution_columns(distributions))
             if emb:
@@ -570,6 +644,10 @@ class DriftDetector:
                     "unique_columns": [
                         c for c in cols
                         if (d := distributions.get(c)) is not None and d.role == ROLE_IDENTIFIER
+                        # BUG-700: a counter, or a keyed whole number that enough rows did
+                        # not repeat; never text that merely held no repeat so far.
+                        and (d.unique or (d.value_kind == "int" and d.sample_size == len(batch.rows)
+                                          and d.distinct_count == d.sample_size >= _SPARSE_ID_MIN_VALUES))
                     ],
                     # BUG-568 review: only a baseline that is itself a whole
                     # run can anchor the volume check -- see _check_volume_drift.
@@ -589,8 +667,8 @@ class DriftDetector:
             for col, dist in distributions.items():
                 prev = (st.baseline or {}).get(col)
                 if dist.role is None and prev is not None and prev.role and prev.value_kind == dist.value_kind:
-                    dist.role, dist.value_format, dist.value_bound = (
-                        prev.role, prev.value_format, prev.value_bound)
+                    for field in ("role", "value_format", "value_bound", "unique", "expected_range"):
+                        setattr(dist, field, getattr(prev, field))
             st.baseline = distributions
             # BUG-568: a distributions-only re-baseline (mapek_worker) carries
             # no row-level facts, so the previous batch's duplicate profile is
@@ -943,7 +1021,7 @@ class DriftDetector:
         for v in values:
             # NaN is how pandas writes a missing value, in an int column too; it
             # says nothing about the column's kind, any more than None does.
-            if v is None or (isinstance(v, (float, np.floating)) and v != v):
+            if _missing(v):
                 continue
             if isinstance(v, (bool, np.bool_)):
                 kinds.add("bool")
@@ -1035,19 +1113,29 @@ class DriftDetector:
 
     @staticmethod
     def _shape(text: str, collapse: bool) -> str:
-        """A value's format: digits as 9, letters as A, everything else as itself.
+        """A value's format: digits as 9, letters as A, everything else as itself. The
+        shape of a shape is itself, so a stored one can be read again.
 
         ``collapse`` merges runs (identifiers: ORD-12 and ORD-0001234 are both
         "A-9"); dates keep every position, since 2024-01-05 and 01-05-2024 differ
         only in where the digits sit.
+
+        BUG-698: where chance decides, there is no format. A run that alternates three
+        times or more is "*", as is every part of a UUID; a moment in time has the same
+        shape with and without a fraction of a second, and at any offset.
         """
+        if collapse and _UUID.fullmatch(text):
+            return "-".join(_MIXED * 5)
+        if not collapse:
+            text = _CLOCK_OFFSET.sub("+99", _CLOCK_FRACTION.sub("", text))
         out: List[str] = []
         for ch in text:
             c = "9" if ch.isdigit() else "A" if ch.isalpha() else ch
             if collapse and out and out[-1] == c and c in "9A":
                 continue
             out.append(c)
-        return "".join(out)
+        shape = "".join(out)
+        return _RUN.sub(lambda m: _MIXED if len(m[0]) > 3 or _MIXED in m[0] else m[0], shape) if collapse else shape
 
     @staticmethod
     def _is_iso_date(text: str) -> bool:
@@ -1063,8 +1151,32 @@ class DriftDetector:
 
     @classmethod
     def _formats(cls, values: List[str], collapse: bool) -> Optional[List[str]]:
-        shapes = sorted({cls._shape(v, collapse) for v in values})
-        return shapes if len(shapes) <= _MAX_FORMATS else None
+        """The formats of a baseline's values, or None when there are too many to be one.
+        Identifiers whose shapes differ only in how a run alternates share a format, with
+        "*" for that run (BUG-698)."""
+        shapes = {cls._shape(v, collapse) for v in values}
+        if collapse:
+            frames: Dict[Tuple[str, ...], List[List[str]]] = {}
+            for s in shapes:
+                frames.setdefault(tuple(_RUN.split(s)), []).append(_RUN.findall(s))
+            shapes = set()
+            for between, runs in frames.items():
+                same = [kinds[0] if len(set(kinds)) == 1 else _MIXED for kinds in zip(*runs)]
+                shapes.add("".join(text + run for text, run in zip(between, [*same, ""])))
+        return sorted(shapes) if len(shapes) <= _MAX_FORMATS else None
+
+    @staticmethod
+    def _new_shapes_by_chance(new: Counter, known: int, n1: int, n0: int) -> bool:
+        """Whether an ``n1``-value batch may hold these shapes, which none of the
+        baseline's ``n0`` values has, though nothing changed (BUG-698): a ZIP+4, a phone
+        extension or a "-rc1" is rare, not wrong. The three most frequent of them count;
+        the choice among all shapes is paid for."""
+        k = 0
+        for picked, (_, count) in enumerate(new.most_common(3), start=1):
+            k += count
+            if 3 * math.comb(len(new) + known, picked) * _beyond_range_tail(k, n1, n0) < _SIG_P:
+                return False
+        return True
 
     @staticmethod
     def _expected_int_collisions(ints: List[int]) -> float:
@@ -1077,6 +1189,8 @@ class DriftDetector:
         identifier on it is unique beyond what chance gives a measurement.
         """
         n = len(ints)
+        if n < 2:
+            return 0.0
         lo = min(ints)
         try:
             offsets = np.asarray([v - lo for v in ints], dtype=np.int64)
@@ -1093,61 +1207,149 @@ class DriftDetector:
         return n * (n - 1) / 2 * sum_p2
 
     def _infer_role(
-        self, values: List[Any], dist: ColumnDistribution, declared: Any = None,
-        name: Any = None, keyed: bool = False,
-    ) -> Tuple[str, Optional[List[str]], Optional[float]]:
-        """``(role, value_format, value_bound)`` of a column, from its baseline values
-        and declared type (BUG-573).
+        self, dist: ColumnDistribution, values: List[Any], declared: Any = None,
+        name: Any = None, keyed: bool = False, counter: bool = False,
+    ) -> None:
+        """Set what a column is on its baseline ``dist``, from its values, its declared
+        type and its name (BUG-573).
 
-        * date -- datetime values, or text that is all ISO dates/timestamps;
-        * identifier -- no nulls, at least 20 values, every value distinct, and
-          - text: a stable format with digits in it (at most three shapes;
-            ORD-0001234 is "A-9"), which free text such as names does not have;
-          - integers: uniqueness no measurement has by chance -- a smooth density
-            over the same range would have shown >= 10 equal pairs (a sequence);
-          - or integers unique over >= 100 values on a sparse range (a keyed id).
-            Values alone cannot tell that from a wide integer measure (population,
-            byte counts, cents), which would then go unchecked but for a 4x bound,
-            so it also needs evidence beyond the values: the column is in the
-            batch's declared ``key_columns``, its declared type names a key
-            (``id``, ``uuid``, ``serial``...), or its name ends in a word that
-            names a key (customer_id, CustomerID, account_key) -- not a count or
-            ordinal word (BUG-576: visit_num, total_number and seat_no are
-            measures unless declared). It still gets ``value_bound``: a value
-            past 4x the baseline's largest magnitude is a format change. Row order
-            and the shape of the value set are no evidence (PR #806 reviews: as
-            evidence they quarantined clean batches of sparse ids and let a unique
-            integer measure skip its checks).
-          Floats and booleans are never identifiers.
-        * measure -- everything else: compared statistically, as before.
+        * date -- datetime values, or text that is all ISO dates or timestamps;
+        * identifier -- a column whose next values are not drawn from these, so that
+          there is no distribution to compare:
+          - whole numbers without a repeat, where a measurement would show one: a
+            smooth density over the same range gives >= 3 equal pairs (a counter);
+          - whole numbers with evidence beyond the values: the batch's declared
+            ``key_columns``, a declared type that names a key (``id``, ``uuid``,
+            ``serial``...), a name whose last word does (customer_id, CustomerID,
+            account_key; not a count or an ordinal, BUG-576: visit_num, total_number and
+            seat_no are measures unless declared), or a leading zero. Values alone
+            cannot tell these from a wide measure (population, byte counts, cents). They
+            get a ``value_bound``, past which a value is a format change. They may repeat
+            when they name rows of another table that is still growing (BUG-699), but a
+            closed set of them (a status, a store) stays a measure;
+          - text without a repeat, in a stable format with digits (ORD-0001234 is
+            "A-9"), which free text such as names does not have; or with repeats, when
+            its name or being a UUID says that it names rows, as a session's id does;
+        * measure -- everything else: compared statistically. A year, a month or a
+          moment kept as a number also gets its ``expected_range`` (BUG-701).
+
+        Whole numbers may arrive as text: DuckDB's HUGEINT and wide DECIMAL do
+        (BUG-699). Row order and the shape of the value set are no evidence (PR #806
+        reviews: as evidence they quarantined clean batches of sparse ids and let a
+        unique integer measure skip its checks).
+
+        ``unique`` says that the baseline proves uniqueness (BUG-700): a counter with
+        >= 10 expected equal pairs and none seen, or one the pipeline saw in the whole
+        load that the baseline is a sample of (``counter``). "No repeat so far" is no
+        proof: 40 emails never repeat.
         """
-        present = [v for v in values if v is not None and not (isinstance(v, float) and v != v)]
-        kind = dist.value_kind
-        decl = str(declared or "").strip().lower()
+        present = [v for v in values if not _missing(v)]
+        kind, decl = dist.value_kind, str(declared or "").strip().lower()
+        dist.role, dist.unique = ROLE_MEASURE, False
         if not present:
-            return ROLE_MEASURE, None, None
+            return
         if kind in _DATE_KINDS:
-            return ROLE_DATE, None, None
+            dist.role = ROLE_DATE
+            return
         if kind == "str" and all(self._is_iso_date(v) for v in present):
-            if len(present) >= _ROLE_MIN_VALUES or decl in _DECLARED_DATE:
-                return ROLE_DATE, self._formats(present, collapse=False), None
-        if (
-            kind not in ("str", "int")
-            or len(present) < _ROLE_MIN_VALUES or len(present) != len(values)
-            or decl in _DECLARED_NOT_ID or len(set(present)) != len(present)
-        ):
-            return ROLE_MEASURE, None, None
-        if kind == "str":
-            fmt = self._formats(present, collapse=True)
-            if fmt is not None and all("9" in f for f in fmt):
-                return ROLE_IDENTIFIER, fmt, None
-            return ROLE_MEASURE, None, None
-        ints = [int(v) for v in present]
-        if self._expected_int_collisions(ints) >= _ID_COLLISION_EVIDENCE:
-            return ROLE_IDENTIFIER, None, None
-        if len(ints) >= _SPARSE_ID_MIN_VALUES and (keyed or decl in _DECLARED_ID or _id_like_name(name)):
-            return ROLE_IDENTIFIER, None, float(_SPARSE_ID_BOUND * max(abs(v) for v in ints))
-        return ROLE_MEASURE, None, None
+            dist.role, dist.value_format = ROLE_DATE, self._formats(present, collapse=False)
+            return
+        if kind in ("int", "float") and dist.mean is None:
+            return  # no finite number among them, or one no float can hold
+        numbers = self._whole_numbers(present, kind)
+        if numbers is not None and not (kind == "int" and decl in _DECLARED_NOT_ID):
+            distinct = len(set(numbers)) == len(numbers)
+            small = len(numbers) < _SPARSE_ID_MIN_VALUES
+            named = (keyed or _name_ends_in(name, _ID_NAME_WORDS) or (kind != "float" and decl in _DECLARED_ID)
+                     or (small and _name_ends_in(name, _COUNT_NAME_WORDS))
+                     or (kind == "str" and any(len(v) > 1 and v[0] == "0" for v in present)))
+            pairs = self._expected_int_collisions(numbers) if distinct and kind != "float" else 0.0
+            if counter or pairs >= _ID_LIKELY:
+                dist.role = ROLE_IDENTIFIER
+                dist.unique = counter or (pairs >= _ID_COLLISION_EVIDENCE and len(numbers) >= _ROLE_MIN_VALUES)
+            elif (span := _expected_range(name, numbers)) is not None:
+                dist.expected_range = span
+            elif named and (distinct or small or self._open_set(numbers)):
+                lo, hi = min(numbers), max(numbers)
+                growth = _ID_GROWTH_SMALL if small else _ID_GROWTH
+                dist.role = ROLE_IDENTIFIER
+                dist.value_bound = float(max(_SPARSE_ID_BOUND * max(abs(lo), abs(hi)),
+                                             hi + growth * max(1.0, (hi - lo) / len(numbers))))
+            if dist.role == ROLE_IDENTIFIER and kind == "str":
+                dist.value_format = self._formats(present, collapse=True)
+            return
+        if kind == "float":
+            finite = [float(v) for v in present if math.isfinite(v)]
+            dist.expected_range = _expected_range(name, finite) if finite else None
+        elif kind == "str" and all(_DIGITS.search(v) for v in present):
+            formats = self._formats(present, collapse=True)
+            if formats is None or all(_PLAIN_NUMBER.fullmatch(v) for v in present):
+                return
+            distinct = len(set(present)) == len(present)
+            names_rows = (keyed or decl in _DECLARED_ID or _name_ends_in(name, _ID_NAME_WORDS)
+                          or formats == ["-".join(_MIXED * 5)])
+            if (distinct and len(present) >= _ROLE_MIN_VALUES) or (
+                    names_rows and (len(present) < _SPARSE_ID_MIN_VALUES or self._open_set(present))):
+                dist.role, dist.value_format = ROLE_IDENTIFIER, formats
+                dist.unique = distinct and self._counts_up(present)
+
+    @staticmethod
+    def _whole_numbers(present: List[Any], kind: Optional[str]) -> Optional[List[int]]:
+        if kind == "int":
+            return [int(v) for v in present] if all(abs(v) < 10 ** 38 for v in present) else None
+        if kind == "float" and all(math.isfinite(v) and float(v).is_integer() for v in present):
+            return [int(v) for v in present]
+        if kind == "str" and all(_WHOLE_NUMBER.fullmatch(v) for v in present):
+            return [int(v) for v in present]
+        return None
+
+    @staticmethod
+    def _open_set(values: List[Any]) -> bool:
+        """Whether more values are to come than the baseline has: the share of values seen
+        once estimates how often the next row brings a new one (Good-Turing). One single
+        value is a load's own number, and says nothing about the next load's."""
+        counts = Counter(values).values()
+        return len(counts) == 1 or sum(c == 1 for c in counts) >= max(2, _OPEN_SET * len(values))
+
+    @classmethod
+    def _counts_up(cls, values: List[str]) -> bool:
+        """Whether text ids carry a counter, so that they never repeat (BUG-700): their
+        last numbers, among ids equal but for it (INV-2026-0001), leave no gaps a chance
+        draw would. A few such ids (the seconds of one minute) show no counter."""
+        groups: Dict[Tuple[str, str], List[int]] = {}
+        for v in values:
+            if (m := _LAST_NUMBER.fullmatch(v)) is None:
+                return False
+            groups.setdefault((m[1], m[3]), []).append(int(m[2]))
+        return sum(cls._expected_int_collisions(g) for g in groups.values()
+                   if len(g) >= _ROLE_MIN_VALUES) >= _ID_COLLISION_EVIDENCE
+
+    @staticmethod
+    def for_batch(baseline: Dict[str, ColumnDistribution], rows: List[Dict[str, Any]]) -> Dict[str, ColumnDistribution]:
+        """The baseline as it judges ``rows``: a year, a month or a moment in time that is
+        a possible one is compared like a date, not at all (BUG-701). One value past the
+        expected range, or a fraction where the baseline has whole numbers, and the column
+        is a measurement again, whose unit faults are found and repaired."""
+        out = dict(baseline)
+        for col, dist in baseline.items():
+            if dist.expected_range is None:
+                continue
+            lo, hi = dist.expected_range
+            try:
+                values = [float(v) for r in rows if not _missing(v := r.get(col))]
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if all(lo <= v <= hi and (dist.decimals != 0 or v.is_integer()) for v in values):
+                out[col] = dist.model_copy(update={"role": ROLE_DATE})
+        return out
+
+    @staticmethod
+    def _proven_unique(dist: ColumnDistribution) -> bool:
+        """BUG-700. A baseline recorded before ``unique`` proved it for whole numbers
+        without a ``value_bound`` only."""
+        if dist.unique is None:
+            return dist.value_kind == "int" and dist.value_bound is None
+        return dist.unique
 
     @staticmethod
     def _no_distribution_columns(baseline: Optional[Dict[str, ColumnDistribution]]) -> set:
@@ -1156,8 +1358,8 @@ class DriftDetector:
     def _format_changes(
         self, batch: BatchPayload, baseline: Optional[Dict[str, ColumnDistribution]],
     ) -> Dict[str, Dict[str, Any]]:
-        """Identifier and date columns holding a value of a shape their baseline never
-        had, or a keyed id's value past its ``value_bound``."""
+        """Identifier and date columns holding more values of a shape their baseline never
+        had than chance explains, or a keyed id's value past its ``value_bound``."""
         out: Dict[str, Dict[str, Any]] = {}
         for col, dist in (baseline or {}).items():
             if dist.role not in _NO_DISTRIBUTION:
@@ -1169,17 +1371,18 @@ class DriftDetector:
                 if over:
                     out[col] = {"value_bound": dist.value_bound, "values_over_bound": len(over),
                                 "example": over[0]}
-                continue
+                    continue
             if not dist.value_format:
                 continue
-            allowed = set(dist.value_format)
             collapse = dist.role == ROLE_IDENTIFIER
-            new = sorted({
-                self._shape(v, collapse) for r in batch.rows
-                if isinstance(v := r.get(col), str)
-            } - allowed)
-            if new:
-                out[col] = {"baseline_formats": list(dist.value_format), "new_formats": new[:5]}
+            known = re.compile("|".join(
+                re.escape(self._shape(f, collapse)).replace(re.escape(_MIXED), _RUN.pattern)
+                for f in dist.value_format))
+            shapes = Counter(self._shape(v, collapse) for r in batch.rows if isinstance(v := r.get(col), str))
+            new = Counter({s: k for s, k in shapes.items() if not known.fullmatch(s)})
+            if new and not self._new_shapes_by_chance(
+                    new, len(dist.value_format), shapes.total(), int(dist.sample_size or 0)):
+                out[col] = {"baseline_formats": list(dist.value_format), "new_formats": sorted(new)[:5]}
         return out
 
     def _schema_intent_covers(
@@ -1282,16 +1485,13 @@ class DriftDetector:
         if not baseline or not batch.rows:
             return None, False
 
+        baseline = self.for_batch(baseline, batch.rows)
         # BUG-564: bin each numeric column on the BASELINE's edges. Binning a
         # batch on its own min/max made bin i cover different values in the
         # two histograms, so a clean batch of another size (a wider or
         # narrower range) read as drift, and a pure shift of the whole range
         # read as no drift at all.
-        bin_edges = {
-            col: edges for col, dist in baseline.items()
-            if (edges := self._baseline_edges(dist.histogram)) is not None
-        }
-        batch_dists = self._compute_distributions(batch, bin_edges=bin_edges)
+        batch_dists = self._compute_distributions(batch, baseline)
         drifted_cols: List[str] = []
         kl_values: Dict[str, float] = {}
         col_stats: Dict[str, Dict[str, Any]] = {}
@@ -1332,17 +1532,17 @@ class DriftDetector:
                 # handful of rows past the baseline's range reaches by chance.
                 significant = self._aligned_drift_p(
                     batch_dist.histogram["counts"], ref_dist.histogram["counts"]) < _SIG_P
+            elif "categories" in batch_dist.histogram and "categories" in ref_dist.histogram:
+                labels, ref_labels = self._numbered_as_one(
+                    batch_dist.histogram["categories"], ref_dist.histogram["categories"])
+                kl = self._kl_divergence({"categories": labels}, {"categories": ref_labels})
+                # BUG-579: the plug-in KL of a few labels is mostly sampling
+                # noise (one 'pending' row of a 3-label column scores ~1, past
+                # any zeta), so a label mix must also pass a 1e-6 G-test.
+                significant = tested = self._categorical_significant(labels, ref_labels)
             else:
                 kl = self._kl_divergence(batch_dist.histogram, ref_dist.histogram)
-                if (kl != _KIND_CHANGE_KL and "categories" in batch_dist.histogram
-                        and "categories" in ref_dist.histogram):
-                    # BUG-579: the plug-in KL of a few labels is mostly sampling
-                    # noise (one 'pending' row of a 3-label column scores ~1, past
-                    # any zeta), so a label mix must also pass a 1e-6 G-test.
-                    significant = self._categorical_significant(
-                        batch_dist.histogram["categories"], ref_dist.histogram["categories"])
-                    tested = significant
-                elif kl != _KIND_CHANGE_KL:
+                if kl != _KIND_CHANGE_KL:
                     # BUG-579: a caller-supplied numeric histogram with no edges is
                     # compared bin index to bin index, with no test at all; below one
                     # bin's worth of rows that comparison is noise.
@@ -1350,13 +1550,10 @@ class DriftDetector:
             # BUG-579 adversarial review: an infinite value in a column whose baseline
             # is all finite has probability 0 under any finite distribution -- proof
             # on its own, like a change of kind. The rank test drops it, and the
-            # past-range test counted it as one more row past the max.
-            if (
-                batch_dist.mean is not None and not math.isfinite(batch_dist.mean)
-                and ref_dist.mean is not None and math.isfinite(ref_dist.mean)
-                and ref_dist.std is not None and math.isfinite(ref_dist.std)
-                and np.isinf(self._numeric_values(batch, col_name)).any()
-            ):
+            # past-range test counted it as one more row past the max. A baseline that
+            # has some says that the source writes them (BUG-702).
+            if (batch_dist.histogram.get("infinite") and ref_dist.mean is not None
+                    and not (ref_dist.histogram or {}).get("infinite")):
                 kl, significant = _KIND_CHANGE_KL, True
             kind_changed = kind_changed or kl == _KIND_CHANGE_KL
 
@@ -1407,7 +1604,7 @@ class DriftDetector:
                 if not significant and ref_dist.std > _EPS and (loc_shift > 2.0 or untested):
                     # BUG-579 adversarial review: the values as _compute_distributions
                     # read them -- "112.50" is a number there, so it is one here.
-                    arr = self._numeric_values(batch, col_name)
+                    arr = self._as_numbers([v for r in batch.rows if not _missing(v := r.get(col_name))], ref_dist)
                     rank = self._rank_shift(arr[np.isfinite(arr)].tolist(), ref_dist)
                     significant = rank is not None
                 if significant and loc_shift > 2.0:
@@ -1583,10 +1780,33 @@ class DriftDetector:
             ref = baseline.get(col)
             if ref is None or ref.role in _NO_DISTRIBUTION or "categories" not in (ref.histogram or {}):
                 continue
-            counts = Counter(str(v) for r in batch.rows if (v := r.get(col)) is not None)
-            if counts and self._categorical_significant(counts, ref.histogram["categories"]):
+            counts = Counter(str(v) for r in batch.rows if not _missing(v := r.get(col)))
+            if counts and self._categorical_significant(
+                    *self._numbered_as_one(counts, ref.histogram["categories"])):
                 return True
         return False
+
+    @staticmethod
+    def _numbered_as_one(labels: Dict[str, int], known: Dict[str, int]) -> Tuple[Dict[str, int], Dict[str, int]]:
+        """Both label counts, with labels that differ only in their numbers, months or
+        weekdays as one where the batch brings a new one (BUG-701): a file name
+        (orders_2026-01-05.csv), a period (2026-Q1, March) or a customer (C-0042) of its own
+        is what a load brings, not a change of labels. While every label is a known one they
+        stay apart, so a moved mix of size codes (S1, S2) is still seen."""
+        def frame(label: str) -> str:
+            return _NUMBER_OR_DAY.sub(lambda m: "9" if m[0][0].isdigit() else "M", label)
+
+        new = {f for k in labels if k not in known and (f := frame(k)) != k} & {frame(k) for k in known}
+        if not new:
+            return labels, known
+
+        def merged(counts: Dict[str, int]) -> Dict[str, int]:
+            out: Counter = Counter()
+            for k, n in counts.items():
+                out[f if (f := frame(k)) in new else k] += n
+            return out
+
+        return merged(labels), merged(known)
 
     # ────────────────────────────────────────────────────────────────
     # Data-quality drift — null rate, volume, duplicates (BUG-568)
@@ -1626,15 +1846,14 @@ class DriftDetector:
                 continue
             n0 = max(int(round(dist.sample_size / (1.0 - dist.null_rate))), dist.sample_size)
             k0 = n0 - dist.sample_size
-            k1 = sum(1 for r in batch.rows if r.get(col) is None)
-            # BUG-573: an identifier is null-free by construction (_infer_role), so a
-            # null in one is a fault however few: no sampling noise explains it.
-            # heal-acc1 review: only where the values prove it is an id (a sequence
-            # or a stable text code) or it is a declared key; a keyed id known by
-            # its name alone may be an optional reference, so it gets the z-test.
+            k1 = sum(1 for r in batch.rows if _missing(r.get(col)))
+            # BUG-573: a null in an identifier that had none is a fault however few: no
+            # sampling noise explains it. heal-acc1 review: only where the baseline
+            # proves that every row has its own (_proven_unique) or it is a declared
+            # key; any other id may be an optional reference, so it gets the z-test.
             exact = (
                 dist.role == ROLE_IDENTIFIER and k0 == 0 and k1 > 0
-                and (dist.value_bound is None or col in declared_key)
+                and (self._proven_unique(dist) or col in declared_key)
             )
             p0 = (k0 + 1) / (n0 + 2)
             p1 = (k1 + 1) / (n1 + 2)
@@ -1761,7 +1980,9 @@ class DriftDetector:
         * No key, but the baseline had no duplicate and an identifier column makes its
           rows unique by construction: any duplicate row in a batch is a fault --
           exact, with no statistical floor, which let 15 copies in 300 rows through.
-        * An identifier column (BUG-573) repeats a value: the same, exactly.
+        * An identifier column that is proven unique (BUG-573, BUG-700) repeats a value:
+          the same, exactly. Text that had no repeat so far takes the test below, on the
+          column alone.
         * Otherwise the batch's equal-pair count must exceed what the baseline's
           own repeat rate explains at the batch's size (_expected_pairs_bound).
           Comparing duplicate RATES directly would be wrong: data with a finite
@@ -1782,12 +2003,15 @@ class DriftDetector:
             # wide measure that repeats by chance; its duplicated rows still alarm.
             if (
                 dist.role == ROLE_IDENTIFIER and dist.value_bound is None and col in present
+                and dist.distinct_count == dist.sample_size
             ):
                 # A missing value (None, NaN) is no id value to repeat (PR #806 review 6).
-                values = [repr(v) for r in batch.rows
-                          if (v := r.get(col)) is not None and not (isinstance(v, float) and v != v)]
-                if len(set(values)) < len(values):
-                    repeated_ids[col] = len(values) - len(set(values))
+                counts = Counter(repr(v) for r in batch.rows if not _missing(v := r.get(col)))
+                pairs = sum(c * (c - 1) // 2 for c in counts.values())
+                n0 = int(dist.sample_size or 0)
+                if pairs and (self._proven_unique(dist) or (
+                        n0 >= 2 and pairs > self._expected_pairs_bound(n0, 0, 0, counts.total()))):
+                    repeated_ids[col] = counts.total() - len(counts)
         key = list(profile.get("key_columns") or [])
         cols = key or list(profile["columns"])
         k1, rows_fault, expected_upper, dup_rows, in_run = 0, False, None, 0, 0
@@ -1806,7 +2030,10 @@ class DriftDetector:
         elif not key and set(cols) <= present and n1 >= 2:
             n0, k0 = int(profile["rows"]), int(profile["equal_pairs"])
             k1 = self._equal_row_pairs(batch, cols)
-            if k0 == 0 and profile.get("unique_columns"):
+            unique = profile.get("unique_columns")
+            # BUG-700: rows that miss the value which makes a row unique may be alike.
+            if k0 == 0 and unique and self._equal_row_pairs(batch.model_copy(update={
+                    "rows": [r for r in batch.rows if any(not _missing(r.get(c)) for c in unique)]}), cols):
                 expected_upper = 0.0
             elif n0 >= 2:
                 expected_upper = self._expected_pairs_bound(
@@ -1980,13 +2207,13 @@ class DriftDetector:
     def _compute_distributions(
         self,
         batch: BatchPayload,
-        bin_edges: Optional[Dict[str, List[float]]] = None,
+        baseline: Optional[Dict[str, ColumnDistribution]] = None,
     ) -> Dict[str, ColumnDistribution]:
         """Build column-level distributions from batch rows.
 
-        ``bin_edges`` maps a column to a baseline's histogram edges; a numeric
-        column listed there is binned on those edges (see
-        ``_histogram_on_edges``) instead of its own range.
+        With a ``baseline`` each column is read as the baseline's is: a numeric one is
+        binned on its edges (see ``_histogram_on_edges``) instead of on its own range,
+        and one of labels stays one of labels.
         """
         if not batch.rows:
             return {}
@@ -1995,47 +2222,70 @@ class DriftDetector:
         result: Dict[str, ColumnDistribution] = {}
 
         for col in columns:
-            values = [row.get(col) for row in batch.rows if row.get(col) is not None]
+            values = [v for row in batch.rows if not _missing(v := row.get(col))]
             if not values:
                 continue
 
             dist = ColumnDistribution(
-                column_name=col, sample_size=len(values), value_kind=self._value_kind(values))
+                column_name=col, sample_size=len(values), value_kind=self._value_kind(values),
+                null_rate=1.0 - len(values) / max(len(batch.rows), 1))
+            ref = (baseline or {}).get(col)
+            numbers = self._as_numbers(values, ref)
 
-            # Numeric vs categorical: attempt a single vectorized float cast.
-            # np.asarray(..., dtype=float) raises if ANY value is non-numeric,
-            # preserving the previous all-or-nothing type detection while
-            # replacing three O(n) Python passes (per-element float(),
-            # sum-of-squares, set()) with GIL-releasing numpy kernels.
-            numeric_arr = None
-            try:
-                numeric_arr = np.asarray(values, dtype=float)
-            except (ValueError, TypeError):
-                numeric_arr = None
-
-            if numeric_arr is not None and numeric_arr.size:
-                # Numeric distribution (population std, ddof=0 — matches prior)
-                dist.mean = float(numeric_arr.mean())
-                dist.std = float(numeric_arr.std())
-                dist.null_rate = 1.0 - len(values) / max(len(batch.rows), 1)
-                distinct = np.unique(numeric_arr)
-                dist.distinct_count = int(distinct.size)
-                dist.decimals = self._recorded_decimals(distinct)
-                if bin_edges and col in bin_edges:
-                    dist.histogram = self._histogram_on_edges(numeric_arr, bin_edges[col])
-                else:
-                    dist.histogram = self._build_numeric_histogram(numeric_arr)
+            if numbers is not None:
+                # BUG-702: an infinity, or the largest float that some systems write for
+                # "missing", has no place in a mean or a histogram.
+                finite = numbers[np.abs(numbers) < _HUGE]
+                edges = self._baseline_edges(ref.histogram) if ref is not None else None
+                dist.histogram = (self._histogram_on_edges(finite, edges) if edges is not None
+                                  else self._build_numeric_histogram(finite))
+                if finite.size:
+                    # Numeric distribution (population std, ddof=0 — matches prior)
+                    dist.mean = float(finite.mean())
+                    dist.std = float(finite.std())
+                    distinct = np.unique(finite)
+                    dist.distinct_count = int(distinct.size)
+                    dist.decimals = self._recorded_decimals(distinct)
+                if finite.size < numbers.size:
+                    dist.histogram["infinite"] = int((np.abs(numbers) >= _HUGE).sum())
             else:
                 # Categorical distribution
-                str_vals = [str(v) for v in values]
-                counts = Counter(str_vals)
+                counts = Counter(str(v) for v in values)
                 dist.distinct_count = len(counts)
-                dist.null_rate = 1.0 - len(values) / max(len(batch.rows), 1)
                 dist.histogram = {"categories": dict(counts)}
 
             result[col] = dist
 
         return result
+
+    @classmethod
+    def _as_numbers(cls, values: List[Any], ref: Optional[ColumnDistribution] = None) -> Optional[np.ndarray]:
+        """The values as numbers, or None for a column of labels: one vectorized cast,
+        which raises if any value is no number.
+
+        BUG-703: against a baseline ``ref`` of numbers, the odd value that is none (a
+        ZIP+4, "N/A") is left out while chance explains how many there are; against one
+        of labels, a batch that happens to be all numbers is labels too. Either used to
+        read as a change of the whole column's kind.
+        """
+        if ref is not None and "categories" in (ref.histogram or {}):
+            return None
+        try:
+            return np.asarray(values, dtype=float)
+        except (ValueError, TypeError, OverflowError):
+            pass
+        if ref is None or cls._baseline_edges(ref.histogram or {}) is None:
+            return None
+        numbers = []
+        for v in values:
+            try:
+                numbers.append(float(v))
+            except (ValueError, TypeError, OverflowError):
+                pass
+        odd = len(values) - len(numbers)
+        if not numbers or _beyond_range_tail(odd, len(values), int(ref.sample_size or 0)) < _SIG_P:
+            return None
+        return np.asarray(numbers)
 
     @staticmethod
     def _build_numeric_histogram(values, bins: int = _DEFAULT_BINS) -> Dict[str, Any]:
@@ -2054,10 +2304,10 @@ class DriftDetector:
         min_val = float(arr.min())
         max_val = float(arr.max())
 
-        if min_val == max_val:
+        bin_width = (max_val - min_val) / bins
+        if bin_width == 0:  # one value, or values too close together to divide
             return {"bins": [min_val], "counts": [int(arr.size)]}
 
-        bin_width = (max_val - min_val) / bins
         bin_edges = [min_val + i * bin_width for i in range(bins + 1)]
         width = DriftDetector._edge_width(bin_edges)
         idx = np.minimum(((arr - min_val) / width).astype(np.int64), bins - 1)
@@ -2206,13 +2456,6 @@ class DriftDetector:
         return bool(g_stat > _chi2_crit(max(len(keys) - 1, 1)))
 
     @staticmethod
-    def _numeric_values(batch: BatchPayload, col: str) -> np.ndarray:
-        """A numeric column's non-null values cast to float exactly as
-        ``_compute_distributions`` cast them (numeric strings included); call it
-        only for a column it found numeric."""
-        return np.asarray([v for row in batch.rows if (v := row.get(col)) is not None], dtype=float)
-
-    @staticmethod
     def _interior_groups(n0: float, n1_in: float, nbins: int) -> int:
         """How many merged interior bins ``_aligned_drift_p`` tests: >= _MIN_ROWS_PER_BIN
         rows of the smaller sample each; fewer than 2 is no test."""
@@ -2289,9 +2532,10 @@ class DriftDetector:
         (``_rank_sum_significant``, BUG-579 re-review), |z| > _SHIFT_Z by the normal
         approximation when both have more.
 
-        A unique int column is an identifier (BUG-573): never shifted.
+        A unique int column is an identifier (BUG-573): never shifted. Nor is any other
+        identifier or date (BUG-699).
         """
-        if dist.mean is None:
+        if dist.mean is None or dist.role in _NO_DISTRIBUTION:
             return None
         edges = DriftDetector._baseline_edges(dist.histogram or {})
         if edges is None:
@@ -2667,7 +2911,7 @@ class DriftDetector:
                 saw_value = True
                 try:
                     float(val)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     is_numeric = False
                     break
             if saw_value and not is_numeric:

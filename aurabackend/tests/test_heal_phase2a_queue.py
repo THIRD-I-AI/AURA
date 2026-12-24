@@ -256,15 +256,15 @@ async def test_unrelated_drift_does_not_roll_back_a_correct_repair():
     _register(source)
     await _deploy_rescale(source)
 
-    # amount is in cents again (the repair proves again), AND customer_id shifted by a
-    # million, a second fault no rule can prove: the batch is quarantined for it, but
-    # that is not the rescale's regression.
-    sent = [{**r, "customer_id": r["customer_id"] + 1_000_000} for r in _x100(_rows(300, 140))]
+    # amount is in cents again (the repair proves again), AND every row has a status the
+    # baseline never had, a second fault no rule can prove: the batch is quarantined for
+    # it, but that is not the rescale's regression.
+    sent = [{**r, "status": "archived"} for r in _x100(_rows(300, 140))]
     out = await _heal(source, sent)
 
     assert out["rows"] == [] and out["healed"] is False
     _accounted(out, sent)
-    assert "customer_id" in out["quarantined_rows"][0]["reason"]
+    assert "status" in out["quarantined_rows"][0]["reason"]
     assert out["canary"]["rolled_back"] == []
     (watch,) = service._canary.watches(source)
     assert watch.batches_seen == 1 and watch.status == "watching"
@@ -416,9 +416,10 @@ async def test_two_deployments_for_one_source_each_get_their_own_canary():
     assert status["rescale"].status == "deployed" and status["rescale"].batches_seen == N
     assert status["retype"].status == "watching" and status["retype"].batches_seen == 2
 
-    # Now the retyped column regresses: customer_id casts back, but its values are off
-    # the baseline. Only the retype is rolled back; the kept rescale stands.
-    bad = [{**r, "customer_id": str(int(r["customer_id"]) + 1_000_000)} for r in second_fault(173)]
+    # Now the retyped column regresses: customer_id casts back, but its values are past
+    # any id the baseline's can grow to. Only the retype is rolled back; the kept
+    # rescale stands.
+    bad = [{**r, "customer_id": str(int(r["customer_id"]) + 1_000_000_000)} for r in second_fault(173)]
     out = await _heal(source, bad, schema=retyped)
     assert [(w["type"], w["column"]) for w in out["canary"]["rolled_back"]] == [("retype", "customer_id")]
     status = {r.repair_type: r.status for r in await _watch_rows(source)}

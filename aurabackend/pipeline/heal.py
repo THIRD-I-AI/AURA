@@ -62,6 +62,7 @@ _JSON_NATIVE = {
     "UINTEGER", "FLOAT", "DOUBLE", "VARCHAR",
 }
 _DECIMAL = re.compile(r"^DECIMAL\((\d+),\s*(\d+)\)$")
+_WHOLE_NUMBERS = re.compile(r"U?(?:TINY|SMALL|BIG|HUGE)?INT(?:EGER)?|DECIMAL\(\d+,\s*0\)|VARCHAR")
 
 
 class HealUnavailable(ConnectionError):
@@ -181,6 +182,9 @@ class RunHealer:
         page_rows = max(1, min(PAGE_MAX_ROWS, PAGE_MAX_CELLS // max(1, len(columns))))
         pages = math.ceil(total / page_rows)
         complete = {"complete_run": True, "run_rows": total}
+        first_load = dict(complete)
+        if pages > 1 and (counters := await asyncio.to_thread(self._counters, table, columns)):
+            first_load["counters"] = counters
         # Pages whose rows UASR changed (a repair or a standing shim) are rebuilt from
         # its answer. A page that only lost quarantined rows keeps its original rows.
         rewritten: Set[int] = set()
@@ -192,7 +196,7 @@ class RunHealer:
                 base = await self._post(client, "/uasr/baseline", {
                     "source_id": source_id, "columns": [c for c, _ in columns], "rows": first[1],
                     # BUG-563: a baseline that exists is kept; only a source's first run seeds one.
-                    "only_if_absent": True, "metadata": complete,
+                    "only_if_absent": True, "metadata": first_load,
                 }, source)
                 if base.get("status") == "registered":
                     # The first clean load is the baseline; healing it against itself
@@ -337,6 +341,24 @@ class RunHealer:
 
     def _drop(self, table: str) -> None:
         self.conn.execute(f"DROP TABLE IF EXISTS {_q(table)}")
+
+    def _counters(self, table: str, columns: List[Tuple[str, str]]) -> List[str]:
+        """The columns whose whole numbers count a load's rows: none twice, and at least
+        every tenth one used. The baseline is one page, too few of a large load's rows to
+        show it (BUG-699): an order number would be taken for a measurement, and a later
+        load be held because its numbers go on."""
+        found = []
+        for name, dtype in columns:
+            if not _WHOLE_NUMBERS.fullmatch(dtype):
+                continue
+            number = f"TRY_CAST({_q(name)} AS HUGEINT)"
+            (dense,) = self.conn.execute(
+                f"SELECT COUNT({number}) = COUNT({_q(name)}) AND "
+                f"MAX({number})::DOUBLE - MIN({number})::DOUBLE < 10 * COUNT({number}) FROM {_q(table)}").fetchone()
+            if dense and self.conn.execute(
+                    f"SELECT COUNT(DISTINCT {number}) = COUNT({number}) FROM {_q(table)}").fetchone()[0]:
+                found.append(name)
+        return found
 
     def _fetch_page(self, table: str, page_map: str, columns: List[Tuple[str, str]], k: int
                     ) -> Tuple[List[int], List[Dict[str, Any]]]:

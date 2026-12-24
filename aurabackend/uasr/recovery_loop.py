@@ -29,6 +29,7 @@ from agents.base import AgentContext
 
 from .actuator_agent import (
     SynthesisActuatorAgent,
+    _is_number,
     canonical_type,
     cast_losslessly,
     in_baseline_range,
@@ -38,7 +39,7 @@ from .actuator_agent import (
     prove_scale,
     restore_scaled,
 )
-from .drift_detector import _NO_DISTRIBUTION, _SIG_P, DriftDetector, _end_rows_p
+from .drift_detector import _NO_DISTRIBUTION, _SIG_P, DriftDetector, _end_rows_p, _missing
 from .models import (
     BatchPayload,
     DriftDetectionResult,
@@ -540,7 +541,7 @@ class RecoveryLoop:
         baseline's, with (z, P(new > baseline)) (BUG-575)."""
         shifted: Dict[str, Tuple[float, float]] = {}
         for col in columns:
-            values = [r.get(col) for r in rows if r.get(col) is not None]
+            values = [v for r in rows if not _missing(v := r.get(col))]
             if values and (found := location_shift(values, baseline.get(col))) is not None:
                 shifted[col] = found
         return shifted
@@ -569,7 +570,7 @@ class RecoveryLoop:
         if drift.drift_detected or not batch.rows:
             return None
         source = batch.source_id
-        baseline = self._detector.baseline_distributions(source)
+        baseline = DriftDetector.for_batch(self._detector.baseline_distributions(source), batch.rows)
         if not baseline:
             return None
         columns = list(self._detector.schema_baseline(source) or batch.columns)
@@ -641,6 +642,7 @@ class RecoveryLoop:
             {**rows[i], **{c: None for c in repaired if c in rows[i]}} if i in held else rows[i]
             for i in indices
         ]
+        baseline = DriftDetector.for_batch(baseline, probe_rows)
         failed: set = set()
         details = ""
         if held:
@@ -679,12 +681,13 @@ class RecoveryLoop:
             dist = baseline.get(col)
             if dist is None or dist.role in _NO_DISTRIBUTION or dist.mean is None:
                 continue
-            idx = [i for i, r in enumerate(rows) if r.get(col) is not None]
-            values = [rows[i][col] for i in idx]
-            if not values or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
-                                     and math.isfinite(v) for v in values):
+            present = [(i, v) for i, r in enumerate(rows) if not _missing(v := r.get(col))]
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for _, v in present):
                 continue
-            tested.append((col, dist, idx, values))
+            # BUG-702: an infinite value is the detector's business; the others are tested.
+            finite = [(i, v) for i, v in present if _is_number(v)]
+            if finite:
+                tested.append((col, dist, [i for i, _ in finite], [v for _, v in finite]))
         k = sum(1 for _, dist, _, _ in tested if DriftDetector._baseline_edges(dist.histogram or {}) is not None)
         return tested, max(1, k)
 
@@ -811,23 +814,25 @@ class RecoveryLoop:
         column's kind at all. The x7-on-a-x100 regression the canary exists for fails
         those by orders of magnitude.
 
-        An identifier or date carries no distribution (BUG-573): only the kind test
-        applies. A repair the batch does not exercise (its input column is absent) is
-        not contradicted.
+        An identifier or date carries no distribution (BUG-573): only the kind test and
+        a keyed id's ``value_bound`` apply. A repair the batch does not exercise (its
+        input column is absent) is not contradicted.
         """
         kind, column, param = sig
         done = sig in applied
         if done:
             source_rows = rows if kept is None else [rows[i] for i in kept if i < len(rows)]
-            values = [v for r in source_rows if (v := r.get(column)) is not None]
+            values = [v for r in source_rows if not _missing(v := r.get(column))]
         else:
             source = param if kind == "rename" else column
-            values = [v for r in rows if (v := r.get(source)) is not None]
+            values = [v for r in rows if not _missing(v := r.get(source))]
         if len(values) < 2:
             return False
         dist = baseline.get(column)
         if dist is None:
             return False
+        if done or kind == "rename":
+            dist = DriftDetector.for_batch({column: dist}, [{column: v} for v in values])[column]
         numeric = DriftDetector._baseline_edges(dist.histogram or {}) is not None and dist.mean is not None
         if kind == "retype" and not done:
             target = canonical_type(param.rsplit("->", 1)[-1])
@@ -846,7 +851,7 @@ class RecoveryLoop:
             if kind == "rescale" and not done:
                 nums = [v / float(param) for v in nums]
         if dist.role in _NO_DISTRIBUTION or len(values) < 2:
-            return False
+            return numeric and dist.value_bound is not None and any(abs(v) > dist.value_bound for v in nums)
         if numeric:
             if len(nums) < 2:
                 return False
@@ -991,7 +996,7 @@ class RecoveryLoop:
                 if col not in renames:
                     repairs.append(ProvenRepair(type="new_column", column=col, proof={
                         "rule": "schema_evolves", "kept": True,
-                        "rows_with_value": sum(1 for r in rows if r.get(col) is not None),
+                        "rows_with_value": sum(1 for r in rows if not _missing(r.get(col))),
                     }))
 
         columns = list(schema) if schema else list(batch.columns)
@@ -1035,7 +1040,7 @@ class RecoveryLoop:
                     # there is held too: returning only the null rows made the re-check
                     # read the column as 100% null (a null-rate alert the batch never had).
                     proven, why_not = prove_cast_values(
-                        [v for v in casts.values() if v is not None], baseline.get(col))
+                        [v for v in casts.values() if not _missing(v)], baseline.get(col))
                     # PR #806 review 3: a value with a fraction where the column records
                     # whole numbers is no failed cast of its own row: the column's values
                     # changed (x2.5 sends an odd count as 7.5), and the whole-valued
@@ -1067,7 +1072,7 @@ class RecoveryLoop:
                             f"back to {old_t}"))
                     for i, out in casts.items():
                         value = rows[i][col]
-                        if type(out) is not type(value) or out != value:
+                        if not _missing(out) and (type(out) is not type(value) or out != value):
                             cast += 1
                             rows[i] = {**rows[i], col: out}
                     alive = keep_alive()
@@ -1099,7 +1104,7 @@ class RecoveryLoop:
                 scale_seen = sorted(stat.get("affected_columns") or [])
                 for col in scale_seen:
                     dist = baseline.get(col)
-                    values = [rows[i][col] for i in alive if rows[i].get(col) is not None]
+                    values = [rows[i][col] for i in alive if not _missing(rows[i].get(col))]
                     power, proof = prove_scale(values, dist)
                     if power is not None and refuse_blocked(repair_signature("rescale", col, proof)):
                         continue
@@ -1110,7 +1115,7 @@ class RecoveryLoop:
                             f"{proof['reason']}")
                         continue
                     restored = {i: restore_scaled(rows[i][col], power, dist.value_kind, dist.decimals)
-                                for i in alive if rows[i].get(col) is not None}
+                                for i in alive if not _missing(rows[i].get(col))}
                     # A real x10**n fault is exactly invertible for every value; one that
                     # is not is evidence the factor is wrong (a x7 fault "fitting" x10),
                     # so it voids the proof for the whole column, not just that row.

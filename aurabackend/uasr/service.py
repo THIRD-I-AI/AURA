@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, AsyncGenerator, Dict, List, Literal, Optional, Tuple
 
 from fastapi import Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -944,7 +945,16 @@ def _standing_shim_changed_row_count(
     }
 
 
-@app.post("/uasr/heal")
+class _RowsAsSent(JSONResponse):
+    """The caller's own rows, in the JSON the caller sent them in. BUG-702: Python writes NaN
+    and the infinities as bare words and reads them back, but the default answer refuses them,
+    so one such value in a table failed each of its loads with a 500."""
+
+    def render(self, content: Any) -> bytes:
+        return json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+@app.post("/uasr/heal", response_class=_RowsAsSent)
 async def heal_batch(req: IngestRequest, request: Request, db: AsyncSession = Depends(get_db)):
     """Heal a batch and RETURN THE ROWS. The endpoint any pipeline can attach to.
 
