@@ -36,7 +36,7 @@ logger = logging.getLogger("aura.agents.sql_generator")
 
 _SQL_GEN_PROMPT = """\
 You are an expert SQL engineer.  Given the schema and the user's natural-
-language question, produce a single executable SQL query (PostgreSQL dialect).
+language question, produce a single executable SQL query (DuckDB dialect).
 
 SCHEMA:
 {schema}
@@ -47,6 +47,7 @@ USER QUESTION:
 RULES:
 - Return ONLY the SQL statement.  No explanations, no markdown fences.
 - Always enclose ALL table and column names in double quotes (e.g., "my_table"."my_column") to ensure compatibility with identifiers containing special characters like '&', spaces, or reserved keywords.
+- Dates: group with date_trunc('month', "d"), format with strftime("d", '%Y-%m'). DuckDB has no TO_CHAR.
 - Prefer CTEs for readability.
 - Include a LIMIT clause unless the user asked for all rows.
 - If the question is ambiguous, pick the most reasonable interpretation.
@@ -322,7 +323,7 @@ class SQLGeneratorAgent(BaseAgent):
         """
         if _SQLGLOT_AVAILABLE:
             try:
-                statements = sqlglot.parse(sql, dialect="postgres")
+                statements = sqlglot.parse(sql, dialect="duckdb")
             except Exception:
                 statements = None
             if statements is not None:

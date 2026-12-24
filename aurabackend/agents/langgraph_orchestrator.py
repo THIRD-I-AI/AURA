@@ -24,7 +24,7 @@ from typing import Any, Dict, Literal, Optional
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from agents.base import AgentContext, AgentStatus, BaseAgent
+from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent
 from agents.dpc_verifier import (
     dpc_enabled,
     dpc_max_rows,
@@ -116,8 +116,8 @@ async def planner_node(state: OrchestratorState) -> Dict[str, Any]:
     return {"plan": plan, "completed_nodes": _completed(state, "planner")}
 
 
-async def sql_gen_node(state: OrchestratorState) -> Dict[str, Any]:
-    t0 = time.perf_counter()
+async def _write_sql(state: OrchestratorState, note: str = "") -> SQLGenOutput | str:
+    """The model's query for this question, or the reason there is none."""
     sql_task = next(
         (t for t in (state.plan.tasks if state.plan else []) if t.agent_name == "SQLGeneratorAgent"),
         None,
@@ -125,27 +125,40 @@ async def sql_gen_node(state: OrchestratorState) -> Dict[str, Any]:
     description = sql_task.description if sql_task else state.user_prompt
 
     res = await _agent(SQLGeneratorAgent).execute(
-        _ctx_for(state, task_description=description)
+        _ctx_for(state, task_description=description + note)
     )
-    dur = (time.perf_counter() - t0) * 1000
-
     if res.status == AgentStatus.FAILED:
-        return _err(state, "sql_gen", res.error or "sql gen failed", dur)
+        return res.error or "sql gen failed"
 
     sql_text = (res.output.get("sql") or "").strip()
     if not sql_text:
-        return _err(state, "sql_gen", "empty SQL output from generator", dur)
+        return "empty SQL output from generator"
 
     try:
-        sql_out = SQLGenOutput(
+        return SQLGenOutput(
             sql=sql_text,
             explanation=res.output.get("explanation"),
             dialect=res.output.get("dialect", "duckdb"),
         )
     except ValidationError as exc:
-        return _err(state, "sql_gen", f"sql schema invalid: {exc.errors()}", dur)
+        return f"sql schema invalid: {exc.errors()}"
 
-    return {"sql": sql_out, "completed_nodes": _completed(state, "sql_gen")}
+
+async def sql_gen_node(state: OrchestratorState) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    sql = await _write_sql(state)
+    if isinstance(sql, str):
+        return _err(state, "sql_gen", sql, (time.perf_counter() - t0) * 1000)
+    return {"sql": sql, "completed_nodes": _completed(state, "sql_gen")}
+
+
+async def _run_sql(state: OrchestratorState, sql: str) -> AgentResult:
+    # ExecutionAgent reads SQL out of upstream_results — it accepts either a
+    # raw string or a {"sql": ...} dict. Pass the dict shape so the agent's
+    # markdown-fence stripping does not fire on already-clean SQL.
+    return await _agent(ExecutionAgent).execute(
+        _ctx_for(state, task_description="Execute generated SQL", upstream={"sql_gen": {"sql": sql}})
+    )
 
 
 async def execution_node(state: OrchestratorState) -> Dict[str, Any]:
@@ -153,20 +166,22 @@ async def execution_node(state: OrchestratorState) -> Dict[str, Any]:
     if state.sql is None:
         return _err(state, "execution", "no SQL to execute", 0.0)
 
-    # ExecutionAgent reads SQL out of upstream_results — it accepts either a
-    # raw string or a {"sql": ...} dict. Pass the dict shape so the agent's
-    # markdown-fence stripping does not fire on already-clean SQL.
-    res = await _agent(ExecutionAgent).execute(
-        _ctx_for(
-            state,
-            task_description="Execute generated SQL",
-            upstream={"sql_gen": {"sql": state.sql.sql}},
-        )
-    )
+    sql = state.sql
+    res = await _run_sql(state, sql.sql)
+    # BUG-647: the model writes its query without running it. When DuckDB refuses it, the
+    # model gets DuckDB's reason and one more try; the user used to get the refusal.
+    refusal = (res.output or {}).get("refusal") if res.status == AgentStatus.FAILED else None
+    if refusal:
+        again = await _write_sql(
+            state, f"\n\nYour last query failed. Correct it.\nQUERY: {sql.sql}\nDUCKDB SAID: {refusal}")
+        if isinstance(again, SQLGenOutput) and again.sql != sql.sql:
+            sql = again
+            res = await _run_sql(state, sql.sql)
     dur = (time.perf_counter() - t0) * 1000
 
     if res.status == AgentStatus.FAILED:
-        return _err(state, "execution", res.error or "execution failed", dur)
+        # With the query the error is about: after a second try, not the first one.
+        return {"sql": sql, **_err(state, "execution", res.error or "execution failed", dur)}
 
     try:
         records = list(res.output.get("records", []))
@@ -180,7 +195,7 @@ async def execution_node(state: OrchestratorState) -> Dict[str, Any]:
     except ValidationError as exc:
         return _err(state, "execution", f"execution schema invalid: {exc.errors()}", dur)
 
-    return {"execution": out, "completed_nodes": _completed(state, "execution")}
+    return {"sql": sql, "execution": out, "completed_nodes": _completed(state, "execution")}
 
 
 def _dpc_chat_enabled() -> bool:

@@ -106,7 +106,7 @@ def extract_single_table(sql: str) -> Optional[str]:
     if not _SQLGLOT:
         return None
     try:
-        tree = sqlglot.parse_one(sql, dialect="postgres")
+        tree = sqlglot.parse_one(sql, dialect="duckdb")
     except Exception:
         return None
     if tree is None:
