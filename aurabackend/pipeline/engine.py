@@ -80,6 +80,8 @@ def _client_error(exc: BaseException) -> str:
     """
     import duckdb
 
+    if isinstance(exc, AuraError):
+        return exc.message
     if type(exc) is ValueError or isinstance(exc, (FileNotFoundError, ConnectionError)):
         return str(exc)
     if isinstance(exc, duckdb.Error):
@@ -150,6 +152,7 @@ def _prune_auto_named_outputs(tenant_dir: str) -> None:
 # it. Aliasing covers every existing call site without touching them.
 from shared.connector_policy import open_connector  # noqa: E402
 from shared.db_tls import tls_settings  # noqa: E402
+from shared.exceptions import AuraError  # noqa: E402
 from shared.sql_expression_guard import validate_sql_expression as _validate_expression  # noqa: E402
 from shared.sql_identifiers import quote_identifier as _q  # noqa: E402
 from shared.sql_identifiers import quote_literal  # noqa: E402

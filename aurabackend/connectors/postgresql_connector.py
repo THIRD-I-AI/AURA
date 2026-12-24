@@ -19,7 +19,7 @@ from connectors.sql_limit import with_row_limit  # noqa: E402
 from shared.db_tls import build_ssl_context
 from shared.sql_identifiers import quote_identifier
 
-from .base import BaseConnector, ConnectorConfig
+from .base import BaseConnector, ConnectorConfig, refused_query
 from .connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 
 logger = logging.getLogger("aura.connectors.postgresql")
@@ -159,13 +159,17 @@ class PostgreSQLConnector(BaseConnector):
                 # Append LIMIT if not present
                 query = with_row_limit(query, limit)
 
-                rows = await conn.fetch(query)
+                # BUG-687: a WITH clause can delete rows and return them, so SELECT in front proves nothing.
+                async with conn.transaction(readonly=True):
+                    rows = await conn.fetch(query)
                 return [dict(row) for row in rows]
         except Exception as e:
             logger.warning("PostgreSQL query failed: %s", e)
-            if raise_errors:
-                raise
-            return []
+            if not raise_errors:
+                return []
+            if isinstance(e, asyncpg.PostgresError):
+                raise refused_query(e) from e
+            raise
 
     async def stream_query(
         self, query: str, batch_size: int, max_rows: int

@@ -14,7 +14,7 @@ from connectors.sql_limit import with_row_limit  # noqa: E402
 from shared.db_tls import build_ssl_context
 from shared.sql_identifiers import quote_mysql_identifier  # BUG-546: not the ANSI "x" quoter
 
-from .base import BaseConnector, ConnectorConfig
+from .base import BaseConnector, ConnectorConfig, refused_query
 from .connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 
 logger = logging.getLogger("aura.connectors.mysql")
@@ -53,6 +53,9 @@ class MySQLConnector(BaseConnector):
                     user=self.config.username or "root",
                     password=self.config.password or "",
                     db=self.config.database or "mysql",
+                    # BUG-687: for the session, because the driver takes several statements at once and a
+                    # COMMIT among them would end a read-only transaction.
+                    init_command="SET SESSION TRANSACTION READ ONLY",
                     minsize=1,
                     maxsize=10,
                 )
@@ -163,9 +166,11 @@ class MySQLConnector(BaseConnector):
                     return rows or []
         except Exception as e:
             logger.warning("MySQL query failed: %s", e)
-            if raise_errors:
-                raise
-            return []
+            if not raise_errors:
+                return []
+            if isinstance(e, aiomysql.MySQLError) and len(e.args) == 2 and not 2000 <= e.args[0] < 3000:
+                raise refused_query(e.args[1]) from e  # 2000 to 2999 come from the driver, not the server
+            raise
 
     async def profile_table(self, table_name: str) -> Dict[str, Any]:
         """Generate comprehensive profile for a MySQL table"""

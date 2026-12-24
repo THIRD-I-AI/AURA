@@ -453,6 +453,18 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: aura_test_pw
+          MYSQL_DATABASE: aura_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -paura_test_pw"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
 
     defaults:
       run:
@@ -479,12 +491,14 @@ jobs:
           # AURA_PG_TEST_DSN unlocks Tier B Postgres-required tests.
           # asyncpg + SQLAlchemy async URL format.
           AURA_PG_TEST_DSN: "postgresql+asyncpg://aura_test:aura_test_pw@localhost:5432/aura_scheduler_test"
+          # A real MySQL for the connector, which had only been tested against stand-ins (BUG-687).
+          AURA_MYSQL_TEST_DSN: "mysql://root:aura_test_pw@127.0.0.1:3306/aura_test"
         # S20.2: also run test_scheduler_worker_integration.py — its
         # Tier B tests verify the worker's advisory-lock leader
         # election + NOTIFY-wake against the same postgres:16 service
         # container. Both files use the AURA_PG_TEST_DSN env-var gate.
         run: |
-          python -m pytest tests/test_scheduler_distributed.py tests/test_scheduler_worker_integration.py tests/test_pipeline_pg_sink_transaction.py tests/test_connect_failure_bug678.py -v --tb=short
+          python -m pytest tests/test_scheduler_distributed.py tests/test_scheduler_worker_integration.py tests/test_pipeline_pg_sink_transaction.py tests/test_connect_failure_bug678.py tests/test_source_query_only_reads_bug687.py -v --tb=short
 
   # ── ADR-002 heal accuracy benchmark (full run) ───────────────────────────
   # tests/accuracy injects every fault type into seeded clean datasets with
