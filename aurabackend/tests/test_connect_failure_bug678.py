@@ -14,6 +14,7 @@ import threading
 import time
 from urllib.parse import urlparse
 
+import pymysql
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -23,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from api_gateway.routers import connections, queries
 from connectors import mysql_connector, postgresql_connector
 from connectors.base import ConnectorConfig, SourceType
+from connectors.connect_failure import why_connect_failed
 from pipeline.engine import PipelineEngine, _client_error
 from pipeline.models import PipelineSink, PipelineSource, SinkType
 from pipeline.models import SourceType as PipelineSourceType
@@ -140,6 +142,12 @@ def test_a_refusal_is_explained_without_the_words_of_the_driver(kind, answer, sa
         reason = _reason(kind, _target(port))
     assert says in reason
     assert "alice" not in reason and "/srv" not in reason
+
+
+def test_the_number_of_a_mysql_error_counts_and_not_its_sql_state():
+    wrong_password = pymysql.err.OperationalError(1045, "Access denied")
+    wrong_password.sqlstate = "28000"  # set by the driver itself since PyMySQL 1.2
+    assert "user name or the password" in why_connect_failed(wrong_password, encrypted=False)
 
 
 @pytest.mark.parametrize("kind", ["postgresql", "mysql"])
