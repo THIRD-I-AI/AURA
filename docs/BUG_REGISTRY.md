@@ -5352,7 +5352,7 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Severity:** medium
 - **Root cause:** database_sink calls is_allowed_db_host(target_host) and then asyncpg.connect(host=<original name>) or asyncpg.connect(dsn), so the driver resolves the name a second time. shared/kafka_client.py:57-59 has the same gap for brokers.
 - **Failure scenario:** A rebinding DNS name answers a public address to the check and 169.254.169.254 or an internal address to the driver's own lookup, and the sink connects there.
-- **Fix:** pending. Suggested: Connect to the address returned by shared.ssrf.resolve_allowed_db_host (BUG-547).
+- **Fix:** the database sink opens its connection through `shared.connector_policy.open_connector` since BUG-680, so the driver gets the address that was checked. Still open for Kafka: its brokers name further brokers themselves, so handing over a checked address is not enough there.
 
 ## BUG-558: BUG-547's pinned address is the first getaddrinfo answer, so a dual-stack DB host fails where IPv6 has no route
 - **Status:** fixed
@@ -6158,3 +6158,26 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `_AuditWriter.append` in `aurabackend/shared/audit_log.py` wrote the next record straight onto a last line that has no end, so neither can be read. `verify_chain` and the daily tree of hashes also stopped with an error at a line that is JSON but no record.
 - **Failure scenario:** the disk fills up while a record is written. The first record after that is reported as written and is not there, and the check then reports two damaged places instead of one.
 - **Fix:** an unfinished line gets its end before the next record is written, the chain continues from the last record that can be read, and the check names a line that is no record.
+## BUG-679: A database connection that asks for encryption can run without it, and nothing says so
+- **Status:** fixed
+- **Found by:** reading the MySQL driver while working on BUG-678, 2026-12-24; proven with a small server that offers no encryption. `aurabackend/connectors/mysql_connector.py`, `aurabackend/pipeline/engine.py`, `aurabackend/api_gateway/routers/queries.py`, `aurabackend/pipeline/streaming/sinks/database_sink.py`.
+- **Severity:** high
+- **Root cause:** BUG-560 passed the TLS settings to both drivers, and two gaps stayed. (1) `aiomysql` treats an `ssl` context as a wish: `if self._ssl_context and self.server_capabilities & CLIENT.SSL`, else it logs in as usual. The server's greeting that carries this flag is not protected, so anyone on the path can take the flag out. (2) Three places open a database without a saved connection and never passed the settings on: a pipeline's database source and sink, the PostgreSQL pool behind `POST /execute/query`, and a stream's PostgreSQL sink. That pool was also shared by host, database, user and password only, so a request that asked for encryption could get an unencrypted pool. And an unknown wish, `ssl: "require"` or `sslmode` in a pipeline, counted as none.
+- **Failure scenario:** A customer saves a MySQL connection with "Use SSL" on. The server has no certificate configured, or somebody sits between the two. The login and every row travel in plain text and the screen says "Connected". A pipeline with `"tls_mode": "verify-full"` in its connection accepts any certificate, or none.
+- **Fix:** the MySQL connector refuses before it sends the login if encryption was asked for and the server offers none. Pipelines, the query pool and the stream sink pass the TLS settings on; the pool's key contains them. A setting that cannot be kept is refused with the values that can (`shared/db_tls.tls_settings`, `effective_tls_mode`). A saved MySQL connection with "Use SSL" on whose server has no encryption worked before and now fails, which is what the switch says. Tests `aurabackend/tests/test_db_tls_never_dropped_bug679.py`: seven ways to open a database against servers that offer no encryption, and note what they are sent; 28 of its 39 tests fail on the old code.
+
+## BUG-680: A stream's connection string can name an internal host behind a public one
+- **Status:** fixed
+- **Found by:** work on BUG-679, 2026-12-24. `aurabackend/pipeline/streaming/sinks/database_sink.py`.
+- **Severity:** high
+- **Root cause:** the sink checked `urlparse(dsn).hostname` and gave the whole string to `asyncpg.connect`. For `postgresql://u:p@8.8.8.8:5432,127.0.0.1:5432/db` the first says `8.8.8.8`, and the driver tries both hosts in turn. The driver also reads names of files on this server from such a string (`passfile`, `sslcert`, `sslkey`).
+- **Failure scenario:** A signed-in user starts a stream with that sink. AURA connects to a PostgreSQL server in its own private network, or shows by its answers which internal ports are open: what BUG-404 closed.
+- **Fix:** the sink opens its connection like every other one, through `shared.connector_policy.open_connector` and `PostgreSQLConnector`, from host, port, database, user and password. A `dsn` is refused with that hint; no screen and no document offers it. This also closes the sink's half of BUG-557. Tests in `aurabackend/tests/test_connector_host_ssrf.py`; the sink is no longer on the list of raw driver connections in `test_connector_door.py`.
+
+## BUG-681: A stream can never write to PostgreSQL
+- **Status:** fixed
+- **Found by:** running the sink against a real PostgreSQL while working on BUG-680, 2026-12-24. `aurabackend/pipeline/streaming/sinks/database_sink.py`.
+- **Severity:** low (no screen offers this sink; DuckDB, the documented one, works)
+- **Root cause:** the table has `TIMESTAMP` columns and the sink passed the window's start and end with a time zone, which asyncpg refuses ("can't subtract offset-naive and offset-aware datetimes"). No test ran the sink against PostgreSQL.
+- **Failure scenario:** The stream starts and creates its table. Every closed window counts as a sink error and the table stays empty.
+- **Fix:** start and end are written in UTC without the zone. Test `test_a_stream_writes_its_closed_windows_and_a_repeat_replaces_them` in `aurabackend/tests/test_pipeline_pg_sink_transaction.py`, which CI runs against a real PostgreSQL.

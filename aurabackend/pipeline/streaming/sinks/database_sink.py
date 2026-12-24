@@ -13,6 +13,8 @@ from typing import Any, Dict
 
 from pipeline.streaming.models import WindowState
 from pipeline.streaming.sinks.base import BaseSink
+from shared.connector_policy import open_connector
+from shared.db_tls import tls_settings
 from shared.sql_identifiers import quote_identifier
 
 logger = logging.getLogger("aura.streaming.sink.database")
@@ -85,33 +87,25 @@ class DatabaseSink(BaseSink):
             # request for the duration (see .claude/rules/backend.md).
             self._conn = await asyncio.to_thread(_connect_and_create)
         elif self._connector_type == "postgresql":
-            try:
-                import asyncpg
-            except ImportError:
-                raise ImportError(
-                    "asyncpg is required for PostgreSQL DatabaseSink. "
-                    "Install it with: pip install asyncpg"
-                )
-            dsn = self.config.get("dsn")
-            # BUG-404: the webhook sink and websocket source check their targets
-            # (BUG-287); this sink connected to whatever host or DSN it was given.
-            from urllib.parse import urlparse
+            from connectors import ConnectorConfig, PostgreSQLConnector, SourceType
 
-            from shared.ssrf import is_allowed_db_host
-
-            target_host = urlparse(dsn).hostname if dsn else self.config.get("host")
-            if not await is_allowed_db_host(target_host):
-                raise ValueError("database sink host must be a public address")
-            if dsn:
-                self._conn = await asyncpg.connect(dsn)
-            else:
-                self._conn = await asyncpg.connect(
-                    host=self.config.get("host", "localhost"),
-                    port=int(self.config.get("port", 5432)),
-                    database=self.config.get("database", "aura"),
-                    user=self.config.get("user", "postgres"),
-                    password=self.config.get("password", ""),
-                )
+            if self.config.get("dsn"):
+                # BUG-680: the driver reads more out of a connection string than the one host that was checked:
+                # further hosts to try, and paths of files on this server.
+                raise ValueError("database sink: give host, port, database, user and password, not a dsn")
+            connector = await open_connector("postgresql", ConnectorConfig(
+                source_type=SourceType.POSTGRESQL,
+                name="streaming_sink",
+                host=self.config.get("host"),
+                port=int(self.config.get("port", 5432)),
+                database=self.config.get("database", "aura"),
+                username=self.config.get("user", "postgres"),
+                password=self.config.get("password", ""),
+                **tls_settings(self.config),
+            ), files_root=None, build=PostgreSQLConnector)
+            if not await connector.connect():
+                raise ConnectionError("database sink: cannot connect to PostgreSQL")
+            self._conn = connector.pool
             await self._conn.execute(
                 _PG_CREATE_TABLE.format(table=self._quoted_table)
             )
@@ -155,14 +149,11 @@ class DatabaseSink(BaseSink):
                 ],
             )
         elif self._connector_type == "postgresql":
-            ws_start = (
-                datetime.fromtimestamp(window.window_start, tz=timezone.utc)
-                if isinstance(window.window_start, (int, float))
-                else window.window_start
-            )
+            # BUG-681: UTC without its zone, because the columns are TIMESTAMP: asyncpg refuses a zoned value for them.
+            ws_start = datetime.fromtimestamp(window.window_start, tz=timezone.utc).replace(tzinfo=None)
             ws_end = (
-                datetime.fromtimestamp(window.window_end, tz=timezone.utc)
-                if isinstance(window.window_end, (int, float)) and window.window_end != float("inf")
+                datetime.fromtimestamp(window.window_end, tz=timezone.utc).replace(tzinfo=None)
+                if window.window_end != float("inf")
                 else None
             )
             await self._conn.execute(

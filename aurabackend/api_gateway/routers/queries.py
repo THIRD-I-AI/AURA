@@ -35,6 +35,7 @@ from safety import SQLSafetyValidator
 from shared.cache import dashboard_cache, query_cache
 from shared.circuit_breaker import get_breaker
 from shared.connector_policy import open_connector
+from shared.db_tls import build_ssl_context, effective_tls_mode
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
 from shared.public_routes import public_route
@@ -131,6 +132,11 @@ def _pg_pool_key(config: "ConnectorConfig") -> str:
                 "port": config.port,
                 "database": config.database,
                 "username": config.username,
+                # BUG-679: a request that asks for encryption, or another certificate check, gets a pool
+                # opened that way. (The client key is not needed: open_connector refuses one that does
+                # not belong to the certificate.)
+                "tls": [effective_tls_mode(config.tls_mode, config.ssl), config.tls_server_name,
+                        config.tls_ca_pem, config.tls_client_cert_pem],
             },
             sort_keys=True,
         ).encode()
@@ -166,6 +172,7 @@ async def _get_or_create_pg_pool(config: "ConnectorConfig") -> Any:
                 return pool
 
     pool = await asyncpg.create_pool(
+        ssl=await asyncio.to_thread(build_ssl_context, config),
         user=config.username or "postgres",
         password=presented,
         database=config.database or "postgres",

@@ -68,7 +68,6 @@ _RAW_DRIVER_SITES = {
     "connectors/postgresql_connector.py": "the connector class itself, built by the door",
     "connectors/mysql_connector.py": "the connector class itself, built by the door",
     "api_gateway/routers/queries.py": "pool for a config that open_connector has just checked",
-    "pipeline/streaming/sinks/database_sink.py": "calls shared.ssrf.is_allowed_db_host on its own target first",
     "shared/database_adapter.py": "vault adapter; target comes from the operator's AURA_VAULT_* environment",
 }
 _DRIVERS = {"asyncpg", "aiomysql", "psycopg", "psycopg2", "pymysql"}
