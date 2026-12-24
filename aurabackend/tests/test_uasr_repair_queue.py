@@ -23,6 +23,7 @@ import metadata_store.db as _metadata_db  # noqa: E402
 from uasr import service  # noqa: E402
 from uasr.actuator_agent import SynthesisActuatorAgent  # noqa: E402
 from uasr.db import get_session_factory, init_uasr_db  # noqa: E402
+from uasr.mapek_worker import MAPEKConfig, MAPEKWorker  # noqa: E402
 from uasr.models import (  # noqa: E402
     BatchPayload,
     DiagnosisResult,
@@ -36,7 +37,7 @@ from uasr.models import (  # noqa: E402
     shim_effect,
 )
 from uasr.recovery_loop import RecoveryLoop  # noqa: E402
-from uasr.recovery_persistence import end_standing_shims, persist_recovery_row  # noqa: E402
+from uasr.recovery_persistence import persist_recovery_row  # noqa: E402
 from uasr.reflector_agent import _what_changed  # noqa: E402
 
 NOTHING = ("Changes nothing: AURA has no repair for {}. Fix the data at its source, "
@@ -183,10 +184,13 @@ def _rows(n: int, seed: int) -> list:
             for i in range(n)]
 
 
+def _batch(source: str, rows: list) -> BatchPayload:
+    return BatchPayload(source_id=source, columns=list(rows[0]), rows=rows)
+
+
 def _source() -> str:
     source = f"queue_{uuid.uuid4().hex[:8]}"
-    service._detector.register_baseline(source, BatchPayload(
-        source_id=source, columns=["id", "amount", "region"], rows=_rows(600, 1)))
+    service._detector.register_baseline(source, _batch(source, _rows(600, 1)))
     return source
 
 
@@ -343,6 +347,11 @@ async def test_a_repair_that_changes_nothing_cannot_be_approved_only_dismissed()
 
 # ── BUG-657: an approved repair ends when the source is right again ────────
 
+RENAMED_BACK = """def transform(rows):
+    return [{("amount" if k == "amt" else k): v for k, v in r.items()} for r in rows]
+"""
+
+
 async def _approved_halving() -> tuple:
     source = _source()
     held = (await _heal(source, _doubled(2)))["recovery_id"]
@@ -400,11 +409,61 @@ async def test_a_batch_too_small_to_tell_keeps_the_version_nearer_to_the_baselin
     assert len(service._loop.get_deployed_shims(source)) == 1  # two rows prove nothing: the repair stays
 
 
-async def test_the_queue_worker_ends_an_approved_repair_too():
+async def test_of_two_approved_repairs_only_the_one_that_is_not_needed_ends():
+    source = _source()
+    service._loop.deploy_approved_shim(source, RENAMED_BACK, "approved-before")
+    await _approve((await _heal(source, _doubled(2)))["recovery_id"])
+
+    def old_name(rows: list) -> list:
+        return [{("amt" if k == "amount" else k): v for k, v in r.items()} for r in rows]
+
+    both = await _heal(source, old_name(_doubled(3)))
+    assert both["healed"] and both["shims_applied"] == 2
+    for rows in (_rows(2, 9), _rows(300, 4)):  # the vendor repairs the amount, not the name
+        out = await _heal(source, old_name(rows))
+        assert out["healed"] and out["rows"] == rows and out["shims_applied"] == 1
+    assert service._loop.get_deployed_shims(source) == [RENAMED_BACK]
+
+
+async def test_the_kafka_worker_ends_an_approved_repair_too(tmp_path):
     source, approved = await _approved_halving()
+    worker = MAPEKWorker(MAPEKConfig(
+        source_id=source, duckdb_path=str(tmp_path / "lake.duckdb"), parquet_dir=str(tmp_path / "parquet")))
+    worker._detector.register_baseline(source, _batch(source, _rows(600, 1)))
+    worker._loop.hydrate_deployed_shims({source: service._loop.get_deployed_shims(source)})
     right = _rows(300, 3)
-    batch = BatchPayload(source_id=source, batch_id="b-right", columns=list(right[0]), rows=copy.deepcopy(right))
-    standing = await service._loop.apply_standing_shims(batch)
-    assert batch.rows == right and len(standing.ended) == 1
-    await end_standing_shims(source, batch.batch_id, standing.ended)
-    assert (await _record(approved)).status == "rolled_back"
+    todo, written, events = [_batch(source, copy.deepcopy(right))], [], []
+
+    async def pull():
+        await asyncio.sleep(0.01)
+        return todo.pop() if todo else None
+
+    async def persist(batch):
+        written.append(batch.rows)
+
+    async def emit(kind, *_):
+        events.append(kind)
+
+    worker._monitor_pull_batch, worker._execute_persist, worker._emit = pull, persist, emit
+    worker._running = True
+    task = asyncio.create_task(worker._run_forever())
+    for _ in range(500):
+        if written:
+            break
+        await asyncio.sleep(0.01)
+    worker._running = False
+    worker._stop_signal.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    assert written == [right] and "repair_ended" in events
+    assert worker._loop.get_deployed_shims(source) == [] and (await _record(approved)).status == "rolled_back"
+
+
+async def test_copies_approved_before_this_rule_end_with_the_next_batch():
+    source, _ = await _approved_halving()
+    (code,) = service._loop.get_deployed_shims(source)
+    service._loop.set_deployed_shims(source, [code] * 3)
+    sent = _doubled(3)
+    out = await _heal(source, sent)
+    assert out["healed"] and [r["amount"] for r in out["rows"]] == [r["amount"] / 2 for r in sent]
+    assert service._loop.get_deployed_shims(source) == [code]

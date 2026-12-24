@@ -409,7 +409,7 @@ class StandingRepairs(BaseModel):
     """What the repairs a person approved for a source did to one batch."""
     due: int = 0             # how many had to run on it
     applied: int = 0         # how many did
-    wrong_rows: Any = None   # their output when it was not one row per row sent
+    wrong_rows: Any = None   # the output of one that did not return one row per row
     ended: List[str] = Field(default_factory=list)  # the code of those the source no longer needs
 
 

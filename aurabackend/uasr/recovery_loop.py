@@ -1670,6 +1670,14 @@ class RecoveryLoop:
         else:
             self._deployed_shims.pop(source_id, None)
 
+    def remove_shim(self, source_id: str, code: str) -> bool:
+        """Remove the newest deployed shim of a source with this code."""
+        shims = self._deployed_shims.get(source_id, [])
+        if code not in shims:
+            return False
+        del shims[len(shims) - 1 - shims[::-1].index(code)]
+        return True
+
     def rollback_last_shim(self, source_id: str) -> bool:
         """Remove the most recently deployed shim for a source."""
         shims = self._deployed_shims.get(source_id, [])
@@ -1730,10 +1738,7 @@ class RecoveryLoop:
         # BUG-351: revert the shim this watch was started for. pop() took whatever was
         # newest -- e.g. a human-approved shim appended meanwhile -- and left the bad one.
         watched = watch.get("shim_code")
-        shims = self._deployed_shims.get(source_id, [])
-        if watched is not None and watched in shims:
-            del shims[len(shims) - 1 - shims[::-1].index(watched)]
-        else:
+        if watched is None or not self.remove_shim(source_id, watched):
             self.rollback_last_shim(source_id)
         logger.warning(
             "Auto-rollback: source=%s drift_type=%s still detected after %d post-heal batches",
@@ -1815,40 +1820,49 @@ class RecoveryLoop:
         found = self._detector.detect(batch, record_state=False)
         return not found.drift_detected and self.unexplained_shift(found, batch) is None
 
-    def _standing_verdict(self, sent: BatchPayload, repaired: BatchPayload) -> str:
-        """The version of a batch to go on with: ``repaired``, ``sent``, or ``ended`` (as sent, for good)."""
-        if repaired.rows == sent.rows or not self.fits_baseline(sent):
-            return "repaired"
-        if not self.fits_baseline(repaired):
+    def _standing_verdict(self, before: BatchPayload, after: BatchPayload) -> str:
+        """What an approved repair did to a batch: ``applied``, ``skipped``, or ``ended`` (not needed any more)."""
+        if after.rows == before.rows or not self.fits_baseline(before):
+            return "applied"
+        if not self.fits_baseline(after):
             return "ended"
-        # Too few rows to tell the two apart: the one nearer to the baseline.
+        # Too few rows to tell the two apart: the version nearer to the baseline.
         distance = self._detector.baseline_distance
-        return "repaired" if distance(sent.source_id, repaired) <= distance(sent.source_id, sent) else "sent"
+        return "applied" if distance(before.source_id, after) <= distance(before.source_id, before) else "skipped"
 
     async def apply_standing_shims(self, batch: BatchPayload) -> StandingRepairs:
-        """Run the repairs a person approved for this source on ``batch``, in place.
+        """Run the repairs a person approved for this source on ``batch``, in place and in turn.
 
         BUG-657: they ran on every batch for ever, so once the vendor had fixed a doubled feed every right
-        amount was halved. A batch that is right as sent and wrong after them shows that the source no longer
-        needs them: they end, and the batch goes on as sent."""
-        source_id = batch.source_id
-        shims = list(self.get_deployed_shims(source_id))
-        if not shims:
-            return StandingRepairs()
-        sent = batch.model_copy(deep=True)  # a shim may change its input in place
-        rows, applied, _ = await self.apply_shims_counted_async(source_id, batch.rows)
-        done = StandingRepairs(due=len(shims), applied=applied)
-        if isinstance(rows, list) and len(rows) == len(sent.rows):
+        amount was halved. A repair that makes a right batch wrong is not needed any more: it is undone, and
+        listed in ``ended`` for the caller to drop (``end_standing_shims``)."""
+
+        def go_back_to(version: BatchPayload) -> None:
+            batch.rows, batch.columns, batch.schema_snapshot = version.rows, version.columns, version.schema_snapshot
+
+        shims = list(self.get_deployed_shims(batch.source_id))
+        done = StandingRepairs(due=len(shims))
+        sent = None
+        for code in shims:
+            before = batch.model_copy(deep=True)  # a shim may change its input in place
+            sent = sent or before
+            rows, ran = await self._apply_one_bounded(batch.source_id, code, batch.rows)
+            if not ran:
+                go_back_to(before)
+                break
+            if not isinstance(rows, list) or len(rows) != len(before.rows):
+                go_back_to(sent)
+                done.wrong_rows = rows
+                break
             set_transformed_rows(batch, rows)
-            verdict = await asyncio.to_thread(self._standing_verdict, sent, batch)
-            if verdict == "repaired":
-                return done
-            done = StandingRepairs(ended=shims if verdict == "ended" else [])
-            if done.ended:
-                self.set_deployed_shims(source_id, [])
-        else:
-            done.wrong_rows = rows
-        batch.rows, batch.columns, batch.schema_snapshot = sent.rows, sent.columns, sent.schema_snapshot
+            verdict = await asyncio.to_thread(self._standing_verdict, before, batch)
+            if verdict == "applied":
+                done.applied += 1
+                continue
+            go_back_to(before)
+            done.due -= 1
+            if verdict == "ended":
+                done.ended.append(code)
         return done
 
     async def apply_new_shim_async(

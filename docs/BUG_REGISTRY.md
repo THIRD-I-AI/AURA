@@ -5958,7 +5958,7 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Severity:** high (right values are changed; small batches pass as healed)
 - **Root cause:** an approved shim runs on every batch before detection, and nothing compared the result with the batch as it was sent.
 - **Failure scenario:** a person approves "divide amount by 2"; the vendor repairs the feed a week later; from then on every amount is halved until someone calls `/uasr/rollback`.
-- **Fix:** PR #851. A batch that is right as sent and wrong after the repair ends the repair, and is returned as sent with a `repair_ended` alert. When too few rows arrive to tell the two apart, the version nearer to the baseline is kept: measured on a wide column (200 batches per size), a halved batch of 5 rows passes every check, and the nearer version is the right one in 199 of them (190 with 3 rows, 159 with a single row); for a source that is still doubled in 194, 188 and 160.
+- **Fix:** PR #851. Each approved repair is judged on its own, on every batch: one that makes a right batch wrong is undone and ends, with a `repair_ended` alert. That also ends the copies approved before BUG-653 was fixed. When too few rows arrive to tell the two apart, the version nearer to the baseline is kept: measured on a wide column (200 batches per size), a halved batch of 5 rows passes every check, and the nearer version is the right one in 199 of them (190 with 3 rows, 159 with a single row); for a source that is still doubled in 194, 188 and 160.
 
 ## BUG-642: The cockpit counts the gateway's own checks as services, so it says "all systems verified" while the healing service is down
 - **Status:** fixed (PR #841)

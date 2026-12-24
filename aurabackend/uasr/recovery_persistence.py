@@ -36,6 +36,7 @@ from .models import (
     RecoveryLoopResult,
     RecoveryRecord,
     RecoveryStatus,
+    StandingRepairs,
     shim_effect,
 )
 
@@ -229,12 +230,16 @@ async def mark_shim_rolled_back(
         return rec.id
 
 
-async def end_standing_shims(source_id: str, batch_id: str, codes: List[str]) -> str:
-    """Persist that a source no longer needs its approved repairs (BUG-657); returns why, in words."""
-    reason = f"Batch {batch_id} was right as sent and wrong after this repair: the source no longer needs it."
-    for code in codes:
+async def end_standing_shims(loop, batch: BatchPayload, standing: StandingRepairs) -> str:
+    """Drop the approved repairs a source no longer needs (BUG-657), from the loop's registry and in the
+    database; returns why, in words."""
+    source_id = batch.source_id
+    for code in standing.ended:
+        loop.remove_shim(source_id, code)
+    reason = f"Batch {batch.batch_id} was right without this repair and wrong after it: the source no longer needs it."
+    for code in standing.ended:
         await mark_shim_rolled_back(source_id, code, reason)
-    logger.warning("UASR: the approved repair(s) of source=%s ended. %s", source_id, reason)
+    logger.warning("UASR: %d approved repair(s) of source=%s ended. %s", len(standing.ended), source_id, reason)
     return reason
 
 

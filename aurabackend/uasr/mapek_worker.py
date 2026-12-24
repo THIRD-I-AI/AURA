@@ -658,7 +658,7 @@ class MAPEKWorker:
                     if standing.ended:
                         await self._emit(
                             "repair_ended",
-                            await end_standing_shims(batch.source_id, batch.batch_id, standing.ended),
+                            await end_standing_shims(self._loop, batch, standing),
                             {"batch_id": batch.batch_id, "source_id": batch.source_id},
                         )
 

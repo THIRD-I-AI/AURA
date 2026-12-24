@@ -567,7 +567,7 @@ async def _apply_standing_shims(batch: BatchPayload) -> Tuple[StandingRepairs, L
     standing = await _loop.apply_standing_shims(batch)
     if not standing.ended:
         return standing, []
-    reason = await end_standing_shims(batch.source_id, batch.batch_id, standing.ended)
+    reason = await end_standing_shims(_loop, batch, standing)
     return standing, [{"type": "repair_ended", "severity": "low", "affected_columns": [],
                        "details": f"An approved repair has ended. {reason}"}]
 
@@ -914,7 +914,9 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
     }
 
 
-def _standing_shim_changed_row_count(batch: BatchPayload, standing: StandingRepairs) -> Dict[str, Any]:
+def _standing_shim_changed_row_count(
+    batch: BatchPayload, standing: StandingRepairs, ended: List[Dict[str, Any]],
+) -> Dict[str, Any]:
     """/uasr/heal's answer when the standing shims returned a different number of rows."""
     shim_rows = standing.wrong_rows
     got = len(shim_rows) if isinstance(shim_rows, list) else type(shim_rows).__name__
@@ -937,7 +939,7 @@ def _standing_shim_changed_row_count(batch: BatchPayload, standing: StandingRepa
             for i, row in enumerate(batch.rows)
         ],
         "repairs": [],
-        "alerts": [],
+        "alerts": ended,
         "batch_id": batch.batch_id,
     }
 
@@ -1109,7 +1111,7 @@ async def _heal_locked(
         # A standing shim that dropped, added or merged rows breaks that, and no
         # index into its output can name the caller's row, so the whole batch is
         # held aside exactly as sent.
-        return _standing_shim_changed_row_count(batch, standing), None
+        return _standing_shim_changed_row_count(batch, standing, ended), None
     # BUG-271: a standing shim that raised used to be invisible here.
     standing_failed = standing.applied < standing.due
 
