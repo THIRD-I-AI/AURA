@@ -35,12 +35,21 @@ from pipeline.models import (
 logger = logging.getLogger("aura.pipeline.engine")
 
 
-OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "processed")
+# Not only output files: the DuckDB sink's tables and the rows UASR held back are in here
+# too. A deployment points it at a volume; inside a container it is deleted with it (BUG-675).
+OUTPUT_DIR = os.getenv("AURA_PIPELINE_OUTPUT_ROOT") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "processed",
+)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # The DuckDB sink's tables live in one database file per tenant (BUG-279).
 DUCKDB_SINK_FILE = "pipeline_tables.duckdb"
 _duckdb_sink_lock = threading.Lock()
+
+
+def tenant_output_dir(tenant: Optional[str]) -> Path:
+    return Path(OUTPUT_DIR) / tenant_slug(tenant)
+
 
 _SAFE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 

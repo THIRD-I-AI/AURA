@@ -5927,3 +5927,11 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** `git config --global --add safe.directory` appends whether or not the value is there; the comment called it idempotent. Cron runs the script 96 times a day.
 - **Failure scenario:** the file grows by about 35,000 lines a year, and every git command run as root reads all of it.
 - **Fix:** the line is added only when it is missing.
+
+## BUG-675: The rows UASR holds back from a pipeline, and all pipeline output, are deleted by the next deploy
+- **Status:** fixed for the deployed stack (PR #856); `docker-compose.prod.yml` follows with PR #855, the Helm chart with BUG-673
+- **Found by:** independent review of PR #855, 2026-12-24, which asked where ETL output files go in a container. Whether anything was lost on the live server is not known yet.
+- **Severity:** high. The README and ADR-002 promise that a held row is never lost. On the live site it was, with every merge to `main`.
+- **Root cause:** `OUTPUT_DIR` in `aurabackend/pipeline/engine.py` was the fixed path `aurabackend/data/processed`, so `/app/data/processed` inside the gateway's container, and `api_gateway/routers/etl.py` and `pipelines.py` worked the same path out for themselves. That folder holds the output files of pipelines and ETL jobs and, for each tenant, `pipeline_tables.duckdb`: the tables of the DuckDB sink and `_aura_quarantine_<pipeline>`. BUG-637 was the same fault for streams; the batch side was missed then.
+- **Failure scenario:** UASR holds ten rows of a load for review; a merge deploys within 15 minutes; the ten rows no longer exist anywhere, while the run's record still names their table. A pipeline that appends to a DuckDB table every day starts again from nothing.
+- **Fix:** `AURA_PIPELINE_OUTPUT_ROOT` sets the folder, one function (`tenant_output_dir`) names it for the engine's callers, and the deployed compose file points it at `/data/pipeline_output`, which is in the nightly backup. `tests/test_deploy_compose_env_names.py` now fails when the code keeps data in a folder that has no setting on the volume, so the next such folder is found before a deploy deletes it. **The deploy that brings this fix still deletes what is in the running container:** copy `/app/data/processed` to `/data/pipeline_output` on the server first.
