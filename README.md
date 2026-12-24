@@ -39,7 +39,7 @@ gateway, with a React app in front.
 | Drift **repair** (UASR) | ✅ Working, for what a batch proves | Four repairs, each applied only when the batch's own values prove it. Rows no proof covers are held back with the reason and never written; repeated ids and extra empty cells are reported. In the seeded benchmark: no wrong repair in 10,857 repaired batches, and about half the faults on public datasets come back right on their own. See [Self-healing](#self-healing-what-is-and-is-not-automatic). |
 | Multi-tenant isolation | 🟡 Partial | Enforced on uploads, files, query history, workspaces, semantic models, synthetic jobs, collab rooms, streaming topics, HITL decisions. **Not** on several metadata tables, and JWT/tenant enforcement itself is off by default outside a recognized production environment — see [Tenancy](#tenancy-exactly-what-is-scoped). |
 | Human-in-the-loop approval queues | ✅ Working | Exception queue: decisions are signed and kept. Healing Queue: proposals no batch can prove wait for a person; those decisions are stored with who made them, but **not signed**. A separate, older job-approval REST pair (`/jobs/{id}/approve|cancel`) always 404s — kept only so the published OpenAPI contract stays valid, and approves nothing. |
-| Deployment | 🟡 Single-node | Runs live on one small EC2 instance via `deploy/aws-free-tier/`: the gateway, UASR, the frontend and Caddy. The connectors and scheduler services do not run there, so database connections and schedules do not work on it. No HA, no autoscaling, single uvicorn worker. |
+| Deployment | 🟡 Single-node | Runs live on one small EC2 instance via `deploy/aws-free-tier/`: the gateway, UASR, the frontend and Caddy. The gateway opens database connections and runs the schedules of saved queries itself; the other services are not there, and no screen needs them. No HA, no autoscaling, single uvicorn worker. |
 | Backups | ✅ Nightly on the live server | `deploy/aws-free-tier/backup.sh` runs from cron, copies the backup off the box to S3, and `/health` reports when the last good one is too old. A new server needs the cron line added by hand: see that folder's README. |
 
 <details>
@@ -361,7 +361,7 @@ runs four containers (gateway, UASR, frontend, Caddy) and publishes only `80`/`4
 also carries `bootstrap.sh` (fresh-box provisioning), the `Caddyfile`, `backup.sh` (state snapshot) and
 a restore drill. `docker-compose.prod.yml` runs every service with PostgreSQL and publishes the frontend
 (80) and the gateway (8000); read its volume gap under
-[Known gaps](#known-gaps-we-are-not-papering-over) first.
+Known gaps in the [status section](#status-at-a-glance) first.
 
 ### Option B — Local dev stack
 
