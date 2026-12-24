@@ -31,7 +31,7 @@ gateway, with a React app in front.
 | Capability | State | What that actually means |
 |---|---|---|
 | NL → SQL chat over your uploads | ✅ Working | Executed on DuckDB, returns the SQL, its rows, a chart and a narrative. A second calculation in pandas (DPC) works the answer out again and says `verified`, `mismatch` or `skipped`; `AURA_DPC_CHAT_ENABLED=0` turns it off. |
-| Causal / counterfactual engine | ✅ Working | 7 estimators + refuters + E-value sensitivity; results replay byte-for-byte. Without `econml` installed, `double_ml` runs as plain linear regression and its estimate says `degraded: true`. |
+| Causal / counterfactual engine | ✅ Working | More than one estimator for each audit, refuters and E-value sensitivity; results replay byte-for-byte. Without `econml` installed, `double_ml` runs as plain linear regression and its estimate says `degraded: true`. |
 | Forensic financial audit (PCAOB-aligned) | ✅ Working | Benford / three-way match / expectation analytics; signed AS-1215 completion doc. |
 | Signed, tamper-evident audit ledger | ✅ Working | Hash chain + Merkle root; `/audit/ledger/verify` returns an `ok` flag the UI trusts. |
 | Public certificate verification | ✅ Working | Anyone can verify a signed certificate by hash without an account. |
@@ -130,10 +130,11 @@ front door where anyone can verify a signed certificate by its hash.
 <details>
 <summary><b>Causal + forensic audit — the data-scientist role</b></summary>
 
-- **Counterfactual engine** (`POST /api/v1/counterfactual/jobs`) — linear regression, IPW, PSM,
-  double-ML, forest-DR, TMLE, and IV-2SLS, paired with refuters, E-value sensitivity analysis, an
-  adversarial LLM critic, and one canonical significance verdict. Deterministic per-method seeding
-  makes a run replayable byte-for-byte.
+- **Counterfactual engine** — an audit of your own file (`POST /api/v1/counterfactual/audit`) estimates with
+  double ML, TMLE and, if you name an instrument, IV-2SLS; a whole causal question
+  (`POST /api/v1/counterfactual/jobs`) with linear regression, IPW, PSM and double ML. Both add refuters,
+  E-value sensitivity analysis, an adversarial critic if an AI model is set up, and one canonical significance
+  verdict. Deterministic per-method seeding makes a run replayable byte-for-byte.
 - **Forensic financial audit** (`POST /api/v1/counterfactual/audit/financial`, plus a one-click
   `.../financial/demo`) — Benford first-digit and duplicate/round-number detection (AS 2401),
   three-way match and segregation-of-duties (AS 2201), and expectation/outlier analytics (AS 2305).
@@ -418,9 +419,9 @@ certificate you can verify at `/verify/<hash>` without logging in.
 - **SSO** — optional generic OIDC (authorization-code + PKCE) covering Entra/Okta/Google/Auth0/
   Keycloak. The JWT never transits a URL; a single-use handoff code is exchanged via
   `POST /auth/oidc/exchange`.
-- **Route gating** — `ProtectedRoute` guards `/workbench` and `/app/terminal`. Public routes (`/`,
-  `/login`, `/signup`, `/audit/*`, `/certificate/:hash`, `/verify/:hash`) stay open so anyone can
-  verify a certificate.
+- **Route gating** — `ProtectedRoute` guards `/workbench` and `/app/terminal`. The other pages open without an
+  account, and `/verify/:hash` works without one, so anyone can verify a certificate. Running an audit
+  (`/audit/*`) and reading the whole certificate (`/certificate/:hash`) need an account.
 - **Upgrading an existing deployment** — `org_id` needs an Alembic migration; `create_all` only covers
   fresh databases.
 
@@ -434,8 +435,8 @@ certificate you can verify at `/verify/<hash>` without logging in.
 ```
 Data-Analyst-Agent/
 ├─ README.md              — this file
-├─ ARCHITECTURE.md        — service topology
-├─ ENTERPRISE.md          — deployment + compliance posture
+├─ ARCHITECTURE.md        — how the parts fit together
+├─ ENTERPRISE.md          — for a security review, with the go-live checklist
 ├─ STREAMING_FOUNDATIONS.md — math behind the streaming primitives
 ├─ CLAUDE.md              — shared dev conventions (sprints, branching, CI)
 ├─ deploy/aws-free-tier/  — compose + Caddy + bootstrap + backup for a 1-node box
@@ -515,8 +516,8 @@ pre-push protocol.
 
 - **[`docs/UASR_QUICKSTART.md`](docs/UASR_QUICKSTART.md)** — attach UASR to a pipeline of your own: modes, limits, receipts.
 - **[ADR-002](docs/design/ADR-002-autonomous-self-healing-pipelines.md)** — the rules a repair must meet, and how they are measured.
-- **`ARCHITECTURE.md`** — deeper service topology.
-- **`ENTERPRISE.md`** — production hardening + compliance checklist.
+- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — how the parts fit together, for people who change the code.
+- **[`ENTERPRISE.md`](ENTERPRISE.md)** — what a security review asks, what is missing, and the checklist before going live.
 - **`STREAMING_FOUNDATIONS.md`** — formal math behind the streaming/self-healing primitives.
 - **`docs/SPRINTS.md`** — the development sprint registry.
 - **`docs/DEPLOYMENT.md`** — cloud / hybrid / on-prem deployment guide.
