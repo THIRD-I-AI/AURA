@@ -77,7 +77,7 @@ flowchart LR
 | Schedules of the scheduler service | Database | `SCHEDULER_DATABASE_URL` |
 | What UASR learned about each source | Memory, SQLite or Redis | `UASR_STATE_BACKEND`, `UASR_STATE_PATH` |
 | Uploads | Files, or S3 | `AURA_UPLOADS_ROOT`, `AURA_STORAGE_BACKEND` |
-| What pipelines write, and the rows UASR held back from them | DuckDB and files | `OUTPUT_DIR` in `pipeline/engine.py` |
+| What pipelines write, and the rows UASR held back from them | DuckDB and files | `AURA_PIPELINE_OUTPUT_ROOT` |
 | What streams write, and their checkpoints | Files | `AURA_STREAMING_OUTPUT_ROOT`, `AURA_CHECKPOINT_DIR` |
 | Signed audits | Files | `AURA_ARTIFACT_DIR` |
 | Signing keys | Files | `AURA_SIGNING_KEY_DIR`, `AURA_RECEIPT_KEY_DIR` |

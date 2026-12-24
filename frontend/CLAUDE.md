@@ -34,7 +34,7 @@ shadcn/ui + Tailwind v4. This is non-negotiable — do not hand-roll inline
   part of it. Every example is a recorded run in `src/landing/examples.json` or
   `compasResult.ts`, never a mock-up, and `tests/test_public_page_examples.py`
   replays both on the real code. Do not promise database connections or schedules
-  (those services do not run on the live server), automatic repair of a change of
+  (not seen working on the live site yet), automatic repair of a change of
   unit, or signatures on anything but certificates and heal receipts. A line about
   privacy names what is sent, where and when; check it against the code that sends.
 

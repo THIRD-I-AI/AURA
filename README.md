@@ -53,12 +53,11 @@ gateway, with a React app in front.
 - **One uvicorn worker.** Any blocking call inside an async handler stalls every concurrent request.
   Blocking work is offloaded with `asyncio.to_thread`, but that is a discipline, not an enforced
   boundary.
-- **The Healing Queue asks for approval without showing what a proposal does.** Its code comes from a
-  template and runs on that source's later batches once approved, so read it first
-  (`shim_code` in `GET /api/v1/uasr/recovery/pending`). The decision leaves no signed record.
-- **`docker-compose.prod.yml` and the Helm chart keep no volume for UASR's receipt keys or for stream
-  output.** A redeploy there starts a new signing key and drops the files a stream wrote. The live
-  single-node stack keeps both.
+- **A decision in the Healing Queue leaves no signed record.** It is stored with who made it, but is
+  neither signed nor in the audit ledger.
+- **The Helm chart does not start with its default values** (BUG-673), and it keeps no volume for UASR's
+  receipt keys, certificates, or what streams and pipelines write. The live single-node stack and
+  `docker-compose.prod.yml` keep all of these.
 - **JWT/audit/auth-mode enforcement is off by default outside a recognized production environment.**
   `config.py`'s production check is an inverted allowlist (only explicit dev/test/local/demo names
   count as non-production); anything else is treated as production and hard-fails startup if these
@@ -361,8 +360,8 @@ runs four containers (gateway, UASR, frontend, Caddy) and publishes only `80`/`4
 `AURA_*` value there is required, and `shared/config.py` refuses to boot without them). That folder
 also carries `bootstrap.sh` (fresh-box provisioning), the `Caddyfile`, `backup.sh` (state snapshot) and
 a restore drill. `docker-compose.prod.yml` runs every service with PostgreSQL and publishes the frontend
-(80) and the gateway (8000); read its volume gap under
-Known gaps in the [status section](#status-at-a-glance) first.
+(80); the gateway (8000) answers on that machine only. The steps are option A1 in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ### Option B — Local dev stack
 
