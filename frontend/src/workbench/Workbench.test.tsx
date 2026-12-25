@@ -18,6 +18,7 @@ vi.mock('../services/api', () => ({
       { timestamp: '2026-07-02T09:41:00', query: 'SELECT 1', engine: 'DuckDB', status: 'completed' },
     ]),
   },
+  APPROVAL_DAYS: 90,
   healingService: {
     pending: vi.fn().mockResolvedValue([
       { id: 'rec-1', drift_event_id: 'drift-9', source_id: 'orders.customer_id', status: 'pending',
@@ -113,8 +114,26 @@ describe('Workbench', () => {
     const approve = await screen.findByRole('button', { name: 'Approve' });
     await act(async () => { fireEvent.click(approve); });
     await act(async () => { fireEvent.click(screen.getByText('Confirm approve')); });
-    expect(healingService.approve).toHaveBeenCalledWith('rec-1', 'workbench-ui');
+    expect(healingService.approve).toHaveBeenCalledWith(expect.objectContaining({ id: 'rec-1' }), 'workbench-ui');
     expect(screen.getByText('✓ Approved: it runs on every new batch')).toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  // BUG-727: a proposal is approved for a limited time, not for every new batch.
+  it('says how long the approval of a proposal lasts', async () => {
+    vi.useFakeTimers();
+    vi.mocked(healingService.pending).mockResolvedValueOnce([{
+      id: 'prop-1', drift_event_id: 'prop-1', source_id: '6f0c::pipeline:p1:orders', status: 'pending', diagnosis: 'the unit changed',
+      effect: "Divides 'amount' by 100.", changes_data: true, shim_code: null, generation_method: 'proposal', validation_passed: null,
+      post_kl_divergence: null, decided_by: null, decision_note: null, decided_at: null, created_at: null,
+      proposal: { rows_held: 600 } as never,
+    }]);
+    await boot();
+    expect(screen.getByText('600 rows held')).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Approve' })); });
+    await act(async () => { fireEvent.click(screen.getByText('Confirm approve')); });
+    expect(healingService.approve).toHaveBeenCalledWith(expect.objectContaining({ id: 'prop-1' }), 'workbench-ui');
+    expect(screen.getByText('✓ Approved for 90 days')).toBeInTheDocument();
     vi.useRealTimers();
   });
 

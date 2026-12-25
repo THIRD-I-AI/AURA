@@ -457,6 +457,12 @@ class ProvenHealPlan(BaseModel):
     def degraded(self) -> bool:
         return bool(self.quarantined_rows or self.alerts or self.unproven)
 
+    @property
+    def all_proposed(self) -> bool:
+        """Whether every fault that holds the batch has its repair among ``proposals``. Each of those has one entry in
+        ``unproven``, but for an approved one: that is held back by something else."""
+        return 0 < len(self.unproven) == sum(not r.proof.get("approval") for r in self.proposals)
+
 
 class StandingRepairs(BaseModel):
     """What the repairs a person approved for a source did to one batch."""

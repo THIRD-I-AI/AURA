@@ -20,6 +20,7 @@ import {
   analyticsService,
   authFetch,
   getCurrentWorkspaceId,
+  APPROVAL_DAYS,
   healingService,
   streamingService,
   systemService,
@@ -47,7 +48,7 @@ import { LineageSummaryCard } from './cockpit/LineageSummaryCard';
 import { QueryHistoryTable } from './cockpit/QueryHistoryTable';
 import { SessionEventsFeed } from './cockpit/SessionEventsFeed';
 import type { Heal, FeedEv, HistoryEntry, CfState } from './cockpit/types';
-import { testResult } from './healing';
+import { checkResult, sourceName } from './healing';
 import './workbench.css';
 
 const now = () => new Date().toTimeString().slice(0, 5);
@@ -189,8 +190,8 @@ function WorkbenchInner() {
           const pending = await healingService.pending();
           if (alive) setHealing(pending.map((p) => ({
             id: p.id,
-            title: p.source_id || p.drift_event_id,
-            check: testResult(p.validation_passed),
+            title: sourceName(p),
+            check: checkResult(p),
             safe: p.validation_passed === true,
             sub: p.diagnosis || 'The data changed; no explanation was recorded.',
             repair: p,
@@ -281,16 +282,16 @@ function WorkbenchInner() {
 
   /* Real S41 decisions: approve runs the repair on every new batch, reject drops it.
      Both are saved with the caller's name and the time; neither is signed (BUG-643). */
-  const decideHeal = async (id: string, ok: boolean) => {
+  const decideHeal = async ({ id, title, repair }: Heal, ok: boolean) => {
     try {
-      if (ok) await healingService.approve(id, 'workbench-ui'); else await healingService.reject(id, 'workbench-ui', 'rejected from workbench');
+      if (ok) await healingService.approve(repair, 'workbench-ui'); else await healingService.reject(repair, 'workbench-ui', 'rejected from workbench');
+      const approved = repair.proposal ? `✓ Approved for ${APPROVAL_DAYS} days` : '✓ Approved: it runs on every new batch';
       setHealing((hs) => hs.map((h) => h.id === id ? {
         ...h, state: ok ? 'deployed' : 'rejected',
-        resolution: ok ? '✓ Approved: it runs on every new batch' : h.repair.changes_data ? '✕ Rejected: the data stays as it is' : '✕ Dismissed',
+        resolution: ok ? approved : repair.changes_data ? '✕ Rejected: the data stays as it is' : '✕ Dismissed',
       } : h));
-      const decided = healing.find((h) => h.id === id);
-      const verb = ok ? 'approved' : decided?.repair.changes_data ? 'rejected' : 'dismissed';
-      pushFeed('HEAL', 'var(--warn)', `${verb} a repair for ${decided?.title ?? id.slice(0, 10)}`);
+      const verb = ok ? 'approved' : repair.changes_data ? 'rejected' : 'dismissed';
+      pushFeed('HEAL', 'var(--warn)', `${verb} a repair for ${title}`);
       if (ok) toast.success('Repair approved');
       else toast.warning(`Repair ${verb}`);
     } catch (e) {
@@ -452,7 +453,7 @@ function WorkbenchInner() {
           </div>
 
           <div className="grid grid-cols-[repeat(auto-fit,minmax(min(380px,100%),1fr))] gap-4 items-start">
-            {showHealing && <HealingQueueApprovals healing={healing} pendingCount={pendingCount} decideHeal={decideHeal} />}
+            {showHealing && <HealingQueueApprovals state={healingState} healing={healing} pendingCount={pendingCount} decideHeal={decideHeal} />}
             {showPipes && <PipelinesStreamingPanel pipelines={pipelines} onDefinePipeline={() => setNav('Pipelines')} />}
             {showLineage && <LineageSummaryCard />}
           </div>

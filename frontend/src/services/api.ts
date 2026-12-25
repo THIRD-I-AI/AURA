@@ -1346,6 +1346,19 @@ export interface HealProposal {
   warning?: string;
 }
 
+/** A repair the heal step made to a run's data: proven by the load itself, or resting on a person's approval. */
+export interface HealRepair {
+  type: string;
+  column: string;
+  proof?: {
+    factor?: number;
+    /** The name a renamed column arrived under, or the type a retyped one arrived as. */
+    from?: string;
+    to?: string;
+    approval?: { proposal_id: string; decided_by?: string | null; expires_at?: string | null };
+  };
+}
+
 /** What the heal step (ADR-002 phase 2b) did to a run's sources. A run whose heal
  *  held rows aside or raised an alert has status 'degraded': its sink was written,
  *  minus the quarantined rows. */
@@ -1356,7 +1369,8 @@ export interface PipelineHealSummary {
     rows_in: number;
     rows_out: number;
     rows_quarantined: number;
-    alerts: Array<Record<string, unknown>>;
+    repairs?: HealRepair[];
+    alerts: Array<{ details?: string } & Record<string, unknown>>;
     proposed_repairs?: HealProposal[];
   }>;
   rows_quarantined: number;
@@ -2084,6 +2098,27 @@ export const financialAuditService = {
 // S41: Supervised self-healing — approval queue
 // =============================================================================
 
+/** How long an approval given on a screen holds before the person is asked again. It is sent with the approval, so
+ *  the length the person was told before they vouched is the length they grant. */
+export const APPROVAL_DAYS = 90;
+
+/** A repair no load can prove by itself, as UASR stores it: one per source and repair, whatever was decided on it. */
+export interface RepairProposal {
+  id: string;
+  source_id: string;
+  repair: { type: string; column: string };
+  status: NonNullable<HealProposal['status']>;
+  /** What happened to the column. */
+  summary: string;
+  /** What approving it does to the data. */
+  effect: string;
+  rows_held: number;
+  first_seen_at: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  expires_at: string | null;
+}
+
 export interface PendingRecovery {
   id: string;
   drift_event_id: string;
@@ -2102,25 +2137,56 @@ export interface PendingRecovery {
   decision_note: string | null;
   decided_at: string | null;
   created_at: string | null;
+  /** Set when this is a proposal: approved, it is proved again on every load and lapses (BUG-727). */
+  proposal?: RepairProposal;
 }
 
+/** A proposal as an entry of the queue. */
+export const asWaiting = (p: RepairProposal): PendingRecovery => ({
+  id: p.id, drift_event_id: p.id, source_id: p.source_id, status: p.status, diagnosis: p.summary, shim_code: null,
+  effect: p.effect, changes_data: true, generation_method: 'proposal', validation_passed: null,
+  post_kl_divergence: null, decided_by: p.decided_by, decision_note: null, decided_at: p.decided_at,
+  created_at: p.first_seen_at, proposal: p,
+});
+
+type Decidable = Pick<PendingRecovery, 'id' | 'proposal'>;
+
+const decisionPath = ({ id, proposal }: Decidable, decision: 'approve' | 'reject') =>
+  `/uasr/${proposal ? 'proposals' : 'recovery'}/${encodeURIComponent(id)}/${decision}`;
+
 export const healingService = {
+  /** Every repair that waits for a person: the proposals, then what AURA only guessed. */
   async pending(): Promise<PendingRecovery[]> {
-    const res = await client.get<{ pending: PendingRecovery[]; count: number }>('/uasr/recovery/pending');
-    return res.pending ?? [];
+    const [proposals, guesses] = await Promise.all([
+      healingService.proposals('pending'),
+      client.get<{ pending: PendingRecovery[]; count: number }>('/uasr/recovery/pending'),
+    ]);
+    return [...proposals.map(asWaiting), ...(guesses.pending ?? [])];
   },
 
-  async approve(recoveryId: string, approver: string, note?: string): Promise<{ status: string }> {
-    return client.post<{ status: string }>(`/uasr/recovery/${encodeURIComponent(recoveryId)}/approve`, {
+  async proposals(status: RepairProposal['status'] | 'all'): Promise<RepairProposal[]> {
+    const res = await client.get<{ proposals: RepairProposal[] }>(`/uasr/proposals?status=${status}&limit=500`);
+    return res.proposals ?? [];
+  },
+
+  async approve(repair: Decidable, approver: string, note?: string): Promise<{ status: string }> {
+    return client.post<{ status: string }>(decisionPath(repair, 'approve'), {
       approver,
       note: note ?? null,
+      ...(repair.proposal ? { expires_in_days: APPROVAL_DAYS } : {}),
     });
   },
 
-  async reject(recoveryId: string, approver: string, reason: string): Promise<{ status: string }> {
-    return client.post<{ status: string }>(`/uasr/recovery/${encodeURIComponent(recoveryId)}/reject`, {
-      approver,
-      reason,
+  async reject(repair: Decidable, approver: string, reason: string): Promise<{ status: string }> {
+    return client.post<{ status: string }>(decisionPath(repair, 'reject'), { approver, reason });
+  },
+
+  /** End a person's approval of a proposal: the next load that needs the repair is held. Rejects with 409 when there
+   *  is no approval left to end. */
+  async endApproval(proposalId: string): Promise<{ status: string }> {
+    return client.post<{ status: string }>(`/uasr/proposals/${encodeURIComponent(proposalId)}/revoke`, {
+      approver: 'ui',
+      reason: 'ended on the screen',
     });
   },
 };
