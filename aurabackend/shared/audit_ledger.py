@@ -228,10 +228,16 @@ async def append_audit(*, tenant_id: str, kind: str, subject_id: str, subject_ty
                        preparer_id: str, cert_hash: str, input_fingerprint: str,
                        payload: Optional[Dict[str, Any]] = None,
                        reviewer_id: Optional[str] = None,
-                       decided_at: Optional[str] = None) -> LedgerRecord:
+                       decided_at: Optional[str] = None,
+                       once: bool = False) -> LedgerRecord:
     """Append one chained record to ``tenant_id``'s ledger. Serialised per
     tenant; retries on the UNIQUE-constraint net. Raises ValueError if a
-    required audit-grade field (incl. the preparer assignment) is missing."""
+    required audit-grade field (incl. the preparer assignment) is missing.
+
+    ``once`` returns the record the tenant already has for this subject, kind and
+    ``cert_hash`` instead of adding a second one: for a caller that cannot know
+    whether an earlier attempt got through (its wait ran out, or the process died
+    before the answer), and for several callers finishing the same one."""
     args = dict(tenant_id=tenant_id, kind=kind, subject_id=subject_id,
                 subject_type=subject_type, preparer_id=preparer_id,
                 cert_hash=cert_hash, input_fingerprint=input_fingerprint)
@@ -255,6 +261,20 @@ async def append_audit(*, tenant_id: str, kind: str, subject_id: str, subject_ty
                         .order_by(AuditLedgerRow.seq.desc())
                         .limit(1)
                     )).scalar_one_or_none()
+                    if once:
+                        # After the tip, never before it: a record that lands between the two reads
+                        # is found here, and one that lands later has taken the seq computed from this
+                        # tip, so the insert fails and the retry finds it. No ORDER BY: SQLite would
+                        # walk the tenant's whole chain for it instead of the subject's index.
+                        there = (await session.execute(
+                            select(AuditLedgerRow).where(
+                                AuditLedgerRow.tenant_id == tenant_id,
+                                AuditLedgerRow.subject_id == subject_id,
+                                AuditLedgerRow.kind == kind,
+                                AuditLedgerRow.cert_hash == cert_hash).limit(1)
+                        )).scalar_one_or_none()
+                        if there is not None:
+                            return _row_to_record(there)
                     seq = (tip.seq + 1) if tip else 1
                     prev_hash = tip.record_hash if tip else ""
                     ts = datetime.now(timezone.utc).isoformat()

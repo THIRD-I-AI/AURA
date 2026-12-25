@@ -99,8 +99,27 @@ target-version = "py311"
 # Alembic autogenerates these — don't lint them.
 extend-exclude = ["alembic/versions"]
 
+# `ruff check .` in this folder is exactly what CI runs: rules are switched on and off here, never on the command line.
 [tool.ruff.lint]
-select = ["E", "F", "I", "W"]
+select = [
+    "E", "F", "I", "W",
+    # HTTP, subprocess, open() or sleep() that an async function waits for stops every other request: there is one
+    # uvicorn worker. tests/test_code_rules.py does the same for queries, files and AI providers.
+    "ASYNC210", "ASYNC212", "ASYNC220", "ASYNC221", "ASYNC222", "ASYNC230", "ASYNC251",
+    # A control character in the source: what a scripted edit leaves when it reads the \b of a regex as an escape.
+    "PLE2510", "PLE2512", "PLE2513", "PLE2514", "PLE2515",
+]
+# Planned cleanups.
+ignore = [
+    "E501",  # line length: long prompt strings
+    "E402",  # imports after a sys.path change, in tests
+    "F401",  # re-exports in __init__ files
+    "E701",  # several statements on one line
+    "E712",  # comparisons with True and False
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ASYNC"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

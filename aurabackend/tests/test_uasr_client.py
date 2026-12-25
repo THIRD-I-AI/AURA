@@ -495,7 +495,11 @@ def _claims_samples():
     odd["alerts"] = [{"type": "null_spike", "share": 0.1 + 0.2, "columns": ["é", "x"], "big": 10 ** 20}]
     odd["canary"]["rolled_back"] = [{"type": "retype", "column": "q", "param": "str->int", "status": "rolled_back",
                                      "reason": "café ☕ contradicts the repair"}]
-    odd["proposed_repairs"] = [{"type": "rename", "column": "amount", "proof": {"from": "order_total", "match": 0.995}}]
+    odd["proposed_repairs"] = [{"type": "rename", "column": "amount", "proof": {"from": "order_total", "match": 0.995}},
+                               {"type": "rescale", "column": "fee", "proof": {"factor": 100.0}, "proposal_id": "cd34",
+                                "status": "pending", "times_seen": 2}]
+    odd["repairs"].append({"type": "rescale", "column": "tax", "proof": {
+        "factor": 100.0, "approved": True, "approval": {"proposal_id": "ab12", "decided_by": "ops@acme.test"}}})
     odd["alerts"][0]["by_code"] = {1: "a", 2.5: "b", None: "c", False: "d"}  # keys that are not text
     salted = _repaired(DRIFTED, "auto_heal_proven")
     salted["receipt_salt"] = "9f3a"

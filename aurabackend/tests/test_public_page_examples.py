@@ -39,11 +39,16 @@ def test_the_question_gives_the_shown_rows_on_the_file_visitors_can_download():
 
 @pytest.fixture(scope="module")
 def week():
+    """The demo's days, each as large as the page shows it: the demo's own Thursday has grown since that run."""
+    sizes = [b["sent"] for b in EXAMPLES["batches"]]
+    drops = [(day, story, {**spec, "n": n}) for (day, story, spec), n in zip(demo.DROPS, sizes)]
     service = demo.InProcessService()
-    try:
-        return demo.run_demo("http://uasr.local", transport=service, quiet=True)
-    finally:
-        service.shutdown()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(demo, "DROPS", drops)
+        try:
+            return demo.run_demo("http://uasr.local", transport=service, quiet=True)
+        finally:
+            service.shutdown()
 
 
 @pytest.mark.parametrize("index, day", list(enumerate(["Mon", "Tue", "Wed", "Thu"])))

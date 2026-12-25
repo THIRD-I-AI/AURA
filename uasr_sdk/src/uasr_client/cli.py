@@ -8,6 +8,8 @@ Command-line interface for the UASR self-healing service.
     uasr metrics
     uasr sources
     uasr approve <recovery_id> --approver alice --note "looks right"
+    uasr proposals --source orders
+    uasr approve-proposal <proposal_id> --approver alice --note "the vendor moved to cents"
 
 Batches are read from CSV (header row -> columns) or JSON (list of objects,
 or an object with ``columns``/``rows``). Numeric-looking CSV cells are cast
@@ -107,11 +109,17 @@ def deployment(client: UASRClient) -> None:
 @click.option("--file", "-f", "path", required=True, help="CSV/JSON of baseline rows ('-' for stdin JSON).")
 @click.pass_obj
 def baseline(client: UASRClient, source_id: str, path: str) -> None:
-    """Register the reference baseline for SOURCE_ID from a file."""
+    """Register the reference baseline for SOURCE_ID from a file.
+
+    It replaces the baseline the source has, and ends the approvals given for that one.
+    """
     rows = _load_rows(path)
     res = _run(lambda: client.register_baseline(source_id, rows))
     click.echo(f"registered baseline for '{res.source_id}': "
                f"{res.row_count} rows, {len(res.columns)} cols, ref={res.reference_version}")
+    if res.approvals_ended:
+        click.secho(f"{res.approvals_ended} approval(s) given for the old baseline ended: the next batch that needs the "
+                    "repair is held and proposed again", fg="yellow")
 
 
 @cli.command()
@@ -180,6 +188,64 @@ def approve(client: UASRClient, recovery_id: str, approver: str, note: str) -> N
 def reject(client: UASRClient, recovery_id: str, approver: str, reason: str) -> None:
     """Reject a held recovery (escalates it)."""
     _echo_json(_run(lambda: client.reject(recovery_id, approver=approver, reason=reason)))
+
+
+@cli.command()
+@click.option("--status", default="pending", show_default=True, help="pending, approved, rejected, revoked, expired or all.")
+@click.option("--source", default=None, help="Filter by source id.")
+@click.option("--limit", default=50, show_default=True)
+@click.pass_obj
+def proposals(client: UASRClient, status: str, source: str, limit: int) -> None:
+    """List proposed repairs waiting for a person."""
+    found = _run(lambda: client.proposals(status=status, source_id=source, limit=limit))
+    if not found:
+        click.echo("no proposals" if status == "all" else f"no {status} proposals")
+        return
+    for p in found:
+        repair = p["repair"]
+        what = f"{repair['type']}({repair['column']})" + (f" x{repair['factor']:g}" if repair.get("factor") else "")
+        by = f" by={p['decided_by']}" if p.get("decided_by") else ""
+        click.echo(f"{p['id']:<16} {p['source_id']:<24} {what:<22} {p['status']:<9} "
+                   f"seen={p['times_seen']} held={p['rows_held']}{by}")
+        if p.get("warning"):
+            click.secho(f"  {p['warning']}", fg="yellow")
+
+
+@cli.command("approve-proposal")
+@click.argument("proposal_id")
+@click.option("--approver", required=True)
+@click.option("--note", default=None)
+@click.option("--expires-in-days", type=click.IntRange(1, 365), default=None,
+              help="How long the approval lasts, 1 to 365 (90 when omitted). You vouch for the unit and the currency.")
+@click.pass_obj
+def approve_proposal(client: UASRClient, proposal_id: str, approver: str, note: str, expires_in_days: int) -> None:
+    """Approve a proposed repair for its source.
+
+    From the next batch on it is applied whenever that batch still proves it, until the approval lapses or the source
+    gets another baseline.
+    """
+    _echo_json(_run(lambda: client.approve_proposal(
+        proposal_id, approver=approver, note=note, expires_in_days=expires_in_days)))
+
+
+@cli.command("reject-proposal")
+@click.argument("proposal_id")
+@click.option("--approver", required=True)
+@click.option("--reason", required=True)
+@click.pass_obj
+def reject_proposal(client: UASRClient, proposal_id: str, approver: str, reason: str) -> None:
+    """Reject a pending proposal (its batches stay held)."""
+    _echo_json(_run(lambda: client.reject_proposal(proposal_id, approver=approver, reason=reason)))
+
+
+@cli.command("revoke-proposal")
+@click.argument("proposal_id")
+@click.option("--approver", required=True)
+@click.option("--reason", required=True)
+@click.pass_obj
+def revoke_proposal(client: UASRClient, proposal_id: str, approver: str, reason: str) -> None:
+    """End an approval (batches that need the repair stay held until someone approves it again)."""
+    _echo_json(_run(lambda: client.revoke_proposal(proposal_id, approver=approver, reason=reason)))
 
 
 @cli.command()

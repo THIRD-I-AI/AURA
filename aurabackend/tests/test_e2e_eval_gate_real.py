@@ -184,6 +184,16 @@ def client(wide_csv):
 V1 = "/api/v1"
 
 
+@pytest.mark.parametrize("name, keys", [("groq", ["GROQ_API_KEY"]), ("gemini", ["GEMINI_API_KEY", "GOOGLE_API_KEY"])])
+def test_the_default_model_still_answers(name, keys):
+    """BUG-706: a provider withdraws its model, the next one answers, and the gate below stays green."""
+    from shared.llm_provider import _PROVIDER_MAP
+    if not any(os.getenv(key) for key in keys):
+        pytest.skip(f"No key for {name}")
+    provider = _PROVIDER_MAP[name]()
+    assert provider.generate("Answer with the word yes."), f"{name} does not answer with the model {provider.model}"
+
+
 @pytest.mark.skipif(not _has_real_provider(), reason="No real LLM provider key configured")
 class TestE2EEvaluationGateReal:
     """One real-LLM /chat run, eight assertion layers — collected

@@ -77,6 +77,33 @@ def _reset_rate_limit_counters():
     yield
 
 
+@pytest.fixture
+def uasr_db(tmp_path, monkeypatch):
+    """UASR's database, with its tables, in a temporary file: what a test needs that calls the service's handlers
+    without the startup that creates them (registering a baseline ends the approvals given for the old one)."""
+    import asyncio
+
+    from sqlalchemy import create_engine
+
+    import metadata_store.db as metadata_db
+    from uasr import models  # noqa: F401  (registers the tables)
+
+    path = tmp_path / "uasr.db"
+    tables = create_engine(f"sqlite:///{path}")
+    metadata_db.Base.metadata.create_all(tables)
+    tables.dispose()
+    monkeypatch.setattr(metadata_db, "DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(metadata_db, "_engine", None)
+    monkeypatch.setattr(metadata_db, "_session_factory", None)
+    yield
+    if metadata_db._engine is not None:  # BUG-008: a connection left open keeps its thread, and pytest hangs at exit
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(metadata_db._engine.dispose())
+        finally:
+            loop.close()
+
+
 @pytest.fixture(autouse=True)
 def _pipeline_heal_passthrough(request, monkeypatch):
     """ADR-002 phase 2b: a batch pipeline or ETL run heals every source through UASR and

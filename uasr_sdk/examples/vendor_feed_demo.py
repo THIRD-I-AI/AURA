@@ -5,13 +5,21 @@
 
 The story: a partner sends you an orders feed every day. On Monday it is clean and becomes the baseline.
 Over the week the format drifts -- a renamed column, quantities sent as text with a few unparseable
-cells, repeated order ids, and finally the amount switching to integer cents. Each drop is sent twice,
-once to a source in ``quarantine_only`` mode and once to a source in ``auto_heal_proven`` mode, and every
-heal comes back with a signed receipt that is verified offline.
+cells, repeated order ids, and on Thursday the amount switching to integer cents (a 2,000-order day: big
+enough for the batch to pin the scale down at x100). Each drop is sent twice, once to a source in
+``quarantine_only`` mode and once to a source in ``auto_heal_proven`` mode, and every heal comes back with
+a signed receipt that is verified offline.
 
 Reading the result: UASR changes data only when the batch itself *proves* the repair (a rename whose
-values match the baseline column, a lossless retype, an exact unit change). Anything it cannot prove is
-held back, as sent, with the reason in plain English; it does not guess.
+values match the baseline column, a lossless retype). Anything it cannot prove is held back, as sent,
+with the reason in plain English; it does not guess.
+
+Integer cents are the case a batch cannot prove: every whole number is a valid amount, and a currency
+conversion rounded to whole units looks the same. So on Thursday both sources hold the batch as sent and the
+repair is *proposed*, once per source however many batches raise it. A person approves the one for the
+``auto_heal_proven`` source. On Friday, another cents batch, that source applies the repair (the dollars come
+back, after the batch has proved the scale again on its own); the ``quarantine_only`` source never changes
+anything, so it holds Friday's batch as sent and its proposal stays proposed.
 """
 from __future__ import annotations
 
@@ -62,16 +70,18 @@ def vendor_orders(n: int, start: int, seed: int, *, rename: bool = False, string
     return rows
 
 
-BASELINE = lambda: vendor_orders(400, 1000, 1)  # noqa: E731  Monday's known-good history
+BASELINE = lambda: vendor_orders(1000, 1000, 1)  # noqa: E731  Monday's known-good history: a thousand orders
 
 DROPS = [
-    ("Mon", "a clean drop, same format as the baseline", dict(n=120, start=1400, seed=2)),
+    ("Mon", "a clean drop, same format as the baseline", dict(n=120, start=2000, seed=2)),
     ("Tue", "amount renamed to order_total, qty sent as text, 4 cells unparseable",
-     dict(n=120, start=1520, seed=3, rename=True, stringify=True, bad=4)),
+     dict(n=120, start=2120, seed=3, rename=True, stringify=True, bad=4)),
     ("Wed", "column name back to amount, qty still text, 3 repeated order ids",
-     dict(n=120, start=1640, seed=4, stringify=True, dup=3)),
-    ("Thu", "amount now in integer cents",
-     dict(n=120, start=1760, seed=5, cents=True)),
+     dict(n=120, start=2240, seed=4, stringify=True, dup=3)),
+    ("Thu", "amount now in integer cents, a busy day of 2,000 orders",
+     dict(n=2000, start=2360, seed=5, cents=True)),
+    ("Fri", "amount still in integer cents, another busy day of 2,000 orders",
+     dict(n=2000, start=4360, seed=6, cents=True)),
 ]
 
 
@@ -158,6 +168,9 @@ class InProcessService(httpx.BaseTransport):
 
 # ── the run ─────────────────────────────────────────────────────────────────────────────
 
+APPROVER = "ops@acme.test"  # who reads Thursday's proposal and approves it
+
+
 def _describe(result) -> Dict[str, Any]:
     applied = [f"{r['type']}({r['column']})" for r in result.repairs if r["applied"]]
     proposed = [f"{r['type']}({r['column']})" for r in result.repairs if not r["applied"]]
@@ -173,17 +186,25 @@ def _describe(result) -> Dict[str, Any]:
 
 def run_demo(url: str, api_key: Optional[str] = None, transport: Optional[httpx.BaseTransport] = None,
              quiet: bool = False, tag: Optional[str] = None) -> Dict[str, Any]:
-    """Run the week against ``url``; returns what each mode did on each day."""
+    """Run the week against ``url``; returns what each mode did on each day, and the proposals approved on the way."""
     tag = tag or uuid.uuid4().hex[:8]
     say = (lambda *a, **k: None) if quiet else print
     clients = {mode: UASRClient(url, api_key=api_key, transport=transport, mode=mode)
                for mode in ("quarantine_only", "auto_heal_proven")}
     sources = {"quarantine_only": f"verify_{tag}_uasr", "auto_heal_proven": f"verify_{uuid.uuid4().hex[:8]}_uasr"}
-    outcome: Dict[str, Any] = {"sources": sources}
+    outcome: Dict[str, Any] = {"sources": sources, "proposals": []}
     kept: Dict[str, Any] = {}
     for mode, client in clients.items():
         client.baseline(sources[mode], BASELINE())
     for day, story, spec in DROPS:
+        if day == "Fri":  # Thursday's batch was held and its repair proposed: someone who knows the vendor approves it
+            for proposal in kept[("Thu", "auto_heal_proven")].proposals:
+                decided = clients["auto_heal_proven"].approve_proposal(
+                    proposal["proposal_id"], approver=APPROVER, note="the vendor moved to integer cents on Thursday")
+                outcome["proposals"].append(decided)
+                repair = decided["repair"]
+                say(f"\n{decided['decided_by']} approved proposal {decided['id']}: {repair['type']}({repair['column']}) "
+                    f"x{repair['factor']:g} on the auto_heal_proven source")
         rows = vendor_orders(**spec)
         say(f"\n{day}  {story}  ({len(rows)} rows)")
         outcome[day] = {}

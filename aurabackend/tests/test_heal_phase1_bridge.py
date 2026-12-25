@@ -52,7 +52,7 @@ class _Resp:
 
 
 @pytest.fixture()
-def uasr(monkeypatch):
+def uasr(uasr_db, monkeypatch):
     """A fresh in-process UASR detector/gateway behind the bridge's httpx client."""
     monkeypatch.setattr(service, "_detector", DriftDetector())
     monkeypatch.setattr(service, "_gateway", SemanticGateway(matrix=ReferenceContextMatrix()))
