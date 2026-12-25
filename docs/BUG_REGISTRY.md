@@ -6378,3 +6378,31 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** an on-premises install uses Ollama, which is busy loading a model. One person describes an ETL job in words, and nobody else gets an answer for up to 6 seconds.
 - **Fix:** the four calls run in a thread. `test_code_rules.py` reads every module, so the next such call fails CI, as does a query or a file read in an async function, and a value put between quotes in SQL by hand (BUG-020 and its seven successors). Those two had no known failure left; the places they found are changed all the same.
 - **Found on the way:** `DuckDBAdapter.execute_write` in `aurabackend/shared/database_adapter.py` asked DuckDB for `changes()`, which it does not have. Every successful write was logged as failed and reported as 0 rows. It reads DuckDB's own count now, and its test, which accepted 0, expects 1.
+
+## BUG-722: Codes that arrive as numbers come back "repaired" without their leading zeros
+- **Status:** fixed
+- **Found by:** the review of PR #864, 2026-12-24, by comparing healed loads with the truth text for text. `aurabackend/uasr/actuator_agent.py` (`cast_losslessly`).
+- **Severity:** high (wrong values in the target table, reported as repaired)
+- **Root cause:** a number was turned back into text with `str()`, and the round trip was checked on the number: 1917 and "1917" agree, and that the column had held "01917" was not looked at. Our tests compared such values as numbers too, and the accuracy benchmark turns numbers into text, never text into numbers.
+- **Failure scenario:** a source changes its column `zip` from VARCHAR to INTEGER. In a load of 300 rows, 27 ZIP codes reach the target without their zero; of department codes 001 to 040 all 300 do; `48.00` becomes `48.0`. The run says "repaired".
+- **Fix:** the baseline keeps how a text column writes its numbers (`05d`, `.2f`; `aurabackend/uasr/number_text.py`). A number is written back only if every way that fits the baseline's texts gives the same one. Otherwise its row is held, and the reason names the possible texts. A fraction in a column of whole numbers holds the column, as it does for a column of integers. The conversion that a person can approve in the Healing Queue writes numbers as they arrive, and its description says now that lost zeros stay lost. A load whose values are all held no longer lists a repair.
+- **Limit:** a baseline from before this change does not hold how its texts are written: numbers in its text columns are held until a new baseline is recorded.
+- **Tests:** `aurabackend/tests/test_digits_lost_bug722_723.py`, and `test_a_column_whose_type_changed_reaches_the_sink_with_every_digit_or_not_at_all` in `test_heal_phase2b_batch.py`, through a real pipeline.
+
+## BUG-723: Whole numbers that a float has rounded come back "repaired" as another number
+- **Status:** fixed
+- **Found by:** the same comparison, 2026-12-24. `aurabackend/uasr/actuator_agent.py` (`cast_losslessly`).
+- **Severity:** high (an id that belongs to another record, reported as repaired)
+- **Root cause:** every float with a whole value was cast to an integer. A double has a value of its own for every whole number up to 2^53, a 32-bit float up to 2^24; above that several numbers share one.
+- **Failure scenario:** a column of 64-bit ids arrives as DOUBLE, which is what pandas makes of it as soon as one id is missing. 297 of 300 ids reach the target as another id. Nine-digit order numbers that arrive as REAL: 263 of 300.
+- **Fix:** a float of 2^53 or more is not cast, and its row is held with that reason; the same in the conversion that a person can approve. If every number of the column fits a 32-bit float and they are too large for one, the column is held, unless their digits show that nothing was rounded (round amounts such as 25,000,000).
+- **Limit:** a number that was rounded before it arrived with its old type (a 64-bit id that went through JavaScript) is not seen here.
+- **Tests:** as for BUG-722.
+
+## BUG-724: Amounts that lose their decimal places pass as clean
+- **Status:** open
+- **Found by:** a check beside BUG-722, 2026-12-24, on real loads through the pipeline's heal step. `aurabackend/uasr/drift_detector.py`.
+- **Severity:** high (wrong values in the target table without a message)
+- **Root cause:** the detector compares range, mean, spread, order and histogram. Rounding 12.99 to 13 moves none of them by more than chance does, and nothing compares how many decimal places the values have.
+- **Failure scenario:** a source changes `price` from NUMERIC(10,2) to INTEGER. A load of 300 rows after a baseline of 300 is "clean". The same for prices cut off to 12, rounded to one decimal place, rounded in a text column, and for coordinates cut from six places to two: 7 of 7 cases.
+- **Plan:** the baseline counts how many of its values use all the decimal places of the column; a load in which too few do for chance (exact test at 1e-6) is held. Needs a measurement of false alarms on columns that are mostly whole.

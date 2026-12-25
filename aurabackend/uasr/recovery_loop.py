@@ -57,6 +57,7 @@ from .models import (
     StandingRepairs,
     set_transformed_rows,
 )
+from .number_text import decimal_places, may_be_single, why_not_cast
 from .reflector_agent import DiagnosticReflectorAgent
 from .repair_canary import Signature, repair_signature
 
@@ -83,10 +84,28 @@ def _short(value: Any, limit: int = 80) -> str:
     return text if len(text) <= limit else text[:limit] + "..."
 
 
-def _fractional(value: Any) -> bool:
-    """A finite number, as a number or as its text, with a non-zero fraction."""
+def _finer(value: Any, decimals: int) -> bool:
+    """A number, as a number or as its text, with a fraction of more decimal places than ``decimals``."""
     ok, out = cast_losslessly(value, "float")
-    return bool(ok and out is not None and math.isfinite(out) and not float(out).is_integer())
+    return bool(ok and out is not None and not float(out).is_integer() and DriftDetector._decimal_places(out) > decimals)
+
+
+def _changed_on_the_way(arrived: List[Any], places: Optional[int], used: Optional[int]) -> Optional[str]:
+    """What shows that the numbers of a column whose type changed are no longer its own values, or None.
+
+    ``places``: the decimal places the column has room for ("48.00" has two), ``used``: those its values needed so far
+    (none, if all were whole). None if unknown.
+    """
+    finer = [v for v in arrived if places is not None and _finer(v, places)]
+    if finer:
+        return (f"{len(finer)} value(s) carry {'more digits' if places else 'a fraction'} (e.g. {_short(finer[0])}) "
+                f"where the column records {f'{places} decimal place(s)' if places else 'whole numbers'}, "
+                "so its values changed, not only their type")
+    floats = [v for v in arrived if isinstance(v, float) and math.isfinite(v)]
+    if may_be_single(floats, used):
+        return (f"every value fits a 32-bit float, which rounds numbers of this size (e.g. "
+                f"{_short(max(floats, key=abs))}), so digits may be missing")
+    return None
 
 
 def _precision(decimals: Optional[int]) -> str:
@@ -878,7 +897,7 @@ class RecoveryLoop:
         numeric = DriftDetector._baseline_edges(dist.histogram or {}) is not None and dist.mean is not None
         if kind == "retype" and not done:
             target = canonical_type(param.rsplit("->", 1)[-1])
-            cast = [cast_losslessly(v, target) for v in values] if target else []
+            cast = [cast_losslessly(v, target, dist.written_as) for v in values] if target else []
             values = [out for ok, out in cast if ok and out is not None]
             if len(values) * 2 < len(cast):
                 return True  # most values no longer cast back: the type change is another one
@@ -1067,6 +1086,8 @@ class RecoveryLoop:
                             f"column '{col}' changed type from {old_t!r} to {new_t!r} and no "
                             f"lossless cast back to {old_t!r} is defined")
                         continue
+                    dist = baseline.get(col)
+                    written_as = dist.written_as if dist is not None else None
                     cast = failed = 0
                     casts: Dict[int, Any] = {}
                     uncastable: Dict[int, Any] = {}
@@ -1074,7 +1095,7 @@ class RecoveryLoop:
                         if col not in rows[i]:
                             continue
                         value = rows[i][col]
-                        ok, out = cast_losslessly(value, target)
+                        ok, out = cast_losslessly(value, target, written_as)
                         if ok:
                             casts[i] = out
                         else:
@@ -1088,19 +1109,23 @@ class RecoveryLoop:
                     # there is held too: returning only the null rows made the re-check
                     # read the column as 100% null (a null-rate alert the batch never had).
                     proven, why_not = prove_cast_values(
-                        [v for v in casts.values() if v is not None], baseline.get(col))
+                        [v for v in casts.values() if v is not None], dist)
                     # PR #806 review 3: a value with a fraction where the column records
                     # whole numbers is no failed cast of its own row: the column's values
                     # changed (x2.5 sends an odd count as 7.5), and the whole-valued
                     # ones cast back to the wrong ints. prove_cast_values saw only those,
                     # and the 7.5 held only its own row. Non-numeric junk ("n/a") is a
                     # value that does not cast; it still holds only its own row.
-                    fractional = [v for v in uncastable.values() if target == "int" and _fractional(v)]
-                    if fractional and proven:
-                        proven, why_not = False, (
-                            f"{len(fractional)} value(s) carry a fraction (e.g. {_short(fractional[0])}) "
-                            f"where the column records whole numbers, so its values changed, not "
-                            f"only their type")
+                    # BUG-722: the same for numbers in a text column, against the decimal places its texts have.
+                    if proven and (target == "int" or (target == "str" and written_as)):
+                        arrived = [v for i in alive if (v := rows[i].get(col)) is not None
+                                   and (target == "int" or not isinstance(v, str))]
+                        places = used = 0
+                        if target == "str":
+                            places, used = decimal_places(written_as), dist.decimals
+                            places, used = (used if places is None else places), (places if used is None else used)
+                        why_not = _changed_on_the_way(arrived, places, used) or ""
+                        proven = not why_not
                     if not proven:
                         failed_columns.add(col)
                         voided.add(col)
@@ -1115,9 +1140,10 @@ class RecoveryLoop:
                         continue
                     for i, value in uncastable.items():
                         failed += 1
+                        why = why_not_cast(value, target, written_as)
                         held.setdefault(i, (
                             f"column '{col}': value {_short(value)} does not cast losslessly "
-                            f"back to {old_t}"))
+                            f"back to {old_t}{': ' if why else ''}{why}"))
                     for i, out in casts.items():
                         value = rows[i][col]
                         if type(out) is not type(value) or out != value:
@@ -1126,6 +1152,8 @@ class RecoveryLoop:
                     alive = keep_alive()
                     if snapshot is not None:
                         snapshot[col] = old_t
+                    if failed and all(out is None for out in casts.values()):
+                        continue  # every value is held: nothing was repaired
                     repairs.append(ProvenRepair(type="retype", column=col, proof={
                         "rule": "lossless_round_trip", "from": new_t, "to": old_t,
                         "values_cast": cast, "rows_quarantined": failed,
