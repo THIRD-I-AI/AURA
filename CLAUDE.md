@@ -24,7 +24,7 @@ install (`docker-compose.prod.yml`) · DuckDB for analytics.
 # cryptography and others, so a result from it says nothing.
 cd aurabackend
 ../.venv/Scripts/python.exe -m pytest tests/<file>.py --tb=short   # test
-../.venv/Scripts/python.exe -m ruff check . --ignore E501,E402,F401,E701,E712   # lint, as CI runs it
+../.venv/Scripts/python.exe -m ruff check .   # lint, as CI runs it
 
 # Frontend (frontend/)
 npm run test         # vitest run
@@ -54,6 +54,8 @@ Full pre-push gate, tier pattern, and edge-case requirements: `.claude/rules/tes
    the piece needs no judgment. It does not suit a few file reads, a handful of edits
    or checking your own work. Name the files in scope and the result you want, keep
    its lint and format steps to the files it touched, and read its diff yourself.
+6. **A mistake that comes back becomes a check**, not another sentence in this file:
+   `/determinism` turns it into a type, a lint rule or a test.
 
 # 🛑 Hard Constraints
 

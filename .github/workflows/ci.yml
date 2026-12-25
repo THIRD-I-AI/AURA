@@ -930,15 +930,7 @@ jobs:
         run: pip install ruff
 
       - name: Ruff lint
-        run: |
-          ruff check aurabackend \
-            --ignore E501,E402,F401,E701,E712
-        # Ignored rules — planned cleanup tickets:
-        #   E501        line length (long prompt strings)
-        #   E402        sys.path hacks in tests
-        #   F401        re-exports in __init__ files
-        #   E701        multiple statements on one line
-        #   E712        == True/False comparisons
+        run: ruff check aurabackend   # the rules are in aurabackend/pyproject.toml
 
   # ── Database migrations ──────────────────────────────────────────────────
   db-migrations:

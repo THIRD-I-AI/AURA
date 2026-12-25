@@ -12,6 +12,7 @@ from typing import Any, Callable, TypeVar
 
 import duckdb
 
+from shared.sql_identifiers import quote_literal
 from shared.storage import get_storage_backend
 
 T = TypeVar("T")
@@ -72,7 +73,7 @@ def require_duckdb_file(path: str) -> None:
 
 def new_connection(database: str = ":memory:") -> Any:
     con = duckdb.connect(database, config=dict(_NO_AUTO_EXTENSIONS))
-    con.execute(f"SET memory_limit='{CONNECTION_MEMORY_LIMIT}'")
+    con.execute(f"SET memory_limit={quote_literal(CONNECTION_MEMORY_LIMIT)}")
     get_storage_backend().configure_duckdb(con)
     return con
 

@@ -22,8 +22,8 @@ paths:
 CI blocks on these, so run them before you push:
 
 ```sh
-# Backend, from aurabackend/: CI's own ruff command, over the whole tree
-../.venv/Scripts/python.exe -m ruff check . --ignore E501,E402,F401,E701,E712
+# Backend, from aurabackend/: the same ruff check as CI, over the whole tree
+../.venv/Scripts/python.exe -m ruff check .
 ../.venv/Scripts/python.exe -m pytest tests/<the_file_you_touched>.py --tb=short
 
 # Frontend, from frontend/, only if you touched it: the build is the typecheck
