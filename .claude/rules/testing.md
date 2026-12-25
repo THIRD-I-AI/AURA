@@ -19,21 +19,16 @@ paths:
 
 ## Pre-push protocol
 
-Before pushing ANY commit, run these locally — CI blocks on them:
+CI blocks on these, so run them before you push:
 
 ```sh
-# Backend
-cd aurabackend
-../.venv/Scripts/python.exe -m ruff check --fix . \
-  --ignore E501,E402,F401,W191,W291,W293,F841,E701,E712,F823
+# Backend, from aurabackend/: CI's own ruff command, over the whole tree
+../.venv/Scripts/python.exe -m ruff check . --ignore E501,E402,F401,E701,E712
 ../.venv/Scripts/python.exe -m pytest tests/<the_file_you_touched>.py --tb=short
 
-# Frontend (only if you touched it)
-cd frontend && npx tsc --noEmit && npx eslint src --max-warnings 0 && npx vitest run
+# Frontend, from frontend/, only if you touched it: the build is the typecheck
+npm run build && npx eslint src --max-warnings 0 && npx vitest run
 ```
-
-CI's ruff is **stricter** than that ignore list — it selects `E,F,I,W`. A clean
-local ruff is not proof CI will pass.
 
 **Never run pytest concurrently with a push.** The pre-push gate uses the same
 test databases; a parallel run corrupts both.
@@ -59,8 +54,3 @@ data. Verify both orderings before calling it fixed.
 - Every pipeline/integration test that creates transient files or tables tears
   them down completely, even on failure (`finally:` / fixture teardown) — a
   leftover artifact is how order-dependence bugs get born (see above).
-
-> Not added here: a generic "mock outward network endpoints in tests" rule was
-> proposed but conflicts with this repo's hard constraint (`CLAUDE.md`): **never
-> mock an external call when a local test environment exists.** Use the Tier A/B
-> pattern above for genuinely external deps instead.

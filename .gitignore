@@ -1,5 +1,5 @@
 # Project artifacts
-graphify-out/
+.spannercg/
 sprint13_demo.py
 .sprint13_demo/
 .cache/
