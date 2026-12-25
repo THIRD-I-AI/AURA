@@ -8,6 +8,16 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
+from shared.exceptions import DatabaseError
+from shared.sql_identifiers import quote_identifier
+
+from .connect_failure import UNKNOWN
+
+
+def refused_query(answer: Any) -> DatabaseError:
+    """The database's own words about the caller's own statement: without them they cannot correct it."""
+    return DatabaseError(f"The database refused the query, which AURA runs read-only and with a LIMIT: {answer}")
+
 
 class SourceType(Enum):
     """Supported data source types"""
@@ -85,6 +95,7 @@ class BaseConnector(ABC):
             icon=self._get_icon(),
         )
         self._is_connected = False
+        self.connect_error = UNKNOWN  # why connect() returned False, for the user
 
     def _get_icon(self) -> str:
         """Get icon for source type"""
@@ -112,6 +123,10 @@ class BaseConnector(ABC):
     async def list_tables(self) -> List[str]:
         """List all available tables/collections"""
         pass
+
+    async def table_reference(self, table_name: str) -> str:
+        """How SQL writes the name of a table that list_tables() lists."""
+        return quote_identifier(table_name)
 
     @abstractmethod
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:

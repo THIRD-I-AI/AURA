@@ -21,12 +21,14 @@ vi.mock('../services/api', () => ({
   healingService: {
     pending: vi.fn().mockResolvedValue([
       { id: 'rec-1', drift_event_id: 'drift-9', source_id: 'orders.customer_id', status: 'pending',
-        diagnosis: 'schema rename drift', generation_method: 'template', validation_passed: true },
+        diagnosis: 'schema rename drift', generation_method: 'template', validation_passed: true,
+        effect: "Renames 'cust' to 'customer_id'.", changes_data: true, shim_code: 'def transform(rows): ...' },
     ]),
     approve: vi.fn().mockResolvedValue({ status: 'ok' }),
     reject: vi.fn().mockResolvedValue({ status: 'ok' }),
   },
   streamingService: { list: vi.fn().mockResolvedValue({ pipelines: [{ name: 'p1', state: 'running' }], total: 1 }) },
+  systemService: { health: vi.fn().mockResolvedValue({ services: { api_gateway: { status: 'healthy' }, uasr: { status: 'healthy' } } }) },
   uploadService: { getUploadedFiles: vi.fn().mockResolvedValue([{ filename: 'a.csv', size: 1, modified: '' }]) },
 }));
 
@@ -40,7 +42,7 @@ vi.mock('./views', () => ({
   ViewHost: ({ nav }: { nav: string }) => <div data-testid="wb-view">mounted:{nav}</div>,
 }));
 
-import { chatService, healingService, streamingService } from '../services/api';
+import { chatService, healingService, streamingService, systemService } from '../services/api';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import Workbench from './Workbench';
 
@@ -48,7 +50,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     const u = String(url);
     if (u.includes('/audit/ledger/verify')) return { ok: true, json: async () => ({ ok: true, count: 42, merkle_root: 'abcd'.repeat(16) }) } as Response;
-    if (u.endsWith('/health')) return { ok: true, json: async () => ({ services: { gw: { status: 'healthy' }, cf: { status: 'healthy' } } }) } as Response;
+    if (u.endsWith('/health')) return { ok: true, json: async () => ({ status: 'healthy', checks: { db: 'ok', data_dir: 'ok' } }) } as Response;
     if (u.includes('/audit/financial/demo')) return { ok: true, json: async () => ({ record_hash: 'f'.repeat(64), n_findings: 9, materiality_threshold: 12345, signature_status: 'signed' }) } as Response;
     return { ok: false, json: async () => ({}) } as Response;
   }));
@@ -105,14 +107,14 @@ describe('Workbench', () => {
     vi.useRealTimers();
   });
 
-  it('healing approve calls the REAL S41 service and records the signed override', async () => {
+  it('healing approve calls the REAL S41 service and says what happens next', async () => {
     vi.useFakeTimers();
     await boot();
-    const approve = await screen.findByText('Approve & deploy');
+    const approve = await screen.findByRole('button', { name: 'Approve' });
     await act(async () => { fireEvent.click(approve); });
     await act(async () => { fireEvent.click(screen.getByText('Confirm approve')); });
     expect(healingService.approve).toHaveBeenCalledWith('rec-1', 'workbench-ui');
-    expect(screen.getByText('✓ approved — shim deploying, override signed')).toBeInTheDocument();
+    expect(screen.getByText('✓ Approved: it runs on every new batch')).toBeInTheDocument();
     vi.useRealTimers();
   });
 
@@ -124,7 +126,7 @@ describe('Workbench', () => {
     vi.useFakeTimers();
     vi.mocked(healingService.approve).mockRejectedValueOnce(new Error('service unreachable'));
     await boot();
-    const approve = await screen.findByText('Approve & deploy');
+    const approve = await screen.findByRole('button', { name: 'Approve' });
     await act(async () => { fireEvent.click(approve); });
     await act(async () => { fireEvent.click(screen.getByText('Confirm approve')); });
 
@@ -141,8 +143,32 @@ describe('Workbench', () => {
     vi.useFakeTimers();
     await boot();
     const stats = screen.getByTestId('wb-stats');
-    expect(stats).toHaveTextContent('2/2');   // services from /health fixture
+    expect(stats).toHaveTextContent('2/2');   // services from the system health fixture
     expect(stats).toHaveTextContent('42');    // ledger records from verify fixture
+    expect(screen.getByText('ALL SYSTEMS VERIFIED')).toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  // BUG-642: the gateway's own checks (database, data folder) were counted as the services.
+  it('names a service that is not healthy, and does not call all systems verified', async () => {
+    vi.useFakeTimers();
+    vi.mocked(systemService.health).mockResolvedValueOnce({ services: { api_gateway: { status: 'healthy' }, uasr: { status: 'down' } } } as never);
+    await boot();
+    expect(screen.getByTestId('wb-stats')).toHaveTextContent('1/2uasr not healthy');
+    expect(screen.getByTestId('wb-radar-services')).toHaveTextContent('api_gatewayhealthyuasrnot healthy');
+    expect(screen.getByText('1 SERVICE NOT HEALTHY')).toBeInTheDocument();
+    expect(screen.queryByText('ALL SYSTEMS VERIFIED')).not.toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  it('stops calling services healthy when their report can no longer be read', async () => {
+    vi.useFakeTimers();
+    await boot();
+    vi.mocked(systemService.health).mockRejectedValueOnce(new Error('Internal Server Error'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByTestId('wb-stats')).not.toHaveTextContent('2/2');
+    expect(screen.getByTestId('wb-radar-services')).toHaveTextContent('api_gatewayunknownuasrunknown');
+    expect(screen.queryByText('ALL SYSTEMS VERIFIED')).not.toBeInTheDocument();
     vi.useRealTimers();
   });
 
@@ -191,7 +217,7 @@ describe('Workbench', () => {
   // modes now produce genuinely different copy.
   describe('Ask AURA chat error branching (BUG-028)', () => {
     const ask = async (question: string) => {
-      const input = screen.getByPlaceholderText(/Ask anything about your data/i) as HTMLInputElement;
+      const input = screen.getByPlaceholderText('Ask a question about your data') as HTMLInputElement;
       fireEvent.change(input, { target: { value: question } });
       fireEvent.keyDown(input, { key: 'Enter' });
       await act(async () => {});
@@ -211,7 +237,7 @@ describe('Workbench', () => {
       vi.mocked(chatService.streamMessage).mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await boot();
       await ask('what changed last week?');
-      expect(await screen.findByText(/Commander offline/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Could not reach AURA/i)).toBeInTheDocument();
       vi.useRealTimers();
     });
 
@@ -224,7 +250,7 @@ describe('Workbench', () => {
 
       vi.mocked(chatService.streamMessage).mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await ask('q2');
-      const offlineMsg = (await screen.findByText(/Commander offline/i)).textContent;
+      const offlineMsg = (await screen.findByText(/Could not reach AURA/i)).textContent;
 
       expect(authMsg).not.toEqual(offlineMsg);
       vi.useRealTimers();
@@ -260,7 +286,7 @@ describe('Workbench', () => {
       vi.stubGlobal('fetch', vi.fn(async (url: string) => {
         const u = String(url);
         if (u.includes('/audit/ledger/verify')) return { ok: false, status: 500, json: async () => ({}) } as Response;
-        if (u.endsWith('/health')) return { ok: true, json: async () => ({ services: { gw: { status: 'healthy' } } }) } as Response;
+        if (u.endsWith('/health')) return { ok: true, json: async () => ({ status: 'healthy' }) } as Response;
         return { ok: false, status: 404, json: async () => ({}) } as Response;
       }));
       await boot();

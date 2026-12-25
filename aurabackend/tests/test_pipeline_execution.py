@@ -690,6 +690,7 @@ async def test_db_source_insert_is_batched_not_per_row(monkeypatch):
     """DSR-001 regression: _load_db_source's insert used the same per-row
     conn.execute() loop as _load_kafka_source. Must use executemany()."""
     import connectors
+    from shared.sql_identifiers import quote_identifier
 
     class FakePostgreSQLConnector:
         def __init__(self, config):
@@ -700,6 +701,9 @@ async def test_db_source_insert_is_batched_not_per_row(monkeypatch):
 
         async def disconnect(self):
             return True
+
+        async def table_reference(self, table_name):
+            return quote_identifier(table_name)
 
         async def execute_query(self, query, limit=None, raise_errors=False):
             return [{"id": str(i), "amount": str(i * 10)} for i in range(50)]

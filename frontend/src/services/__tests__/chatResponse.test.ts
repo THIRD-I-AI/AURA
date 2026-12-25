@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { QueryResponse } from '../api';
-import { chatOutcome } from '../chatResponse';
+import { chatOutcome, crossCheckNote } from '../chatResponse';
 
 const r = (over: Partial<QueryResponse>): QueryResponse => ({ job_id: 'j', status: 'Success', ...over });
 
@@ -23,5 +23,17 @@ describe('chatOutcome', () => {
       .toEqual({ ok: false, error: 'no such column' });
     expect(chatOutcome(r({ status: 'Error', message: 'no source file named' })).error).toBe('no source file named');
     expect(chatOutcome(r({ status: 'Error' })).error).toBe('Query failed.');
+  });
+});
+
+// BUG-643: the chat's header promised a check for every answer. The check can be
+// skipped (no second calculation possible), and that must not read as a pass.
+describe('crossCheckNote', () => {
+  it('says checked only when the second calculation agreed', () => {
+    expect(crossCheckNote({ status: 'verified' })).toBe('cross-checked');
+    expect(crossCheckNote({ status: 'mismatch' })).toBe('cross-check disagrees');
+    expect(crossCheckNote({ status: 'skipped' })).toBe('not cross-checked');
+    expect(crossCheckNote(undefined)).toBe('not cross-checked');
+    expect(crossCheckNote(null)).toBe('not cross-checked');
   });
 });

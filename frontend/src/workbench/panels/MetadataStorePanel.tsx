@@ -14,7 +14,7 @@ import { EmptyState } from '@/components/ui-kit/empty-state';
 import { cn } from '@/lib/cn';
 import { metadataService, type SemanticModel } from '../../services/api';
 
-const fieldTone = (t: string) => (t === 'measure' ? 'text-signal' : 'text-text-secondary');
+const fieldTone = (t: string) => (t === 'measure' ? 'text-primary' : 'text-text-secondary');
 
 export default function MetadataStorePanel() {
   const [models, setModels] = useState<SemanticModel[] | null>(null);

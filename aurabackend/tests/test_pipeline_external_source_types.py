@@ -25,6 +25,7 @@ from pipeline.models import (
     SourceType,
     StepType,
 )
+from shared.sql_identifiers import quote_identifier
 
 ROWS = [
     {"id": 1, "amount": 95, "price": Decimal("9.50"), "day": dt.date(2026, 1, 9), "ref": uuid.UUID(int=1), "meta": {"a": 1}, "note": None},
@@ -42,6 +43,9 @@ class _FakeConnector:
 
     async def disconnect(self):
         pass
+
+    async def table_reference(self, table_name):
+        return quote_identifier(table_name)
 
     async def execute_query(self, query, limit=None, raise_errors=False):
         return [dict(r) for r in ROWS]

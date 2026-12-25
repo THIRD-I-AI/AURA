@@ -31,7 +31,7 @@ export function WorkbenchNav({ navOpen, onCloseNav, navCollapsed, onToggleCollap
       </button>
       {NAV_GROUPS.map(([label, items]) => (
         <div key={label}>
-          {!navCollapsed && <div className="aw-mono text-[9.5px] font-semibold tracking-[0.14em] text-[var(--text3)] px-3 pb-1.5">{label}</div>}
+          {!navCollapsed && <div className="aw-mono text-2xs font-semibold tracking-[0.14em] text-[var(--text3)] px-3 pb-1.5">{label}</div>}
           <div className="flex flex-col gap-px">
             {items.map((name) => {
               const active = name === nav;
@@ -45,7 +45,7 @@ export function WorkbenchNav({ navOpen, onCloseNav, navCollapsed, onToggleCollap
                     {Icon && <Icon size={15} className={cn('flex-none', active ? 'text-[var(--accent)]' : 'text-[var(--text3)]')} />}
                     {!navCollapsed && <span className="truncate">{name}</span>}
                   </span>
-                  {!navCollapsed && badge && <span className="aw-mono text-[9.5px] font-semibold text-[var(--warn)] bg-[var(--warn-dim)] rounded-none py-px px-1.5">{badge}</span>}
+                  {!navCollapsed && badge && <span className="aw-mono text-2xs font-semibold text-[var(--warn)] bg-[var(--warn-dim)] rounded-none py-px px-1.5">{badge}</span>}
                 </div>
               );
             })}
@@ -53,7 +53,7 @@ export function WorkbenchNav({ navOpen, onCloseNav, navCollapsed, onToggleCollap
         </div>
       ))}
       {!navCollapsed && (
-        <div className="aw-mono mt-auto pt-3.5 px-3 pb-0 border-t border-[var(--border)] text-[9.5px] font-medium text-[var(--text3)] leading-[1.9]">
+        <div className="aw-mono mt-auto pt-3.5 px-3 pb-0 border-t border-[var(--border)] text-2xs font-medium text-[var(--text3)] leading-[1.9]">
           {ledger ? (<>LEDGER {ledger.no}<br /><span className={ledger.intact ? 'text-[var(--accent)]' : 'text-[var(--danger)]'}>● {ledger.intact ? 'CHAIN INTACT' : 'CHAIN BROKEN'}</span><br />sha256 {ledger.hash}</>) : (<>LEDGER —<br /><span className={ledgerDown ? 'text-[var(--warn)]' : undefined}>● {ledgerDown ? 'SERVICE OFFLINE' : 'VERIFYING…'}</span></>)}
         </div>
       )}

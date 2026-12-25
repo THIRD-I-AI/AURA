@@ -3,7 +3,6 @@ import {
   ReactFlow,
   ReactFlowProvider,
   Background,
-  MiniMap,
   Controls,
   useReactFlow,
   type Node,
@@ -155,7 +154,6 @@ function Canvas({ graph, fitSignal }: { graph: LineageGraph; fitSignal: number }
         elementsSelectable
       >
         <Background gap={22} size={1} />
-        <MiniMap pannable zoomable nodeColor={() => 'var(--t-live)'} />
         <Controls showInteractive={false} />
       </ReactFlow>
     </div>

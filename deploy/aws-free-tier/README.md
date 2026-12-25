@@ -12,8 +12,8 @@ normally turn a "small" AWS deploy into $50–100/month.
 ## What actually runs, and what doesn't
 
 The prod stack is eleven services plus Postgres plus Redis and needs more than
-2 GB. So this deploys a deliberately reduced topology, sized to fit even a 1 GB
-`t3.micro` — and the reduction is honest about what it costs.
+2 GB. So this deploys a deliberately reduced topology whose limits fit one 2 GB
+server — and the reduction is honest about what it costs.
 
 | Works | Why it survives the cut |
 |---|---|

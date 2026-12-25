@@ -413,11 +413,12 @@ def _unique_table_name(filename: str, taken: Any) -> str:
     """
     stem, ext = os.path.splitext(filename)
     base = re.sub(r"[^A-Za-z0-9_]", "_", stem)
-    if base not in taken:
+    taken = {name.lower() for name in taken}  # to DuckDB, "Orders" and "orders" are one table (BUG-697)
+    if base.lower() not in taken:
         return base
     candidate = f"{base}_{ext.lstrip('.').lower()}" if ext else base
     n = 2
-    while candidate in taken:
+    while candidate.lower() in taken:
         candidate = f"{base}_{n}"
         n += 1
     return candidate

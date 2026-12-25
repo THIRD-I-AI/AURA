@@ -60,12 +60,9 @@ async def test_pipeline_database_source_and_sink_refuse_internal_hosts(host):
 @pytest.mark.parametrize("config", [
     {"connector": "postgresql", "host": "10.0.0.12"},
     {"connector": "postgresql"},
-    {"connector": "postgresql", "dsn": "postgresql://u:p@127.0.0.1:5432/db"},
 ])
 async def test_streaming_database_sink_refuses_internal_hosts(config, monkeypatch):
-    import sys
-    import types
-
+    from connectors import postgresql_connector
     from pipeline.streaming.sinks.database_sink import DatabaseSink
 
     connected = []
@@ -74,11 +71,21 @@ async def test_streaming_database_sink_refuses_internal_hosts(config, monkeypatc
         connected.append((a, k))
         raise AssertionError("connected to an internal host")
 
-    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=_connect))
+    monkeypatch.setattr(postgresql_connector.asyncpg, "create_pool", _connect)
     sink = DatabaseSink({**config, "table": "t"})
     with pytest.raises(ValueError, match="public address"):
         await sink.start()
     assert connected == []
+
+
+@pytest.mark.asyncio
+async def test_a_second_host_in_a_connection_string_is_not_a_way_in():
+    # BUG-680: only the first host of "a:1,b:1" was checked, and the driver tries both.
+    from pipeline.streaming.sinks.database_sink import DatabaseSink
+
+    sink = DatabaseSink({"connector": "postgresql", "dsn": "postgresql://u:p@8.8.8.8:1,127.0.0.1:1/db"})
+    with pytest.raises(ValueError, match="not a dsn"):
+        await sink.start()
 
 
 @pytest.mark.asyncio

@@ -17,11 +17,23 @@ import asyncio
 
 from connectors.sql_limit import with_row_limit  # noqa: E402
 from shared.db_tls import build_ssl_context
+from shared.exceptions import NotFoundError
 from shared.sql_identifiers import quote_identifier
 
-from .base import BaseConnector, ConnectorConfig
+from .base import BaseConnector, ConnectorConfig, refused_query
+from .connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 
 logger = logging.getLogger("aura.connectors.postgresql")
+
+# BUG-693: every table this user may read, not only those of the schema "public". One that its plain name does not
+# reach is listed with its schema in front.
+_TABLES = """
+    SELECT c.oid, n.nspname::text AS schema, c.relname::text AS name, pg_table_is_visible(c.oid) AS visible,
+           CASE WHEN pg_table_is_visible(c.oid) THEN c.relname::text ELSE n.nspname || '.' || c.relname END AS listed
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+      AND has_schema_privilege(n.oid, 'USAGE') AND has_any_column_privilege(c.oid, 'SELECT')
+"""
 
 
 class PostgreSQLConnector(BaseConnector):
@@ -41,6 +53,7 @@ class PostgreSQLConnector(BaseConnector):
         ssl_ctx = await asyncio.to_thread(build_ssl_context, self.config)
         try:
             self.pool = await asyncpg.create_pool(
+                timeout=CONNECT_TIMEOUT_S,
                 ssl=ssl_ctx,
                 user=self.config.username or "postgres",
                 password=self.config.password or "",
@@ -55,7 +68,8 @@ class PostgreSQLConnector(BaseConnector):
             self.metadata.last_sync = datetime.now().isoformat()
             return True
         except Exception as e:
-            logger.warning("PostgreSQL connection failed: %s", e)
+            logger.warning("PostgreSQL connection failed: %r", e)
+            self.connect_error = why_connect_failed(e, encrypted=ssl_ctx is not None)
             return False
 
     async def disconnect(self) -> bool:
@@ -77,20 +91,27 @@ class PostgreSQLConnector(BaseConnector):
 
         try:
             async with self.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT table_name
-                    FROM information_schema.tables
-                    WHERE table_schema = 'public'
-                    ORDER BY table_name
-                    """
-                )
-                tables = [row["table_name"] for row in rows]
+                rows = await conn.fetch(f"{_TABLES} ORDER BY visible DESC, listed")
+                tables = [row["listed"] for row in rows]
                 self.metadata.table_count = len(tables)
                 return tables
         except Exception as e:
             logger.warning("PostgreSQL list_tables failed: %s", e)
             return []
+
+    async def _find_table(self, table_name: str) -> "asyncpg.Record":
+        async with self.pool.acquire() as conn:
+            found = await conn.fetchrow(
+                f"SELECT * FROM ({_TABLES}) t WHERE $1 IN (listed, schema || '.' || name) ORDER BY visible DESC LIMIT 1",
+                table_name,
+            )
+        if found is None:
+            raise NotFoundError("Readable table", table_name)
+        return found
+
+    async def table_reference(self, table_name: str) -> str:
+        found = await self._find_table(table_name)
+        return f"{quote_identifier(found['schema'])}.{quote_identifier(found['name'])}"
 
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:
         """Get schema for a PostgreSQL table"""
@@ -98,15 +119,20 @@ class PostgreSQLConnector(BaseConnector):
             return {}
 
         try:
+            found = await self._find_table(table_name)
             async with self.pool.acquire() as conn:
+                # information_schema leaves out materialized views. Its type names stay for all else: UASR has them
+                # stored, and reads another name as a changed type.
                 rows = await conn.fetch(
                     """
-                    SELECT column_name, data_type, is_nullable
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = $1
-                    ORDER BY ordinal_position
+                    SELECT a.attname AS column_name, COALESCE(i.data_type, format_type(a.atttypid, NULL)) AS data_type,
+                           COALESCE(i.is_nullable, 'YES') AS is_nullable
+                    FROM pg_attribute a LEFT JOIN information_schema.columns i
+                      ON i.table_schema = $2 AND i.table_name = $3 AND i.column_name = a.attname
+                    WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                    ORDER BY a.attnum
                     """,
-                    table_name,
+                    found["oid"], found["schema"], found["name"],
                 )
 
                 schema = {
@@ -135,10 +161,9 @@ class PostgreSQLConnector(BaseConnector):
             return []
 
         try:
+            reference = await self.table_reference(table_name)
             async with self.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    f"SELECT * FROM {quote_identifier(table_name)} LIMIT {limit}"
-                )
+                rows = await conn.fetch(f"SELECT * FROM {reference} LIMIT {limit}")
                 return [dict(row) for row in rows]
         except Exception as e:
             logger.warning("PostgreSQL sample_rows failed: %s", e)
@@ -156,13 +181,17 @@ class PostgreSQLConnector(BaseConnector):
                 # Append LIMIT if not present
                 query = with_row_limit(query, limit)
 
-                rows = await conn.fetch(query)
+                # BUG-687: a WITH clause can delete rows and return them, so SELECT in front proves nothing.
+                async with conn.transaction(readonly=True):
+                    rows = await conn.fetch(query)
                 return [dict(row) for row in rows]
         except Exception as e:
             logger.warning("PostgreSQL query failed: %s", e)
-            if raise_errors:
-                raise
-            return []
+            if not raise_errors:
+                return []
+            if isinstance(e, asyncpg.PostgresError):
+                raise refused_query(e) from e
+            raise
 
     async def stream_query(
         self, query: str, batch_size: int, max_rows: int
@@ -177,16 +206,19 @@ class PostgreSQLConnector(BaseConnector):
         """
         if not self._is_connected or not self.pool:
             return
-        async with self.pool.acquire() as conn:
-            async with conn.transaction(isolation="repeatable_read", readonly=True):
-                cursor = await conn.cursor(query)
-                remaining = max_rows
-                while remaining > 0:
-                    rows = await cursor.fetch(min(batch_size, remaining))
-                    if not rows:
-                        break
-                    remaining -= len(rows)
-                    yield [dict(row) for row in rows]
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction(isolation="repeatable_read", readonly=True):
+                    cursor = await conn.cursor(query)
+                    remaining = max_rows
+                    while remaining > 0:
+                        rows = await cursor.fetch(min(batch_size, remaining))
+                        if not rows:
+                            break
+                        remaining -= len(rows)
+                        yield [dict(row) for row in rows]
+        except asyncpg.PostgresError as e:
+            raise refused_query(e) from e
 
     async def profile_table(self, table_name: str) -> Dict[str, Any]:
         """Generate comprehensive profile for a PostgreSQL table"""
@@ -194,12 +226,13 @@ class PostgreSQLConnector(BaseConnector):
             return {}
 
         try:
+            reference = await self.table_reference(table_name)
             schema = await self.get_table_schema(table_name)
             samples = await self.sample_rows(table_name, limit=1000)
 
             # Count rows
             async with self.pool.acquire() as conn:
-                row_count = await conn.fetchval(f"SELECT COUNT(*) FROM {quote_identifier(table_name)}")
+                row_count = await conn.fetchval(f"SELECT COUNT(*) FROM {reference}")
 
             # Profile each column
             columns_profile = {}

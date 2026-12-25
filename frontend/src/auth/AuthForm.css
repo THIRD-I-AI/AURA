@@ -57,6 +57,7 @@
 .auth__verify { display: grid; gap: 0.5rem; margin-top: 1rem; font-size: 1rem; color: var(--text-secondary); }
 .auth__verify-row { display: flex; gap: 0.5rem; }
 .auth__verify-row .auth-form__input { margin-top: 0; font-family: var(--font-mono); }
+.auth__verify-row button { height: auto; }
 
 /* The panel runs full height behind the bar so the split reads as two grounds. */
 .auth__panel {

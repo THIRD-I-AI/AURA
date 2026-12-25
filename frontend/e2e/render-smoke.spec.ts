@@ -108,3 +108,93 @@ test.describe('workbench grids get their own columns (BUG-639)', () => {
     expect(cutOff).toEqual([]);
   });
 });
+
+/* Runs in the page: text under 11 px, or under WCAG AA contrast (4.5:1, or 3:1 from 24 px) on what its ancestors
+   paint behind it. */
+function hardToRead(): string[] {
+  const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
+  const rgba = (color: string): number[] => {
+    context.clearRect(0, 0, 1, 1);
+    context.fillStyle = color;
+    context.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+    return [r, g, b, a / 255];
+  };
+  const over = (top: number[], bottom: number[]) => bottom.map((v, i) => top[i] * top[3] + v * (1 - top[3]));
+  const luminance = (rgb: number[]) => {
+    const [r, g, b] = rgb.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const background = (element: Element | null): number[] => {
+    if (!element) return [255, 255, 255];
+    const color = rgba(getComputedStyle(element).backgroundColor);
+    return color[3] === 1 ? color.slice(0, 3) : over(color, background(element.parentElement));
+  };
+
+  const found: string[] = [];
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const text = texts.currentNode.textContent!.trim();
+    const element = texts.currentNode.parentElement!;
+    if (!text || !element.checkVisibility() || element.closest('svg, :disabled, [aria-hidden="true"], [role="img"]')) continue;
+    const { color, fontSize } = getComputedStyle(element);
+    if (parseFloat(fontSize) < 11) found.push(`${fontSize} "${text.slice(0, 40)}"`);
+    const ground = background(element);
+    const [lighter, darker] = [luminance(over(rgba(color), ground)), luminance(ground)].sort((a, b) => b - a);
+    const ratio = (lighter + 0.05) / (darker + 0.05);
+    if (ratio < (parseFloat(fontSize) >= 24 ? 3 : 4.5)) found.push(`${ratio.toFixed(2)}:1 "${text.slice(0, 40)}"`);
+  }
+  return found;
+}
+
+test.describe('classes do what they say (BUG-641)', () => {
+  test('text-base is a size, and a form label follows its own classes', async ({ page }) => {
+    await page.goto('/login');
+    const drawn = await page.evaluate(() => {
+      const box = document.body.appendChild(document.createElement('div'));
+      box.style.fontSize = '30px';
+      box.innerHTML = '<p class="text-base">x</p><label class="flex text-base">x</label><p class="text-2xl">x</p>';
+      return [...box.children].map((element) => {
+        const { fontSize, display, textTransform } = getComputedStyle(element);
+        return `${fontSize} ${display} ${textTransform}`;
+      });
+    });
+    expect(drawn).toEqual(['14px block none', '14px flex none', '22px block none']);
+  });
+});
+
+test.describe('text is large enough and stands out from its background (BUG-640)', () => {
+  test.use({ reducedMotion: 'reduce' });
+
+  for (const theme of ['light', 'dark']) {
+    test(`on every screen in the ${theme} theme`, async ({ page }) => {
+      await page.addInitScript((value) => window.localStorage.setItem('aura-theme', value), theme);
+      const problems: Record<string, string[]> = {};
+      const look = async (screen: string) => {
+        const found = await page.evaluate(hardToRead);
+        if (found.length > 0) problems[screen] = found;
+      };
+
+      for (const path of ['/', '/login', '/signup', '/audit/new', '/verify/unknown']) {
+        await page.goto(path, { waitUntil: 'networkidle' });
+        await look(path);
+      }
+
+      await gotoAuthed(page, '/app/terminal');
+      await expect(page.getByText('Constellation').first()).toBeVisible();
+      await look('/app/terminal');
+
+      await gotoAuthed(page, '/workbench');
+      const views = page.locator('.aw-nav-item').filter({ hasNotText: 'Terminal' });
+      await expect(views.first()).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(theme);
+      for (let i = 0; i < (await views.count()); i += 1) {
+        await views.nth(i).click();
+        await page.waitForLoadState('networkidle');
+        await look(`workbench: ${await views.nth(i).innerText()}`);
+      }
+
+      expect(problems).toEqual({});
+    });
+  }
+});

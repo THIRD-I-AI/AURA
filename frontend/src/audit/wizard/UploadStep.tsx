@@ -19,7 +19,7 @@ export function UploadStep({ file, columns, previewRows, types, uploading, error
   return (
     <div data-testid="wizard-step-upload">
       <h3>1 · Upload your dataset</h3>
-      <p className="text-text-tertiary text-sm">A CSV with one row per decision. We parse it in your browser instantly; nothing is shared until you run the audit.</p>
+      <p className="text-text-tertiary text-sm">A CSV with one row per decision. It is uploaded to your workspace as soon as you pick it.</p>
       {/* The native input stays in the DOM (hidden) so programmatic
           uploads — and the existing wizard tests — keep working. */}
       <input
@@ -47,10 +47,10 @@ export function UploadStep({ file, columns, previewRows, types, uploading, error
         }}
         className={cn(
           'my-4 py-7 px-5 text-center cursor-pointer border-[1.5px] border-dashed rounded-none transition-[border-color,background-color] duration-150 ease-out',
-          dragOver ? 'border-signal bg-signal/10' : 'border-border bg-[var(--card-bg)]',
+          dragOver ? 'border-primary bg-primary/10' : 'border-border bg-[var(--card-bg)]',
         )}
       >
-        <div aria-hidden="true" className="text-2xl mb-2 text-signal">↑</div>
+        <div aria-hidden="true" className="text-2xl mb-2 text-primary">↑</div>
         {file ? (
           <p className="m-0 font-semibold">{file.name}</p>
         ) : (

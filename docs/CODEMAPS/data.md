@@ -49,9 +49,9 @@ returns record count + Merkle root + `ok` flag.
 
 Per-tenant analytics lake + query execution engine. Gateway opens a
 per-tenant connection to load uploaded datasets and build schema context;
-`execution_sandbox_service` (:8003) runs isolated SQL against it; UASR lands
-healed batches via atomic Parquet transactions (per `ARCHITECTURE.md` — not
-independently re-verified in code this pass).
+`execution_sandbox_service` (:8003) runs isolated SQL against it. `/uasr/heal`
+writes no rows: it returns them to the caller. Only UASR's own worker, when it
+reads from Kafka, stores healed batches in DuckDB (`uasr/mapek_worker.py`).
 
 ## Alembic migrations (`aurabackend/alembic/versions/`, chronological)
 

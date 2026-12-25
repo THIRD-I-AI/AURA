@@ -11,9 +11,9 @@
                     honest state (gatewayUp=false, empty sources) and never
                     throws into the render tree
      • honest     — unknown health is null (awaiting), never a fake green */
-import { useEffect, useRef, useState } from 'react';
-import { ROOT_BASE_URL, healingService, streamingService } from '../../services/api';
-import type { SystemRadarModel, RadarSource, Severity } from './types';
+import { useEffect, useState } from 'react';
+import { ROOT_BASE_URL, healingService, streamingService, systemService } from '../../services/api';
+import { radarServices, type SystemRadarModel, type RadarSource, type Severity } from './types';
 
 const EMPTY: SystemRadarModel = { core: 'AURA', gatewayUp: null, services: [], sources: [] };
 
@@ -27,35 +27,25 @@ function severityFrom(kl: number | null, validationPassed: boolean | null): Seve
   return 'low';
 }
 
-export function useSystemPulse(intervalMs = 10000, enabled = true): SystemRadarModel {
+export function useSystemPulse(intervalMs = 10000): SystemRadarModel {
   const [model, setModel] = useState<SystemRadarModel>(EMPTY);
-  const inFlight = useRef(false);
 
   useEffect(() => {
-    if (!enabled) return;
     let alive = true;
+    let inFlight = false; // per interval: a pulse of the last one must not make this one wait a full turn
 
     const pulse = async () => {
-      if (!alive || inFlight.current) return;
-      inFlight.current = true;
+      if (!alive || inFlight) return;
+      inFlight = true;
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 8000);
       try {
         let gatewayUp: boolean | null = null;
-        let services: SystemRadarModel['services'] = [];
+        // Asked alongside the rest: with a service down the gateway needs seconds to answer.
+        const reported = systemService.health().then(radarServices).catch(() => []); // honest: no service report this cycle
         try {
           const r = await fetch(`${ROOT_BASE_URL}/health`, { signal: ac.signal });
           gatewayUp = r.ok;
-          const j = r.ok ? await r.json() : null;
-          if (j) {
-            const src = j.services ?? j.components ?? j.checks;
-            const entries = src && typeof src === 'object' ? Object.entries(src) : [];
-            services = entries.map(([name, v]) => ({
-              id: name,
-              label: name.replace(/[_-]?service$/i, '').slice(0, 12),
-              up: /health|ok|up|pass/i.test(String((v as { status?: string })?.status ?? v)),
-            }));
-          }
         } catch (e) {
           if ((e as Error)?.name !== 'AbortError') gatewayUp = false;
         }
@@ -94,10 +84,11 @@ export function useSystemPulse(intervalMs = 10000, enabled = true): SystemRadarM
           }
         }
 
+        const services = await reported;
         if (alive) setModel({ core: 'AURA', gatewayUp, services, sources });
       } finally {
         clearTimeout(timer);
-        inFlight.current = false;
+        inFlight = false;
       }
     };
 
@@ -106,7 +97,7 @@ export function useSystemPulse(intervalMs = 10000, enabled = true): SystemRadarM
     const onVis = () => { if (document.visibilityState === 'visible') pulse(); };
     document.addEventListener('visibilitychange', onVis);
     return () => { alive = false; clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
-  }, [intervalMs, enabled]);
+  }, [intervalMs]);
 
   return model;
 }

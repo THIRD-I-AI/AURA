@@ -227,7 +227,7 @@ export default function DashboardsPanel() {
           {(items ?? []).map((d) => (
             <Panel key={d.id} data-testid="dashboard-tile" className="flex flex-col gap-1.5 p-4">
               <div className="flex items-center gap-2">
-                <span className="size-1.5 shrink-0 bg-signal" />
+                <span className="size-1.5 shrink-0 bg-primary" />
                 <span className="truncate text-sm font-semibold text-card-foreground" title={d.name}>{d.name || '(untitled)'}</span>
               </div>
               {d.description && <div className="text-xs leading-snug text-text-tertiary">{d.description}</div>}

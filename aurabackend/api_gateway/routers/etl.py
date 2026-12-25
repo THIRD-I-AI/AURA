@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from pipeline.engine import quarantine_table_name, write_quarantine
+from pipeline.engine import quarantine_table_name, tenant_output_dir, write_quarantine
 from pipeline.heal import HealUnavailable, RunHealer
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
@@ -308,15 +308,13 @@ def _build_transform_sql(table: str, steps: List[ETLTransformStep], con=None) ->
                         replaces.append(f'COALESCE({qc}, MEDIAN({qc}) OVER ()) AS {qc}')
                     elif strategy in ("mean", "median") and not is_numeric:
                         if fill_val and not _val_is_numeric:
-                            safe = fill_val.replace("'", "''")
-                            replaces.append(f"COALESCE({qc}, '{safe}') AS {qc}")
+                            replaces.append(f"COALESCE({qc}, {quote_literal(fill_val)}) AS {qc}")
                     elif is_numeric and fill_val and _val_is_numeric:  # BUG-185: numeric only, re-rendered
                         replaces.append(f'COALESCE({qc}, {_numeric_fill_literal(fill_val)}) AS {qc}')
                     elif is_numeric and not fill_val:
                         replaces.append(f'COALESCE({qc}, 0) AS {qc}')
                     elif not is_numeric and fill_val and not _val_is_numeric:
-                        safe = fill_val.replace("'", "''")
-                        replaces.append(f"COALESCE({qc}, '{safe}') AS {qc}")
+                        replaces.append(f"COALESCE({qc}, {quote_literal(fill_val)}) AS {qc}")
                 if replaces:
                     cte_parts.append(f'{alias} AS (SELECT * REPLACE ({", ".join(replaces)}) FROM {_q(prev)})')
                 else:
@@ -449,7 +447,6 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
     await streaming_manager.publish_progress(TOPIC_ETL, run_id, f"Starting ETL pipeline '{pipeline.name}'", 0.05, workspace_id=workspace_id)
 
     t0 = time.perf_counter()
-    base = Path(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
     # Sec-2 #36 / S45: user-supplied source_file must be sandboxed under the
     # tenant's storage namespace, and read through the active StorageBackend
@@ -461,7 +458,7 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
     # download the other's ETL output. Namespace by tenant, same
     # tenant_slug() convention as the source side and pipelines.py's own
     # BUG-051 fix.
-    output_dir = base / "data" / "processed" / tenant_slug(tenant)
+    output_dir = tenant_output_dir(tenant)
     output_dir.mkdir(parents=True, exist_ok=True)
     backend = get_storage_backend()
     try:
@@ -623,8 +620,7 @@ async def etl_download(filename: str, request: Request):
     subdirectory, so this can never serve another tenant's output
     regardless of filename collisions.
     """
-    base = Path(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    output_dir = base / "data" / "processed" / tenant_slug(_request_tenant(request))
+    output_dir = tenant_output_dir(_request_tenant(request))
 
     # Sec-2 #37-#38: inline sanitizer at the FileResponse sink. The
     # `realpath + startswith` pattern is the canonical CodeQL
@@ -674,7 +670,7 @@ async def etl_from_natural_language(req: ETLNaturalLanguageRequest, request: Req
 
         def _load_and_sample():
             file_info = smart_load_file(con, duckdb_uri, table_name, use_llm=True)
-            sample = con.execute(f'SELECT * FROM "{table_name}" LIMIT 5').fetchall()
+            sample = con.execute(f"SELECT * FROM {_q(table_name)} LIMIT 5").fetchall()
             return file_info, sample
 
         file_info, sample = await asyncio.to_thread(_load_and_sample)
@@ -701,7 +697,7 @@ async def etl_from_natural_language(req: ETLNaturalLanguageRequest, request: Req
         if con is not None:
             con.close()
 
-    llm = get_llm()
+    llm = await asyncio.to_thread(get_llm)
 
     prompt = f"""You are a data transformation expert. Given a source table schema and user instruction,
 generate a list of ETL transform steps as JSON.
@@ -723,7 +719,7 @@ Return ONLY the JSON array, no markdown, no explanation."""
 
     transforms = []
     llm_error = None
-    if llm.is_available():
+    if await asyncio.to_thread(llm.is_available):
         try:
             parsed = await asyncio.to_thread(llm.generate_json, prompt)
             if isinstance(parsed, list):

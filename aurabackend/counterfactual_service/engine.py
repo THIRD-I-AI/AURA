@@ -1475,6 +1475,10 @@ async def run_refuters(
         baseline = model.estimate_effect(
             identified,
             method_name=_DOWHY_ESTIMATOR_METHODS["linear_regression"],
+            # BUG-650: a refuter repeats this estimate 100 times and reads only its value. With
+            # effect modifiers in the DAG, DoWhy also split the data into up to 25 groups and
+            # estimated each one, every time, and the refuter ran into its time limit.
+            method_params={"init_params": {"need_conditional_estimates": False}},
         )
         return model, identified, baseline
 

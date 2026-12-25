@@ -79,7 +79,12 @@ from .numeric_semantics import (
     numeric_columns_from_rows,
 )
 from .recovery_loop import RecoveryLoop
-from .recovery_persistence import load_deployed_shims, mark_shim_rolled_back, persist_recovery_row
+from .recovery_persistence import (
+    end_standing_shims,
+    load_deployed_shims,
+    mark_shim_rolled_back,
+    persist_recovery_row,
+)
 
 logger = logging.getLogger("uasr.mapek_worker")
 
@@ -647,8 +652,15 @@ class MAPEKWorker:
                             {"batch_id": batch.batch_id, "source_id": batch.source_id},
                         )
                 else:
-                    healed_rows, _, _ = await self._loop.apply_shims_counted_async(batch.source_id, batch.rows)
-                    set_transformed_rows(batch, healed_rows)
+                    standing = await self._loop.apply_standing_shims(batch)
+                    if standing.wrong_rows is not None:
+                        set_transformed_rows(batch, standing.wrong_rows)
+                    if standing.ended:
+                        await self._emit(
+                            "repair_ended",
+                            await end_standing_shims(self._loop, batch, standing),
+                            {"batch_id": batch.batch_id, "source_id": batch.source_id},
+                        )
 
                 # ── Analyze ────────────────────────────────────────────
                 # Offloaded like service.py's HTTP handlers: detect() can hit a

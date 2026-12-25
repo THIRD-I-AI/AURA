@@ -119,19 +119,19 @@ interface PipelinesPanelProps {
 
 const SECTION_HEADER = 'flex flex-wrap items-center gap-2 border-b border-border pb-2';
 const SECTION_TITLE = 'text-sm font-semibold text-card-foreground';
-const STEP_BADGE = 'flex size-5 shrink-0 items-center justify-center rounded-none border border-signal/40 bg-signal/10 font-mono text-2xs font-bold text-signal';
+const STEP_BADGE = 'flex size-5 shrink-0 items-center justify-center rounded-none border border-primary/40 bg-primary/10 font-mono text-2xs font-bold text-primary';
 const STEP_COUNT = 'ml-auto font-mono text-2xs text-text-tertiary';
 const FORM_LABEL = 'mb-1.5 block font-mono text-2xs font-semibold uppercase tracking-wide text-text-tertiary';
 const FIELD_LABEL = 'font-mono text-2xs font-semibold text-text-tertiary';
-const INPUT = 'w-full rounded-none border border-border bg-secondary px-3 py-2 text-sm text-card-foreground outline-none placeholder:text-text-tertiary focus:border-signal';
-const INPUT_SM = 'w-full rounded-none border border-border bg-secondary px-2 py-1.5 text-xs text-card-foreground outline-none placeholder:text-text-tertiary focus:border-signal';
+const INPUT = 'w-full rounded-none border border-border bg-secondary px-3 py-2 text-sm text-card-foreground outline-none placeholder:text-text-tertiary focus:border-primary';
+const INPUT_SM = 'w-full rounded-none border border-border bg-secondary px-2 py-1.5 text-xs text-card-foreground outline-none placeholder:text-text-tertiary focus:border-primary';
 const SELECT = `${INPUT} cursor-pointer`;
 const TEXTAREA = `${INPUT} resize-y leading-relaxed`;
 const TEXTAREA_SM = `${INPUT_SM} resize-y leading-relaxed`;
 const CONFIG_FIELD = 'flex flex-col gap-1.5';
 const CONFIG_ROW = 'flex flex-wrap gap-3';
 const CHIP = 'inline-flex items-center gap-1 rounded-none border border-border bg-card px-2 py-0.5 font-mono text-2xs text-text-secondary';
-const CHIP_OUTPUT = 'inline-flex items-center gap-1 rounded-none border border-signal/40 bg-signal/10 px-2 py-0.5 font-mono text-2xs text-signal';
+const CHIP_OUTPUT = 'inline-flex items-center gap-1 rounded-none border border-primary/40 bg-primary/10 px-2 py-0.5 font-mono text-2xs text-primary';
 const STAT = 'text-sm text-text-secondary';
 const STAT_MUTED = 'text-xs text-text-tertiary';
 const ERROR_BANNER = 'flex items-center gap-2 rounded-none border border-danger/40 bg-danger/10 px-4 py-2.5 font-mono text-xs text-danger';
@@ -140,17 +140,17 @@ const RESULT_HEADER = 'flex flex-wrap items-center justify-between gap-3 border-
 const TABLE_WRAP = 'max-h-[280px] overflow-auto rounded-none border border-border';
 const TABLE = 'w-full border-collapse text-xs';
 const TH = 'whitespace-nowrap border-b border-border bg-card px-3 py-2 text-left font-mono text-2xs font-semibold uppercase tracking-wide text-text-tertiary';
-const TH_RESULT = 'whitespace-nowrap border-b border-signal/30 bg-signal/10 px-3 py-2 text-left font-mono text-2xs font-semibold uppercase tracking-wide text-signal';
+const TH_RESULT = 'whitespace-nowrap border-b border-primary/30 bg-primary/10 px-3 py-2 text-left font-mono text-2xs font-semibold uppercase tracking-wide text-primary';
 const TD = 'border-b border-border px-3 py-2 font-mono text-text-secondary';
 const TAB_BASE = 'rounded-none border px-3 py-1.5 font-mono text-2xs font-semibold uppercase tracking-wide transition-colors';
-const TAB_ACTIVE = 'border-signal/40 bg-signal/10 text-signal';
+const TAB_ACTIVE = 'border-primary/40 bg-primary/10 text-primary';
 const TAB_INACTIVE = 'border-transparent text-text-tertiary hover:bg-accent hover:text-text-secondary';
 const FORMAT_BASE = 'flex items-center gap-1.5 rounded-none border border-border bg-card px-3 py-1.5 font-mono text-xs font-bold text-text-tertiary transition-colors hover:text-text-secondary';
-const FORMAT_ACTIVE = 'border-signal/40 bg-signal/10 text-signal';
-const ADD_STEP_BTN = 'flex flex-col items-center gap-1 rounded-none border border-border bg-card px-2 py-2.5 font-mono text-2xs text-text-secondary transition-colors hover:border-signal/40 hover:bg-signal/10 hover:text-signal';
-const COL_TOGGLE_BASE = 'rounded-none border border-border bg-card px-2 py-0.5 font-mono text-2xs text-text-tertiary transition-colors hover:border-signal/40 hover:text-text-secondary';
-const COL_TOGGLE_ACTIVE = 'border-signal/40 bg-signal/10 text-signal';
-const TEMPLATE_CARD = 'flex flex-col gap-2 rounded-none border border-border bg-secondary p-4 text-left transition-colors hover:border-signal/40 hover:bg-signal/10';
+const FORMAT_ACTIVE = 'border-primary/40 bg-primary/10 text-primary';
+const ADD_STEP_BTN = 'flex flex-col items-center gap-1 rounded-none border border-border bg-card px-2 py-2.5 font-mono text-2xs text-text-secondary transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary';
+const COL_TOGGLE_BASE = 'rounded-none border border-border bg-card px-2 py-0.5 font-mono text-2xs text-text-tertiary transition-colors hover:border-primary/40 hover:text-text-secondary';
+const COL_TOGGLE_ACTIVE = 'border-primary/40 bg-primary/10 text-primary';
+const TEMPLATE_CARD = 'flex flex-col gap-2 rounded-none border border-border bg-secondary p-4 text-left transition-colors hover:border-primary/40 hover:bg-primary/10';
 
 function resultStatusClass(status: string | null): string {
   if (status === 'success') return 'text-signal';
@@ -581,7 +581,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
       {/* ── Header ── */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-none border border-border bg-card px-4 py-3">
         <div className="flex items-center gap-3">
-          <span className="flex size-8 shrink-0 items-center justify-center rounded-none border border-signal/40 bg-signal/10 text-signal">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-none border border-primary/40 bg-primary/10 text-primary">
             <Settings className="size-4" />
           </span>
           <div>
@@ -685,7 +685,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                   type="checkbox"
                   checked={kafkaEnabled}
                   onChange={e => setKafkaEnabled(e.target.checked)}
-                  className="accent-signal"
+                  className="accent-primary"
                 />
                 Use Kafka source
               </label>
@@ -749,7 +749,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                     type="checkbox"
                     checked={kafkaFromBeginning}
                     onChange={e => setKafkaFromBeginning(e.target.checked)}
-                    className="accent-signal"
+                    className="accent-primary"
                   />
                   Read from beginning
                 </label>
@@ -810,9 +810,9 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                   ))}
 
                   <span className="flex shrink-0 items-center self-center text-lg text-text-tertiary">→</span>
-                  <div className="flex min-w-[90px] flex-col gap-1 rounded-none border border-signal/40 bg-signal/10 px-3 py-2.5">
+                  <div className="flex min-w-[90px] flex-col gap-1 rounded-none border border-primary/40 bg-primary/10 px-3 py-2.5">
                     <span className="font-mono text-2xs font-bold uppercase tracking-wide text-text-tertiary">Sink</span>
-                    <span className="break-all font-mono text-2xs text-signal">
+                    <span className="break-all font-mono text-2xs text-primary">
                       {aiPipeline.sink.type === 'file'
                         ? aiPipeline.sink.format || 'csv'
                         : aiPipeline.sink.type === 'preview'
@@ -1027,7 +1027,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                     className={ADD_STEP_BTN}
                     onClick={() => addTransform(t.value)}
                   >
-                    <span className="font-mono text-2xs font-bold text-signal">{t.icon}</span>
+                    <span className="font-mono text-2xs font-bold text-primary">{t.icon}</span>
                     <span>{t.label}</span>
                   </button>
                 ))}
@@ -1042,7 +1042,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
             ) : (
               <button
                 type="button"
-                className="w-full rounded-none border border-dashed border-border bg-secondary px-4 py-2 text-center font-mono text-xs text-text-tertiary transition-colors hover:border-signal/40 hover:bg-signal/10 hover:text-signal disabled:cursor-not-allowed disabled:opacity-40"
+                className="w-full rounded-none border border-dashed border-border bg-secondary px-4 py-2 text-center font-mono text-xs text-text-tertiary transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
                 onClick={() => setShowAddStep(true)}
                 disabled={!selectedSource}
               >
@@ -1132,7 +1132,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                   className={TEMPLATE_CARD}
                   onClick={() => handleUseTemplate(t)}
                 >
-                  <span className="self-start rounded-none border border-signal/40 bg-signal/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-signal">{t.icon}</span>
+                  <span className="self-start rounded-none border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-primary">{t.icon}</span>
                   <span className="text-sm font-semibold text-card-foreground">{t.name}</span>
                   <span className="flex-1 text-xs leading-relaxed text-text-tertiary">{t.description}</span>
                   <div className="mt-auto flex flex-wrap gap-1">
@@ -1480,7 +1480,7 @@ const PipelineResultCard: React.FC<PipelineResultCardProps> = ({
             {col.type && (
               <>
                 {' '}
-                <span className="text-signal/70">{col.type}</span>
+                <span className="text-primary/70">{col.type}</span>
               </>
             )}
           </span>
@@ -1556,7 +1556,7 @@ const TransformStepCard: React.FC<TransformStepCardProps> = ({
     <div className="rounded-none border border-border bg-secondary">
       <div className="flex items-center gap-2.5 border-b border-border bg-card px-3 py-2">
         <span className="flex size-5 shrink-0 items-center justify-center rounded-none border border-border bg-card font-mono text-2xs font-bold text-text-tertiary">{index + 1}</span>
-        <span className="rounded-none border border-signal/40 bg-signal/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-signal">{meta?.icon}</span>
+        <span className="rounded-none border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-primary">{meta?.icon}</span>
         <span className="flex-1 text-sm font-medium text-card-foreground">{meta?.label || step.type}</span>
         <div className="ml-auto flex items-center gap-1">
           <Button type="button" variant="ghost" size="icon-xs" onClick={() => onMove('up')} disabled={index === 0} title="Move up">↑</Button>

@@ -36,7 +36,7 @@ router = APIRouter(tags=["Pipelines"])
 
 # ── Pipeline engine singletons ───────────────────────────────────────
 
-from pipeline.engine import PipelineEngine
+from pipeline.engine import PipelineEngine, tenant_output_dir
 from pipeline.generator import PipelineGenerator
 from pipeline.models import Pipeline as PipelineModel
 
@@ -348,11 +348,7 @@ async def pipeline_download(filename: str, request: Request):
     """
     from fastapi.responses import FileResponse
 
-    from shared.storage.base import tenant_slug
-    output_dir = (
-        Path(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-        / "data" / "processed" / tenant_slug(_request_tenant(request))
-    )
+    output_dir = tenant_output_dir(_request_tenant(request))
     # Sec-2 #40-#41: inline sanitizer (realpath + startswith) at the
     # FileResponse sink — the canonical CodeQL py/path-injection
     # sanitizer pattern that the standard model recognises directly.

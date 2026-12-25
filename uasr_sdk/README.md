@@ -2,11 +2,11 @@
 
 Python SDK + CLI for the **AURA UASR** self-healing layer for data pipelines.
 
-UASR watches each data source, detects distributional / schema / semantic
-drift, and — when it can — heals the batch and commits the fix behind a
-canary gate with a full audit trail. This package is the client surface:
-a typed Python client (sync + async) and a `uasr` command-line tool over
-the service's REST API.
+UASR compares each batch with its source's own history. It repairs a batch only
+when the batch itself proves the repair, holds back everything it cannot prove
+with the reason, and signs a receipt for what it did. This package is the client
+surface: a typed Python client (sync + async) and a `uasr` command-line tool
+over the service's REST API.
 
 ## Install
 
@@ -19,17 +19,18 @@ pip install -e uasr_sdk        # from the repo
 ```python
 from uasr_client import UASRClient
 
-history = [{"amount": float(x)} for x in range(1000)]
-new_batch = [{"amount": float(x) * 100} for x in range(1000)]   # x100 unit bug
+history = [{"order_id": i, "amount": 20 + i % 400 / 4} for i in range(1000)]
+new_batch = [{"order_id": i, "AMOUNT": str(20 + i % 400 / 4)} for i in range(1000, 1400)]   # renamed, and text
 
-with UASRClient("http://localhost:8000") as uasr:
-    uasr.register_baseline("orders", rows=history)
-
-    result = uasr.ingest("orders", rows=new_batch, batch_id="2024-06-01")
-    if result.drift_detected:
-        print(f"{result.severity} {result.drift_type} drift")
-        print(f"shim deployed: {result.shim_deployed}, post-KL: {result.post_kl}")
+with UASRClient("http://localhost:8000/api/v1", api_key=TOKEN) as uasr:
+    uasr.baseline("orders", history)
+    clean, held, repairs, alerts, receipt = uasr.heal("orders", new_batch, mode="auto_heal_proven")
+    print(len(clean), "rows to load,", len(held), "held")
+    for r in repairs:
+        print(r["type"], r["column"])    # rename amount, retype amount
 ```
+
+`uasr.ingest(...)` only reports: it says whether a batch drifted and returns no rows.
 
 Async is symmetric:
 
@@ -38,7 +39,7 @@ from uasr_client import AsyncUASRClient
 
 async with AsyncUASRClient("http://localhost:8000") as uasr:
     await uasr.register_baseline("orders", rows=history)
-    result = await uasr.ingest("orders", rows=new_batch)
+    result = await uasr.ingest("orders", rows=new_batch)      # the verdict; `heal` is on the sync client
 ```
 
 ## Drop-in healing for vendor feeds
@@ -74,7 +75,7 @@ uasr proposals --source orders               # repairs held for a person: e.g. a
 uasr approve-proposal <proposal_id> --approver alice --note "the vendor moved to cents"
 uasr reject-proposal  <proposal_id> --approver alice --reason "that is a euro feed"
 uasr revoke-proposal  <proposal_id> --approver alice --reason "the feed changed currency"
-uasr rollback orders                         # revert last shim
+uasr rollback orders                         # stop applying the last approved repair
 ```
 
 Batches load from **CSV** (header row → columns; numeric cells auto-cast)

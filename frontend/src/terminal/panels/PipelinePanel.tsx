@@ -22,6 +22,8 @@ import {
   type NodeStatus,
 } from '../pipeline/topology';
 import { usePipelineTelemetry, nodeStatus } from '../pipeline/usePipelineTelemetry';
+import { decisionQuestion } from '../../workbench/healing';
+import { RepairDetails } from '../../workbench/RepairDetails';
 import '../pipeline/pipeline.css';
 
 const LAYOUT = computePipelineLayout();
@@ -307,7 +309,7 @@ function UasrRecoveries({ note, setNote }: { note: string; setNote: (s: string) 
     void load();
   }, [load]);
 
-  // BUG-253: a decision signs an override, so it takes a second, explicit click; and a
+  // BUG-253: an approved repair changes every later batch, so it takes a second, explicit click; and a
   // failed decision used to be swallowed, leaving the row looking untouched.
   const [armed, setArmed] = useState<{ id: string; kind: 'approve' | 'reject' } | null>(null);
   const [decideError, setDecideError] = useState<string | null>(null);
@@ -345,16 +347,18 @@ function UasrRecoveries({ note, setNote }: { note: string; setNote: (s: string) 
           <div className="pl-recov-meta">
             <span className="pl-recov-src">{r.source_id ?? '—'}</span>
             <span className="pl-recov-diag" title={r.diagnosis ?? ''}>{r.diagnosis ?? r.status}</span>
+            <RepairDetails {...r} />
+            {armed?.id === r.id && <p className="mt-1 mb-0">{decisionQuestion(armed.kind === 'approve', r.changes_data)}</p>}
           </div>
           {armed?.id === r.id ? (
             <div className="pl-recov-btns" role="group" aria-label={`confirm ${armed.kind} of ${r.source_id ?? r.id}`}>
-              <button className={armed.kind === 'approve' ? 'ok' : 'no'} disabled={busyId === r.id} onClick={() => decide(r.id, armed.kind)}>confirm {armed.kind}</button>
+              <button className={armed.kind === 'approve' ? 'ok' : 'no'} disabled={busyId === r.id} onClick={() => decide(r.id, armed.kind)}>confirm {armed.kind === 'reject' && !r.changes_data ? 'dismiss' : armed.kind}</button>
               <button onClick={() => setArmed(null)}>cancel</button>
             </div>
           ) : (
             <div className="pl-recov-btns">
-              <button className="ok" disabled={busyId === r.id} onClick={() => setArmed({ id: r.id, kind: 'approve' })}>approve</button>
-              <button className="no" disabled={busyId === r.id} onClick={() => setArmed({ id: r.id, kind: 'reject' })}>reject</button>
+              {r.changes_data && <button className="ok" disabled={busyId === r.id} onClick={() => setArmed({ id: r.id, kind: 'approve' })}>approve</button>}
+              <button className="no" disabled={busyId === r.id} onClick={() => setArmed({ id: r.id, kind: 'reject' })}>{r.changes_data ? 'reject' : 'dismiss'}</button>
             </div>
           )}
         </div>

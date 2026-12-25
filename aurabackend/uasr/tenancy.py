@@ -24,7 +24,9 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-SEPARATOR = "::"
+from sqlalchemy import func
+
+SEPARATOR = "::"  # shared/oidc.py refuses an organisation whose name holds it
 
 
 def caller_tenant(request: Any) -> Optional[str]:
@@ -48,6 +50,15 @@ def owns_source(tenant: Optional[str], source_id: Optional[str]) -> bool:
     if tenant is None:
         return True
     return bool(source_id) and source_id.startswith(tenant + SEPARATOR)
+
+
+def owned_by(tenant: str, column: Any) -> Any:
+    """``owns_source`` as an SQL condition on a source_id column.
+
+    Not ``column.startswith``: that is LIKE, which SQLite compares without regard to
+    letter case, so tenant ``acme`` was shown the rows of tenant ``Acme`` (BUG-651)."""
+    prefix = tenant + SEPARATOR
+    return func.substr(column, 1, len(prefix)) == prefix
 
 
 def scoped_source(tenant: Optional[str], source_id: str) -> str:

@@ -1061,12 +1061,12 @@ def test_end_rows_p_value_covers_every_split_of_them():
 
 async def test_status_view_reads_only_the_callers_tenant_rows():
     """BUG-578 review: visible() read every tenant's watch history; the tenant filter
-    is now in SQL, with LIKE wildcards in the tenant escaped."""
+    is now in SQL, and matches the tenant literally: no wildcard, no other letter case."""
     canary = RepairCanary(N)
     mine = f"t_{uuid.uuid4().hex[:6]}"
     lookalike = mine.replace("_", "X", 1)  # matches "t_..." if '_' were a wildcard
-    a, b, c = f"{mine}::s1", f"{lookalike}::s1", f"{mine}x::s1"
-    for sid in (a, b, c):
+    a, b, c, d = f"{mine}::s1", f"{lookalike}::s1", f"{mine}x::s1", f"{mine.capitalize()}::s1"
+    for sid in (a, b, c, d):
         await _open_watch(canary, sid)
     rows = await load_watches(tenant=mine)
     assert {r.source_id for r in rows} == {a}

@@ -62,7 +62,7 @@ Given a user request, produce a JSON pipeline definition following this EXACT sc
 - "sort"            — config: {column, direction}  direction: ASC or DESC
 - "drop_columns"    — config: {columns: [list]}
 - "rename_columns"  — config: {mapping: {old: new, ...}}
-- "add_column"      — config: {name, expression}  expression is SQL
+- "add_column"      — config: {name, expression}  expression is DuckDB SQL (strftime, not TO_CHAR)
 - "cast_type"       — config: {column, new_type}  types: INTEGER, VARCHAR, DOUBLE, BOOLEAN, DATE, TIMESTAMP
 - "fill_missing"    — config: {column, strategy, fill_value}  strategy: value, mean, median
 - "deduplicate"     — config: {columns: [list]}  empty = all columns
@@ -72,7 +72,7 @@ Given a user request, produce a JSON pipeline definition following this EXACT sc
 - "pivot"           — config: {values_column, pivot_column, agg_function}
 - "unpivot"         — config: {columns: [list]}
 - "limit"           — config: {count: N}
-- "custom_sql"      — config: {expression}  must use {{prev}} for upstream table
+- "custom_sql"      — config: {expression}  DuckDB SQL; must use {{prev}} for upstream table
 - "union"           — (future, skip for now)
 
 ## Output JSON Schema
@@ -204,7 +204,7 @@ class PipelineGenerator:
             if local_fallback is not None:
                 logger.info("[Generator] LLM returned no result — using local parser result")
                 return local_fallback
-            if not self._llm.is_available():
+            if not await asyncio.to_thread(self._llm.is_available):
                 raise ValueError(
                     "No LLM provider available. Check that GROQ_API_KEY (or another provider key) is set."
                 )

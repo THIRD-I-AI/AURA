@@ -4,7 +4,7 @@
 
    POST /connections has dedicated columns for host/port/database/username/
    password/ssl; every other field a connector declares (BigQuery's project_id/
-   dataset/credentials_json, FAISS's dimension, ...) is sent under `extra` and
+   dataset/credentials_json, ...) is sent under `extra` and
    stored encrypted (BUG-170). Before that the backend could not keep them, so
    those connectors were hidden here (BUG-157). */
 import { useEffect, useMemo, useState } from 'react';
@@ -25,9 +25,10 @@ const INPUT_CLASS = cn(
 
 type Values = Record<string, string | boolean>;
 
-/** Connectors this form can create, in registry order. */
+/** Connectors this form can create, in registry order. An embedded database opens only `:memory:` or a file in the
+    caller's own uploads, and uploads take data files only, so a connection to one could never hold a table (BUG-663). */
 function creatableConnectors(specs: ConnectorSpec[]): ConnectorSpec[] {
-  return specs.filter((s) => s.available && s.fields.length > 0);
+  return specs.filter((s) => s.available && s.kind !== 'embedded' && s.fields.length > 0);
 }
 
 /** Defensive: one input per field key. The registry used to serve `port` twice

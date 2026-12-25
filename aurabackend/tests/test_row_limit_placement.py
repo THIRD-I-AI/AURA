@@ -32,5 +32,6 @@ def test_an_existing_limit_is_kept_and_not_doubled(query):
 
 
 def test_dashes_inside_a_string_literal_are_not_treated_as_a_comment():
+    assert with_row_limit("SELECT * FROM `a -- b`", 10) == "SELECT * FROM `a -- b` LIMIT 10"
     capped = with_row_limit("SELECT * FROM t WHERE note = 'a--b'", 10)
     assert capped == "SELECT * FROM t WHERE note = 'a--b' LIMIT 10"

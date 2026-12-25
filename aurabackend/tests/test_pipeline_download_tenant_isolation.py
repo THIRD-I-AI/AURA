@@ -38,35 +38,20 @@ def _request(tenant: str) -> Request:
 
 @pytest.fixture()
 def _output_root(tmp_path, monkeypatch):
-    # pipeline_download computes output_dir from its own module's __file__
-    # location (three dirs up + data/processed), not an env var -- patch
-    # os.path.dirname's target indirectly isn't practical, so instead
-    # monkeypatch the module-level Path import chain by writing directly
-    # under the REAL computed dir but inside a uniquely-named tenant slug,
-    # then clean up. Simpler: write the fixture files where the function
-    # actually looks, using the real path helper it uses internally.
     from pathlib import Path
 
-    import api_gateway.routers.pipelines as pipelines_module
+    from pipeline import engine
     from shared.storage.base import tenant_slug
-    real_output_dir = (
-        Path(os.path.dirname(os.path.dirname(os.path.dirname(pipelines_module.__file__))))
-        / "data" / "processed"
-    )
+    monkeypatch.setattr(engine, "OUTPUT_DIR", str(tmp_path))
 
     def write_for(tenant: str, filename: str, content: bytes) -> Path:
-        d = real_output_dir / tenant_slug(tenant)
+        d = tmp_path / tenant_slug(tenant)
         d.mkdir(parents=True, exist_ok=True)
         p = d / filename
         p.write_bytes(content)
         return p
 
-    yield write_for
-
-    # Cleanup only the tenants this test created.
-    import shutil
-    for tenant in ("bug051-tenant-a", "bug051-tenant-b"):
-        shutil.rmtree(real_output_dir / tenant_slug(tenant), ignore_errors=True)
+    return write_for
 
 
 @pytest.mark.asyncio

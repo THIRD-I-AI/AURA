@@ -30,12 +30,16 @@ from api_gateway.routers.workspaces import (
     tenant_upload_dir,
 )
 from connectors import ConnectorConfig, SourceType
+from connectors.connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
 from insights_service import InsightsEngine
 from safety import SQLSafetyValidator
 from shared.cache import dashboard_cache, query_cache
 from shared.circuit_breaker import get_breaker
 from shared.connector_policy import open_connector
+from shared.db_tls import build_ssl_context, effective_tls_mode
+from shared.db_values import json_safe
 from shared.error_handler import sanitize_error
+from shared.exceptions import DatabaseError
 from shared.logging_config import get_logger
 from shared.public_routes import public_route
 from shared.streaming_manager import TOPIC_QUERY, StreamEvent, streaming_manager
@@ -131,6 +135,11 @@ def _pg_pool_key(config: "ConnectorConfig") -> str:
                 "port": config.port,
                 "database": config.database,
                 "username": config.username,
+                # BUG-679: a request that asks for encryption, or another certificate check, gets a pool
+                # opened that way. (The client key is not needed: open_connector refuses one that does
+                # not belong to the certificate.)
+                "tls": [effective_tls_mode(config.tls_mode, config.ssl), config.tls_server_name,
+                        config.tls_ca_pem, config.tls_client_cert_pem],
             },
             sort_keys=True,
         ).encode()
@@ -165,15 +174,21 @@ async def _get_or_create_pg_pool(config: "ConnectorConfig") -> Any:
                 _pg_pool_lru.append(pool)
                 return pool
 
-    pool = await asyncpg.create_pool(
-        user=config.username or "postgres",
-        password=presented,
-        database=config.database or "postgres",
-        host=config.host or "localhost",
-        port=config.port or 5432,
-        min_size=1,
-        max_size=int(os.getenv("DB_POOL_SIZE", "10")),
-    )
+    ssl_ctx = await asyncio.to_thread(build_ssl_context, config)
+    try:
+        pool = await asyncpg.create_pool(
+            timeout=CONNECT_TIMEOUT_S,
+            ssl=ssl_ctx,
+            user=config.username or "postgres",
+            password=presented,
+            database=config.database or "postgres",
+            host=config.host or "localhost",
+            port=config.port or 5432,
+            min_size=1,
+            max_size=int(os.getenv("DB_POOL_SIZE", "10")),
+        )
+    except Exception as exc:
+        raise DatabaseError(why_connect_failed(exc, encrypted=ssl_ctx is not None)) from exc
     with _pg_pool_registry_lock:
         entries = _pg_pool_registry.setdefault(key, [])
         for stored_password, existing_pool in entries:
@@ -326,7 +341,7 @@ def _fetch_capped(cur) -> tuple:
     """(columns, rows, truncated) -- reads at most cap+1 rows to detect truncation."""
     cap = _max_result_rows()
     rows = cur.fetchmany(cap + 1)
-    return [d[0] for d in cur.description], rows[:cap], len(rows) > cap
+    return [d[0] for d in cur.description], json_safe(rows[:cap]), len(rows) > cap
 
 
 def _forwarded_auth(request: Request) -> Dict[str, str]:
@@ -536,12 +551,13 @@ async def execute_query_with_insights(request: ExecuteQueryRequest):
             results = await _run_query()
         else:
             if not await connector.connect():
-                raise ConnectionError(f"Could not connect to the {request.connector_type} database")
+                raise DatabaseError(connector.connect_error)
             try:
                 results = await _run_query()
             finally:
                 await connector.disconnect()
         execution_time = (time.perf_counter() - start_time) * 1000
+        results = json_safe(results)
 
         conclusion = None
         if results:

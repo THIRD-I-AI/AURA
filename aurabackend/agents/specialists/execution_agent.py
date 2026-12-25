@@ -1,11 +1,14 @@
 import asyncio
-import datetime
 import decimal
 import os
-from typing import Any, cast
+import re
+from typing import Any, Optional, cast
+
+import duckdb
 
 from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent
 from agents.params import ExecutionAgentParams
+from shared.db_values import json_safe
 from shared.sql_expression_guard import reject_logging_sql
 
 
@@ -40,6 +43,20 @@ def _unique_column_names(names: list[str]) -> list[str]:
     return unique
 
 
+def _refusal(exc: Exception) -> Optional[str]:
+    """DuckDB's reason when the query itself is wrong (an unknown function or column, bad
+    syntax, a cast that fails), for the model to correct. None for anything a new query
+    would not cure. Cell values are cut out: the message quotes the one it could not cast.
+    """
+    if isinstance(exc, duckdb.ProgrammingError):
+        quoted = r"'[^'\n]*'"
+    elif isinstance(exc, duckdb.DataError):
+        quoted = r"""'[^'\n]*'|"[^"\n]*\""""
+    else:
+        return None
+    return re.sub(quoted, "(a value)", str(exc).split("\n\n")[0])
+
+
 class ExecutionAgent(BaseAgent):
     """
     Takes an upstream generated SQL query from the SQLGeneratorAgent and securely executes it
@@ -50,10 +67,7 @@ class ExecutionAgent(BaseAgent):
     description = "Executes generated SQL securely against the database."
 
     def _serialize_value(self, val: Any) -> Any:
-        if isinstance(val, decimal.Decimal): return float(val)
-        if isinstance(val, (datetime.datetime,)): return val.isoformat()
-        if hasattr(val, 'isoformat'): return val.isoformat()
-        return val
+        return float(val) if isinstance(val, decimal.Decimal) else json_safe(val)
 
     async def _run(self, ctx: AgentContext, result: AgentResult) -> AgentResult:
         sql = ""
@@ -117,6 +131,8 @@ class ExecutionAgent(BaseAgent):
         except Exception as e:
             result.status = AgentStatus.FAILED
             result.error = f"Database execution error: {str(e)}"
+            if (refusal := _refusal(e)) is not None:
+                result.output = {"refusal": refusal}
             result.add_step(action="sql_error", output_summary=str(e), severity="error")
 
         return result

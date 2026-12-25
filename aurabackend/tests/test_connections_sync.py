@@ -142,7 +142,22 @@ async def test_invalid_table_name_rejected(client, duckdb_source):
         f"{V1}/connections/{conn['id']}/sync",
         json={"table_name": "customers; DROP TABLE customers; --"},
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 404
+    assert "customers; DROP TABLE customers; --" in resp.json()["message"]
+
+    import duckdb
+    with duckdb.connect(duckdb_source) as con:
+        assert con.execute("SELECT count(*) FROM customers").fetchone() == (3,)
+
+
+def test_a_second_connection_with_the_same_name_is_refused(client, duckdb_source):
+    """BUG-697: the copies of its tables would replace those of the first one."""
+    name = f"shop {uuid.uuid4().hex[:8]}"
+    first = client.post(f"{V1}/connections", json={"name": name, "type": "duckdb", "database": duckdb_source})
+    second = client.post(f"{V1}/connections", json={"name": name.upper(), "type": "duckdb", "database": duckdb_source})
+    assert (first.status_code, second.status_code) == (200, 409), second.text
+    assert "already a connection called" in second.json()["detail"]
+    client.delete(f"{V1}/connections/{first.json()['connection']['id']}")
 
 
 @pytest.mark.asyncio
@@ -166,7 +181,7 @@ async def test_another_workspaces_connection_404s(client, duckdb_source):
 
 @pytest.mark.asyncio
 async def test_parquet_serialization_runs_off_the_event_loop_thread(client, duckdb_source, tmp_path):
-    """Regression for the blocking-call bug: df.to_parquet() used to run
+    """Regression for the blocking-call bug: the Parquet write used to run
     synchronously inside the async handler, which would stall the single
     uvicorn worker for every tenant during a large sync. It must now run in
     a worker thread (asyncio.to_thread), not on the event loop's thread.
@@ -180,16 +195,16 @@ async def test_parquet_serialization_runs_off_the_event_loop_thread(client, duck
     import threading
     import unittest.mock as mock
 
-    import pandas as pd
+    import pyarrow.parquet as pq
 
     loop_thread_ids = []
     parquet_thread_ids = []
 
-    original_to_parquet = pd.DataFrame.to_parquet
+    original_write_table = pq.write_table
 
-    def _recording_to_parquet(self, *args, **kwargs):
+    def _recording_write_table(*args, **kwargs):
         parquet_thread_ids.append(threading.get_ident())
-        return original_to_parquet(self, *args, **kwargs)
+        return original_write_table(*args, **kwargs)
 
     import shared.data_utils as data_utils
     original_invalidate = data_utils.invalidate_schema_cache
@@ -200,7 +215,7 @@ async def test_parquet_serialization_runs_off_the_event_loop_thread(client, duck
 
     conn = await _register_connection("default", duckdb_source)
 
-    with mock.patch.object(pd.DataFrame, "to_parquet", _recording_to_parquet), \
+    with mock.patch.object(pq, "write_table", _recording_write_table), \
             mock.patch.object(data_utils, "invalidate_schema_cache", _recording_invalidate):
         resp = client.post(f"{V1}/connections/{conn['id']}/sync", json={"table_name": "customers"})
 
@@ -208,7 +223,7 @@ async def test_parquet_serialization_runs_off_the_event_loop_thread(client, duck
     assert len(seen := parquet_thread_ids) == 1
     assert len(loop_thread_ids) == 1
     assert seen[0] != loop_thread_ids[0], (
-        "df.to_parquet() ran on the same thread as the rest of the async "
+        "The Parquet write ran on the same thread as the rest of the async "
         "handler (the event loop thread); it must be wrapped in "
         "asyncio.to_thread so it doesn't block the single uvicorn worker."
     )
@@ -252,7 +267,9 @@ async def test_failed_source_query_does_not_overwrite_the_previous_snapshot(clie
     assert first.status_code == 200 and first.json()["row_count"] == 3
 
     con = duckdb.connect(duckdb_source)
-    con.execute("DROP TABLE customers")
+    con.execute("ALTER TABLE customers RENAME TO gone")
+    con.execute("CREATE VIEW customers AS SELECT * FROM gone")
+    con.execute("DROP TABLE gone")
     con.close()
 
     second = client.post(f"{V1}/connections/{conn['id']}/sync", json={"table_name": "customers"})

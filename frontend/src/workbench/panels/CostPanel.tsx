@@ -44,7 +44,7 @@ const columns: ColumnDef<Row>[] = [
   {
     key: 'tokens',
     header: 'Tokens',
-    accessor: (r) => <span className="text-signal">{fmt(r.tokens)}</span>,
+    accessor: (r) => fmt(r.tokens),
     sortable: true,
     sortValue: (r) => r.tokens,
     align: 'right',

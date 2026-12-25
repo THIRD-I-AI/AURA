@@ -35,12 +35,21 @@ from pipeline.models import (
 logger = logging.getLogger("aura.pipeline.engine")
 
 
-OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "processed")
+# Not only output files: the DuckDB sink's tables and the rows UASR held back are in here
+# too. A deployment points it at a volume; inside a container it is deleted with it (BUG-675).
+OUTPUT_DIR = os.getenv("AURA_PIPELINE_OUTPUT_ROOT") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "processed",
+)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 # The DuckDB sink's tables live in one database file per tenant (BUG-279).
 DUCKDB_SINK_FILE = "pipeline_tables.duckdb"
 _duckdb_sink_lock = threading.Lock()
+
+
+def tenant_output_dir(tenant: Optional[str]) -> Path:
+    return Path(OUTPUT_DIR) / tenant_slug(tenant)
+
 
 _SAFE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -80,6 +89,8 @@ def _client_error(exc: BaseException) -> str:
     """
     import duckdb
 
+    if isinstance(exc, AuraError):
+        return exc.message
     if type(exc) is ValueError or isinstance(exc, (FileNotFoundError, ConnectionError)):
         return str(exc)
     if isinstance(exc, duckdb.Error):
@@ -95,27 +106,14 @@ def _typed_arrow_table(columns: List[str], rows: List[Dict[str, Any]]) -> Any:
     with a SUCCESS status. A column whose values Arrow cannot give one type to (mixed
     types, UUIDs, nested JSON) is still loaded as text, as every column was before.
     """
-    import json
-
     import pyarrow as pa
-
-    def _text(v: Any) -> Optional[str]:
-        if v is None:
-            return None
-        return json.dumps(v) if isinstance(v, (dict, list)) else str(v)
 
     arrays = []
     for c in columns:
         values = [r.get(c) for r in rows]
-        try:
-            if any(isinstance(v, (dict, list)) for v in values):
-                raise TypeError("nested value")
-            arr = pa.array(values)
-            if pa.types.is_null(arr.type):
-                arr = arr.cast(pa.string())
-        except (pa.ArrowException, TypeError, ValueError, OverflowError):
-            arr = pa.array([_text(v) for v in values], type=pa.string())
-        arrays.append(arr)
+        nested = any(isinstance(v, (dict, list)) for v in values)
+        arr = text_column(values) if nested else arrow_column(values)
+        arrays.append(arr.cast(pa.string()) if pa.types.is_null(arr.type) else arr)
     # Source column names are kept as they are, like a file source's (BUG-286).
     return pa.Table.from_arrays(arrays, names=[str(c) for c in columns])
 
@@ -149,6 +147,9 @@ def _prune_auto_named_outputs(tenant_dir: str) -> None:
 # implementations in this repo silently missed that guard while the third had
 # it. Aliasing covers every existing call site without touching them.
 from shared.connector_policy import open_connector  # noqa: E402
+from shared.db_tls import tls_settings  # noqa: E402
+from shared.db_values import arrow_column, text_column  # noqa: E402
+from shared.exceptions import AuraError  # noqa: E402
 from shared.sql_expression_guard import validate_sql_expression as _validate_expression  # noqa: E402
 from shared.sql_identifiers import quote_identifier as _q  # noqa: E402
 from shared.sql_identifiers import quote_literal  # noqa: E402
@@ -206,7 +207,7 @@ def _locked_source_connection(uri: Optional[str], alias: str) -> Any:
     con = new_connection()
     try:
         # The budget the query had when it ran on the run's own connection.
-        con.execute(f"SET memory_limit='{RUN_MEMORY_LIMIT}'")
+        con.execute(f"SET memory_limit={quote_literal(RUN_MEMORY_LIMIT)}")
         # The rows cross into the run as Arrow; without this a SUM arrives as
         # DECIMAL(38,0), a UUID as text and a TIMETZ without its offset.
         con.execute("SET arrow_lossless_conversion=true")
@@ -296,7 +297,7 @@ class PipelineEngine:
                 raise ValueError(
                     f"A pipeline may have at most {MAX_PIPELINE_STEPS} steps; this one has {len(pipeline.steps)}"
                 )
-            conn.execute(f"SET memory_limit='{RUN_MEMORY_LIMIT}'")
+            await asyncio.to_thread(conn.execute, f"SET memory_limit={quote_literal(RUN_MEMORY_LIMIT)}")
 
             # ── 1. LOAD SOURCE ────────────────────────────────────────
             source_table = await self._load_source(conn, pipeline.source, source_progress_cb, tenant)
@@ -304,8 +305,8 @@ class PipelineEngine:
 
             # Count source rows
             src_count = (await asyncio.to_thread(
-                conn.execute, f"SELECT COUNT(*) FROM {_q(source_table)}"
-            )).fetchone()[0]
+                lambda: conn.execute(f"SELECT COUNT(*) FROM {_q(source_table)}").fetchone()
+            ))[0]
             run.rows_read = src_count
 
             # Source columns
@@ -371,8 +372,8 @@ class PipelineEngine:
 
             # Get output metadata
             out_count = (await asyncio.to_thread(
-                conn.execute, f"SELECT COUNT(*) FROM {_q(final_table)}"
-            )).fetchone()[0]
+                lambda: conn.execute(f"SELECT COUNT(*) FROM {_q(final_table)}").fetchone()
+            ))[0]
             out_cols = [desc[0] for desc in (await asyncio.to_thread(
                 conn.execute, f"SELECT * FROM {_q(final_table)} LIMIT 0"
             )).description]
@@ -380,9 +381,9 @@ class PipelineEngine:
             run.columns_out = out_cols
 
             # Preview rows
-            preview_rows = (await asyncio.to_thread(
-                conn.execute, f"SELECT * FROM {_q(final_table)} LIMIT {preview_limit}"
-            )).fetchall()
+            preview_rows = await asyncio.to_thread(
+                lambda: conn.execute(f"SELECT * FROM {_q(final_table)} LIMIT {preview_limit}").fetchall()
+            )
             col_descs = [desc[0] for desc in (await asyncio.to_thread(
                 conn.execute, f"SELECT * FROM {_q(final_table)} LIMIT 0"
             )).description]
@@ -519,14 +520,15 @@ class PipelineEngine:
             username=cfg.get("username", "postgres"),
             password=cfg.get("password", ""),
             database=cfg.get("database", "postgres"),
+            **tls_settings(cfg),
         ), files_root=None, build=connector_cls)
 
         connected = await connector.connect()
         if not connected:
-            raise ConnectionError(f"Cannot connect to {source.type.value} source")
+            raise ConnectionError(f"Cannot connect to {source.type.value} source. {connector.connect_error}")
 
         try:
-            query = source.query or f"SELECT * FROM {_q(source.table)}"
+            query = source.query or f"SELECT * FROM {await connector.table_reference(source.table)}"
             # Ask for one row more than the cap so an over-large source is detected
             # rather than silently truncated; let query errors surface instead of
             # being reported as "no data" (BUG-192).
@@ -796,8 +798,7 @@ class PipelineEngine:
                 if not literals:
                     raise _bad(f"no values for {op.upper()}")
                 return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op.upper()} ({', '.join(literals)})"
-            safe_val = str(val).replace("'", "''")
-            return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op} '{safe_val}'"
+            return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op} {quote_literal(val)}"
 
         elif t == StepType.SORT:
             col = cfg.get("column", "")
@@ -818,7 +819,7 @@ class PipelineEngine:
         elif t == StepType.RENAME_COLUMNS:
             mapping = cfg.get("mapping", {})
             renames = ", ".join(
-                f'{_q(old)} AS "{_sanitize_id(new)}"'
+                f"{_q(old)} AS {_q(_sanitize_id(new))}"
                 for old, new in mapping.items() if old and new
             )
             if not renames:
@@ -836,7 +837,7 @@ class PipelineEngine:
             # verbatim, letting it use read_csv_auto/ATTACH/httpfs against
             # the shared, unrestricted DuckDB connection.
             _validate_expression(expression)
-            return f'SELECT *, ({expression}) AS "{_sanitize_id(name)}" FROM {_q(prev)}'
+            return f"SELECT *, ({expression}) AS {_q(_sanitize_id(name))} FROM {_q(prev)}"
 
         elif t == StepType.CAST_TYPE:
             col = cfg.get("column", "")
@@ -896,8 +897,7 @@ class PipelineEngine:
                         replaces.append(f'COALESCE({_q(c_name)}, MEDIAN({_q(c_name)}) OVER ()) AS {_q(c_name)}')
                     elif strategy in ("mean", "median") and not is_numeric:
                         if value and not _val_is_numeric:
-                            safe = str(value).replace("'", "''")
-                            replaces.append(f"COALESCE({_q(c_name)}, '{safe}') AS {_q(c_name)}")
+                            replaces.append(f"COALESCE({_q(c_name)}, {quote_literal(value)}) AS {_q(c_name)}")
                         # else: skip text cols for mean/median
                     elif is_numeric and value and _val_is_numeric:
                         # BUG-185: only a value that parsed as a number, re-rendered from the
@@ -909,20 +909,19 @@ class PipelineEngine:
                     elif is_numeric and not value:
                         replaces.append(f'COALESCE({_q(c_name)}, 0) AS {_q(c_name)}')
                     elif not is_numeric and value and not _val_is_numeric:
-                        safe = str(value).replace("'", "''")
-                        replaces.append(f"COALESCE({_q(c_name)}, '{safe}') AS {_q(c_name)}")
+                        replaces.append(f"COALESCE({_q(c_name)}, {quote_literal(value)}) AS {_q(c_name)}")
                     # else: text column + numeric value → skip
                 if not replaces:
                     return None
                 return f'SELECT * REPLACE ({", ".join(replaces)}) FROM {_q(prev)}'
 
+            filled = _q(f"{_sanitize_id(col)}_filled")
             if strategy == "mean":
-                return f'SELECT *, COALESCE({_q(col)}, AVG({_q(col)}) OVER ()) AS "{_sanitize_id(col)}_filled" FROM {_q(prev)}'
+                return f"SELECT *, COALESCE({_q(col)}, AVG({_q(col)}) OVER ()) AS {filled} FROM {_q(prev)}"
             elif strategy == "median":
-                return f'SELECT *, COALESCE({_q(col)}, MEDIAN({_q(col)}) OVER ()) AS "{_sanitize_id(col)}_filled" FROM {_q(prev)}'
+                return f"SELECT *, COALESCE({_q(col)}, MEDIAN({_q(col)}) OVER ()) AS {filled} FROM {_q(prev)}"
             else:
-                safe_val = str(value).replace("'", "''")
-                return f"SELECT *, COALESCE({_q(col)}, '{safe_val}') AS \"{_sanitize_id(col)}_filled\" FROM {_q(prev)}"
+                return f"SELECT *, COALESCE({_q(col)}, {quote_literal(value)}) AS {filled} FROM {_q(prev)}"
 
         elif t == StepType.DEDUPLICATE:
             columns = cfg.get("columns", [])
@@ -946,7 +945,7 @@ class PipelineEngine:
                 if func not in allowed_funcs:
                     raise _bad(f"unsupported aggregate function {func!r}")
                 col_ref = f'{_q(col)}' if col != "*" else "*"
-                agg_parts.append(f'{func}({col_ref}) AS "{_sanitize_id(alias)}"')
+                agg_parts.append(f"{func}({col_ref}) AS {_q(_sanitize_id(alias))}")
             return f"SELECT {gb_cols}, {', '.join(agg_parts)} FROM {_q(prev)} GROUP BY {gb_cols}"
 
         elif t == StepType.JOIN:
@@ -990,7 +989,7 @@ class PipelineEngine:
                 partition_clause = f"PARTITION BY {pb} " if pb else ""
             return (
                 f'SELECT *, {function}() OVER ({partition_clause}ORDER BY {_q(order_by)}) '
-                f'AS "{_sanitize_id(alias)}" FROM {_q(prev)}'
+                f"AS {_q(_sanitize_id(alias))} FROM {_q(prev)}"
             )
 
         elif t == StepType.PIVOT:
@@ -1119,11 +1118,12 @@ class PipelineEngine:
             username=cfg.get("username", "postgres"),
             password=cfg.get("password", ""),
             database=cfg.get("database", "postgres"),
+            **tls_settings(cfg),
         ), files_root=None, build=PostgreSQLConnector)
 
         connected = await pg.connect()
         if not connected:
-            raise ConnectionError("Cannot connect to PostgreSQL sink")
+            raise ConnectionError(f"Cannot connect to PostgreSQL sink. {pg.connect_error}")
 
         try:
             # Get data from DuckDB (blocking; offload so the event loop stays free)

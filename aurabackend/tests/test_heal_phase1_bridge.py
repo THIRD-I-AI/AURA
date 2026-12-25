@@ -69,14 +69,15 @@ def uasr(uasr_db, monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None, **k):
-            calls.append((url.rsplit("/uasr/", 1)[-1], json))
+        async def post(self, url, content, headers):
+            body = json.loads(content)
+            calls.append((url.rsplit("/uasr/", 1)[-1], body))
             if url.endswith("/uasr/baseline"):
-                return _Resp(await service.register_baseline(service.BaselineRequest(**json), _request()))
+                return _Resp(await service.register_baseline(service.BaselineRequest(**body), _request()))
             assert url.endswith("/uasr/ingest"), url
             batch = BatchPayload(
-                source_id=scoped_source(caller_tenant(_request()), json["source_id"]),
-                columns=json["columns"], rows=json["rows"], schema_snapshot=json["schema_snapshot"],
+                source_id=scoped_source(caller_tenant(_request()), body["source_id"]),
+                columns=body["columns"], rows=body["rows"], schema_snapshot=body["schema_snapshot"],
             )
             result = service._detector.detect(batch)
             return _Resp({
@@ -312,14 +313,14 @@ def test_bug561_drift_seen_before_a_failed_batch_is_still_announced(uasr, orders
     ingests = []
 
     class _FailsFourthIngest(in_process):
-        async def post(self, url, json=None, **k):
+        async def post(self, url, content, headers):
             if url.endswith("/uasr/ingest"):
                 ingests.append(url)
                 if len(ingests) == 4:
                     resp = _Resp({})
                     resp.status_code = 500
                     return resp
-            return await super().post(url, json=json, **k)
+            return await super().post(url, content=content, headers=headers)
 
     async def scenario():
         await _ingest(register_baseline=True)

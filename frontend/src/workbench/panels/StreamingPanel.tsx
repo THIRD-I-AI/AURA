@@ -62,7 +62,7 @@ export default function StreamingPanel() {
           <EmptyState intent="error" title="Unavailable" action={<Button variant="outline" size="sm" onClick={load}>Retry</Button>} />
         )}
         {items !== null && count === 0 && !error && (
-          <EmptyState intent="empty" title="No streaming pipelines yet" description="Define one over a Kafka/Redpanda topic — MAPE-K drift repair keeps it self-healing." />
+          <EmptyState intent="empty" title="No streaming pipelines yet" description="Define one over a Kafka or Redpanda topic. AURA checks every batch and repairs what it can prove." />
         )}
         {(items ?? []).map((p, i) => {
           const tone = statusTone(p.status);
