@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { RefreshCw, Settings } from 'lucide-react';
 import { type PageType } from '../lib/pageTypes';
 import {
+  APPROVAL_DAYS,
   etlService,
   fetchProtectedFile,
   pipelineService,
@@ -17,6 +18,8 @@ import {
   type HealProposal,
 } from '../services/api';
 import PipelineMonitor, { type PipelineRunSummary } from '../components/PipelineMonitor';
+import { EndApproval } from '../workbench/EndApproval';
+import { localDay, repairMade, UNIT_VOUCH } from '../workbench/healing';
 import { Button } from '@/components/ui-kit/button';
 import { EmptyState } from '@/components/ui-kit/empty-state';
 import { cn } from '@/lib/cn';
@@ -1251,10 +1254,6 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
 
 type ApprovableProposal = HealProposal & { proposal_id: string };
 
-/** How long an approval given here holds before the person is asked again. It is sent with the
- *  approval, so the length the person was told before they vouched is the length they grant. */
-const APPROVAL_DAYS = 90;
-
 // Only a pending proposal is approved from this notice: a decided one needs no button. One whose
 // approval ended is pending again as soon as a batch needs the repair.
 function isApprovable(p: HealProposal): p is ApprovableProposal {
@@ -1280,6 +1279,13 @@ function pendingProposals(heal: PipelineHealSummary): ApprovableProposal[] {
   return [...byId.values()];
 }
 
+/** The repairs a person turned down or took their approval back from, once each: why rows stay held. */
+function declinedProposals(heal: PipelineHealSummary): HealProposal[] {
+  const declined = (heal.sources ?? []).flatMap(s => s.proposed_repairs ?? [])
+    .filter(p => p.status === 'rejected' || p.status === 'revoked');
+  return [...new Map(declined.map(p => [p.proposal_id, p])).values()];
+}
+
 function approveFailureMessage(e: unknown): string {
   const status = (e as { status?: number } | null)?.status;
   if (status === 409) return 'Somebody already decided on this repair, or its source got a new baseline. Run the pipeline again to see where it stands.';
@@ -1297,16 +1303,16 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
   // as for a recovery (BUG-143) the first click only arms it and a second, explicit click commits.
   const [phase, setPhase] = useState<'idle' | 'armed' | 'approving' | 'approved'>('idle');
   const [failure, setFailure] = useState<string | null>(null);
+  const [ended, setEnded] = useState(false);
   const factor = proposal.proof?.factor;
   const id = proposal.proposal_id;
-  // No batch can tell a unit change from a currency conversion near the factor, so the person
-  // vouches for the feed; the wording of what they vouch for depends on the repair.
   const vouch = proposal.type === 'rescale'
-    ? 'Confirm that this feed changed only its unit, not its currency.'
-    : 'Confirm that this repair is right for this feed.';
+    ? UNIT_VOUCH
+    : `Confirm that this repair is right for this feed. The approval lasts ${APPROVAL_DAYS} days.`;
 
   const arm = () => {
     setFailure(null);
+    setEnded(false);
     setPhase('armed');
   };
   const approve = async () => {
@@ -1347,8 +1353,12 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
           </Button>
         )}
         {phase === 'approved' && (
-          <span className="font-semibold text-signal">{`Approved for ${APPROVAL_DAYS} days. Later runs apply it when their data still proves it.`}</span>
+          <>
+            <span className="font-semibold text-signal">{`Approved for ${APPROVAL_DAYS} days. Later runs apply it when their data still proves it.`}</span>
+            <EndApproval proposalId={id} column={proposal.column} onEnded={() => { setEnded(true); setPhase('idle'); }} />
+          </>
         )}
+        {ended && <span>The approval has ended.</span>}
       </div>
       {(phase === 'armed' || phase === 'approving') && (
         <div
@@ -1356,7 +1366,7 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
           aria-label={`Confirm approval of the repair for column ${proposal.column}`}
           className="flex flex-wrap items-center gap-2"
         >
-          <span>{`${vouch} The approval lasts ${APPROVAL_DAYS} days.`}</span>
+          <span>{vouch}</span>
           <Button
             type="button"
             size="xs"
@@ -1385,11 +1395,38 @@ const HealProposalRow: React.FC<{ proposal: ApprovableProposal }> = ({ proposal 
   );
 };
 
+/** What AURA changed in a run's data, and on whose word. */
+const RepairsMade: React.FC<{ heal: PipelineHealSummary }> = ({ heal }) => {
+  const [ended, setEnded] = useState<string[]>([]);
+  const made = (heal.sources ?? []).flatMap(({ source, repairs = [] }) => repairs.map(repair => ({ source, repair })));
+  if (made.length === 0) return null;
+  return (
+    <div data-testid="repairs-made" className="m-4 flex flex-col gap-1 rounded-none border border-border bg-secondary px-3 py-2 text-xs text-text-secondary">
+      <span className="font-semibold text-card-foreground">What AURA did with this load before the steps ran:</span>
+      {made.map(({ source, repair }) => {
+        const approval = repair.proof?.approval;
+        return (
+          <div key={`${source}:${repair.type}:${repair.column}`} className="flex flex-wrap items-center gap-2">
+            <span className="wrap-anywhere">
+              {heal.sources.length > 1 ? `${source}: ` : ''}{repairMade(repair)}
+              {approval ? ` ${approval.decided_by} approved this until ${localDay(approval.expires_at ?? '')}.` : ''}
+            </span>
+            {approval && (ended.includes(approval.proposal_id)
+              ? <span>The approval has ended.</span>
+              : <EndApproval proposalId={approval.proposal_id} column={repair.column} onEnded={() => setEnded(ids => [...ids, approval.proposal_id])} />)}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 const HealNotice: React.FC<{ heal: PipelineHealSummary }> = ({ heal }) => {
   const proposals = pendingProposals(heal);
   // `heal.proposals` also counts a proposal that arrived without an id to approve it by: it still
   // needs a person, so say so.
   const unlisted = Math.max(0, (heal.proposals ?? 0) - proposals.length);
+  const alerts = [...new Set((heal.sources ?? []).flatMap(s => s.alerts ?? []).map(a => a.details).filter(Boolean))];
   return (
     <div role="status" data-testid="heal-notice" className="m-4 flex flex-col gap-1 rounded-none border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
       {heal.rows_quarantined > 0 && (
@@ -1405,7 +1442,14 @@ const HealNotice: React.FC<{ heal: PipelineHealSummary }> = ({ heal }) => {
           and should be reviewed.
         </span>
       )}
+      {alerts.map(details => <span key={details} className="wrap-anywhere">{details}</span>)}
       {proposals.map(p => <HealProposalRow key={p.proposal_id} proposal={p} />)}
+      {declinedProposals(heal).map(p => (
+        <span key={p.proposal_id} className="wrap-anywhere">
+          {p.decided_by ?? 'Somebody'} {p.status === 'rejected' ? 'rejected the' : 'ended the approval of the'} repair for column{' '}
+          <code className="font-mono">{p.column}</code>, so rows that need it stay held. It can still be approved in the Healing Queue.
+        </span>
+      ))}
       {unlisted > 0 && (
         <span>
           {unlisted} repair{unlisted !== 1 ? 's are' : ' is'} proposed, not applied, and {unlisted !== 1 ? 'need' : 'needs'} a person's decision.
@@ -1470,6 +1514,7 @@ const PipelineResultCard: React.FC<PipelineResultCardProps> = ({
     )}
 
     {heal && (heal.rows_quarantined > 0 || heal.alerts > 0 || (heal.proposals ?? 0) > 0) && <HealNotice heal={heal} />}
+    {heal && <RepairsMade heal={heal} />}
 
     {/* Output columns */}
     {columns.length > 0 && (

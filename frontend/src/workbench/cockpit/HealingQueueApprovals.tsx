@@ -8,30 +8,34 @@ import { RepairDetails } from '../RepairDetails';
 import type { Heal } from './types';
 
 type Props = {
+  /** Whether the queue was read: an empty list says nothing before that. */
+  state: 'loading' | 'ok' | 'error';
   healing: Heal[];
   pendingCount: number;
-  decideHeal: (id: string, ok: boolean) => void;
+  decideHeal: (heal: Heal, ok: boolean) => void;
 };
 
 const ACTION_CLASS = 'cursor-pointer text-2xs font-semibold rounded-none py-1 px-3 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50';
 
-export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Props) {
+export function HealingQueueApprovals({ state, healing, pendingCount, decideHeal }: Props) {
   // BUG-143: an approved repair changes every later batch from its source, so the
   // first click only arms the decision; a second, explicit click commits it.
   const [armed, setArmed] = useState<{ id: string; ok: boolean } | null>(null);
-  const commit = (id: string, ok: boolean) => { setArmed(null); decideHeal(id, ok); };
+  const commit = (heal: Heal, ok: boolean) => { setArmed(null); decideHeal(heal, ok); };
   return (
     <div className="aw-panel" data-testid="wb-healing">
       <div className="aw-panel-head">
         <div className="aw-panel-title">Healing queue</div>
         {pendingCount > 0
           ? <div className="aw-chip text-[var(--warn)] bg-[var(--warn-dim)]" style={{ fontWeight: 600 }}>{pendingCount} waiting</div>
-          : <div className="aw-chip aw-pill-accent" style={{ fontWeight: 600 }}>nothing waiting</div>}
+          : state === 'ok' && <div className="aw-chip aw-pill-accent" style={{ fontWeight: 600 }}>nothing waiting</div>}
       </div>
       <div className="pt-1.5 px-4 pb-3.5">
         {healing.length === 0 && (
           <div className="py-3.5 text-xs text-[var(--text3)] leading-[1.6]">
-            Nothing to decide. A repair AURA can&apos;t prove from the data waits here for a person.
+            {state === 'loading' && 'Loading…'}
+            {state === 'error' && 'The queue could not be read. AURA tries again in a few seconds.'}
+            {state === 'ok' && "Nothing to decide. A repair AURA can't prove from the data waits here for a person."}
           </div>
         )}
         {healing.map((h) => (
@@ -45,12 +49,12 @@ export function HealingQueueApprovals({ healing, pendingCount, decideHeal }: Pro
             {h.state === 'pending' && armed?.id === h.id && (
               <div className="mt-2 flex flex-wrap items-center gap-[7px]" role="group" aria-label={`Confirm ${armed.ok ? 'approval' : 'rejection'} of ${h.title}`}>
                 <span className="text-2xs text-[var(--text2)]">
-                  {decisionQuestion(armed.ok, h.repair.changes_data)}
+                  {decisionQuestion(armed.ok, h.repair)}
                 </span>
                 <button
                   type="button"
                   autoFocus
-                  onClick={() => commit(h.id, armed.ok)}
+                  onClick={() => commit(h, armed.ok)}
                   className={cn(ACTION_CLASS, armed.ok
                     ? 'text-[var(--accent)] bg-[var(--accent-dim)] border border-[var(--accent-bd)]'
                     : 'text-[var(--danger)] bg-[var(--danger-dim)] border border-[var(--danger)]')}

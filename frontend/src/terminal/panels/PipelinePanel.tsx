@@ -22,7 +22,7 @@ import {
   type NodeStatus,
 } from '../pipeline/topology';
 import { usePipelineTelemetry, nodeStatus } from '../pipeline/usePipelineTelemetry';
-import { decisionQuestion } from '../../workbench/healing';
+import { decisionQuestion, sourceName } from '../../workbench/healing';
 import { RepairDetails } from '../../workbench/RepairDetails';
 import '../pipeline/pipeline.css';
 
@@ -314,16 +314,16 @@ function UasrRecoveries({ note, setNote }: { note: string; setNote: (s: string) 
   const [armed, setArmed] = useState<{ id: string; kind: 'approve' | 'reject' } | null>(null);
   const [decideError, setDecideError] = useState<string | null>(null);
 
-  const decide = useCallback(async (id: string, kind: 'approve' | 'reject') => {
-    setBusyId(id);
+  const decide = useCallback(async (repair: PendingRecovery, kind: 'approve' | 'reject') => {
+    setBusyId(repair.id);
     setArmed(null);
     setDecideError(null);
     try {
-      if (kind === 'approve') await healingService.approve(id, 'operator', note || undefined);
-      else await healingService.reject(id, 'operator', note || 'rejected from cockpit');
+      if (kind === 'approve') await healingService.approve(repair, 'operator', note || undefined);
+      else await healingService.reject(repair, 'operator', note || 'rejected from cockpit');
       await load();
     } catch {
-      setDecideError(`could not ${kind} recovery ${id}`);
+      setDecideError(`could not ${kind} recovery ${repair.id}`);
     } finally {
       setBusyId(null);
     }
@@ -345,14 +345,14 @@ function UasrRecoveries({ note, setNote }: { note: string; setNote: (s: string) 
       {pending.map((r) => (
         <div key={r.id} className="pl-recov-row">
           <div className="pl-recov-meta">
-            <span className="pl-recov-src">{r.source_id ?? '—'}</span>
+            <span className="pl-recov-src">{sourceName(r)}</span>
             <span className="pl-recov-diag" title={r.diagnosis ?? ''}>{r.diagnosis ?? r.status}</span>
             <RepairDetails {...r} />
-            {armed?.id === r.id && <p className="mt-1 mb-0">{decisionQuestion(armed.kind === 'approve', r.changes_data)}</p>}
+            {armed?.id === r.id && <p className="mt-1 mb-0">{decisionQuestion(armed.kind === 'approve', r)}</p>}
           </div>
           {armed?.id === r.id ? (
-            <div className="pl-recov-btns" role="group" aria-label={`confirm ${armed.kind} of ${r.source_id ?? r.id}`}>
-              <button className={armed.kind === 'approve' ? 'ok' : 'no'} disabled={busyId === r.id} onClick={() => decide(r.id, armed.kind)}>confirm {armed.kind === 'reject' && !r.changes_data ? 'dismiss' : armed.kind}</button>
+            <div className="pl-recov-btns" role="group" aria-label={`confirm ${armed.kind} of ${sourceName(r)}`}>
+              <button className={armed.kind === 'approve' ? 'ok' : 'no'} disabled={busyId === r.id} onClick={() => decide(r, armed.kind)}>confirm {armed.kind === 'reject' && !r.changes_data ? 'dismiss' : armed.kind}</button>
               <button onClick={() => setArmed(null)}>cancel</button>
             </div>
           ) : (

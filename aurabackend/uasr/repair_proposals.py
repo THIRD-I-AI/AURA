@@ -134,6 +134,13 @@ def summary_of(column: str, proof: Mapping[str, Any]) -> str:
     return f"{text}. {warning}" if warning else text
 
 
+def _effect(column: str, proof: Mapping[str, Any]) -> str:
+    """What approving it does to the data, worded as the Healing Queue words a recovery's (``models.shim_effect``)."""
+    factor = float(proof["factor"])
+    step = f"Divides '{column}' by {factor:g}" if factor >= 1 else f"Multiplies '{column}' by {1 / factor:g}"
+    return f"{step} in every load that fits the history afterwards."
+
+
 def _iso(value: Optional[datetime]) -> Optional[str]:
     return value.isoformat() if value else None
 
@@ -158,6 +165,7 @@ def serialize(p: RepairProposal, baseline: Optional[str]) -> Dict[str, Any]:
         "repair": {"type": p.repair_type, "column": p.column_name, "factor": proof.get("factor")},
         "status": status_of(p, baseline),
         "summary": summary_of(p.column_name, proof),
+        "effect": _effect(p.column_name, proof),
         "times_seen": p.times_seen,
         "rows_held": p.rows_held,
         "proof": proof,

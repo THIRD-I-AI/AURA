@@ -242,7 +242,9 @@ adds what to do next, because a held batch that nobody is told about heals nothi
 
 - **Filed, once.** The repair is returned in `proposed_repairs` and filed per source and repair
   (`uasr_repair_proposals`, unique on source, type, column and factor). A feed that sends cents every day files one
-  proposal and counts the batches (`times_seen`), not one per batch.
+  proposal and counts the batches (`times_seen`), not one per batch. The template loop makes no guess for such a column:
+  the guess stood in the queue in place of the proposal, and once approved it ran on every batch without the proof, the
+  end and the record described below (BUG-727).
 - **A person answers the one question the data cannot.** `POST /uasr/proposals/{id}/approve` authorizes exactly that
   repair for exactly that source. `reject` keeps it held and stops it showing as pending; `revoke` ends an approval. What
   a person rejected or revoked is not applied to any batch, not even to one whose own digits prove it. A
@@ -296,8 +298,9 @@ adds what to do next, because a held batch that nobody is told about heals nothi
 - **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
   (`heal.proposals`, and `proposed_repairs` per source, at most 50 of them), in the stream's metrics (a count: the
   proposals that were pending when a micro-batch last needed them), through the gateway (`/api/v1/uasr/proposals`), the
-  SDK and its CLI. The Pipelines page shows a run's pending proposals and can approve one; rejecting, revoking and the
-  full list are in the API, the SDK and the CLI. An approved repair that was not applied comes back in
+  SDK and its CLI. The Healing Queue lists the proposals that wait and the decided ones, with approve, reject and end
+  (revoke). A run's result on the Pipelines page shows its pending proposals, what was changed under which approval, and
+  whose decision keeps rows held (BUG-728). An approved repair that was not applied comes back in
   `proposed_repairs` marked approved: `quarantine_only` never applies one, and a batch another column holds returns
   nothing. Rows already held are not released by an approval; the next run, or a re-send, is healed.
 - **Measured.** The fixed-point lane's approval part (`tests/accuracy/test_heal_accuracy_fixed_point.py`) approves

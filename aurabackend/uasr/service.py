@@ -26,7 +26,7 @@ import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, AsyncGenerator, Dict, Iterable, List, Literal, Optional, Tuple
+from typing import Annotated, Any, AsyncGenerator, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -48,6 +48,7 @@ from .models import (
     BatchPayload,
     DriftDetectionResult,
     DriftEvent,
+    DriftType,
     HealingMetric,
     ProvenHealPlan,
     QuarantinedRow,
@@ -794,7 +795,9 @@ async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession)
     be proven, and what it produces is held for review -- it is never applied. A batch
     the proven rules fully explain needs no proposal, and neither does one whose repair
     is approved already but not applied here: /uasr/ingest returns no rows and
-    quarantine_only changes none, so both asked again on every batch (BUG-633).
+    quarantine_only changes none, so both asked again on every batch (BUG-633). Nor is a guess made for a column
+    whose repair is proposed: it stood in the queue in place of the proposal, and once approved it ran on every batch
+    without the proof, without an end and without a record in the ledger (BUG-727).
     A repair the canary rolled back for this source is not proven again. A repair no batch can prove
     (a unit change in integer cents, BUG-622) is applied only when a person approved it for this source
     and the baseline it has (``repair_proposals``), and then only if this batch still proves it.
@@ -804,13 +807,22 @@ async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession)
     approvals = await repair_proposals.approvals(db, batch.source_id)
     plan = await _loop.prove_repairs(
         drift_result, batch, _canary.blocked(batch.source_id), *approvals)
-    if plan.unproven and not await _has_approved_repair(batch):
-        return plan, await _loop.run(drift_result, batch)
+    if plan.unproven and not plan.all_proposed and not await _has_approved_repair(batch):
+        return plan, await _loop.run(_without_columns(drift_result, {r.column for r in plan.proposals}), batch)
     return plan, RecoveryLoopResult(
         drift_event_id=batch.batch_id,
         recovery_id=uuid.uuid4().hex[:16],
         status=RecoveryStatus.DEPLOYED if plan.repairs and not plan.unproven else RecoveryStatus.DETECTED,
     )
+
+
+def _without_columns(drift_result: DriftDetectionResult, columns: Set[str]) -> DriftDetectionResult:
+    """``drift_result`` as far as it is about other columns than ``columns``."""
+    rest = [c for c in drift_result.affected_columns if c not in columns]
+    if not columns or drift_result.drift_type != DriftType.STATISTICAL or not rest:
+        return drift_result
+    return drift_result.model_copy(update={
+        "affected_columns": rest, "drift_vector": {**drift_result.drift_vector, "affected_columns": rest}})
 
 
 def _generation_method(plan: ProvenHealPlan, loop_result) -> str:
