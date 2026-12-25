@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import pandas as pd
 
+from shared.audit_log import audit_event
+
 from . import critic_cache, cryptography, persistence, signing
 from .canonical import canonical_dumps, sha256_canonical
 from .schemas import (
@@ -2133,25 +2135,12 @@ async def run_job(
     except Exception as exc:  # pragma: no cover
         logger.warning("Artifact persistence failed (non-fatal): %s", exc)
 
-    # Seal in TRAIGA audit log (best-effort; engine never blocks on audit).
-    try:
-        from shared.audit_log import AUDIT_ENABLED  # type: ignore
-        if AUDIT_ENABLED:
-            from shared.audit_log import audit_request  # type: ignore
-            audit_request(
-                user="counterfactual_service",
-                method="POST",
-                path="/counterfactual/jobs",
-                meta={
-                    "record_id": record_id,
-                    "artifact_hash": artifact_hash,
-                    "schema_version": schema_version,
-                    "dataset_fingerprint": fingerprint,
-                    "signature_status": artifact.signature_status,
-                    "regenerated_critic": regenerated,
-                },
-            )
-    except Exception as exc:  # pragma: no cover
-        logger.warning("Audit seal failed (non-fatal): %s", exc)
-
+    await asyncio.to_thread(audit_event, "counterfactual_audit", {
+        "record_id": record_id,
+        "artifact_hash": artifact_hash,
+        "schema_version": schema_version,
+        "dataset_fingerprint": fingerprint,
+        "signature_status": artifact.signature_status,
+        "regenerated_critic": regenerated,
+    })
     return artifact
