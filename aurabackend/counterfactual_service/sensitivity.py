@@ -237,7 +237,8 @@ def hidden_confounder_bias(outcome: np.ndarray, treatment: np.ndarray, confounde
     Each value of ``confounders`` holds the column of one measured confounder, or the indicator columns of a
     categorical one. ``sensemakr::ovb_partial_r2_bound`` with kd = ky = 1: how much a measured confounder explains of
     the treatment (r_d) and of the outcome (r_y), beyond the others, bounds the same two shares for a hidden one that
-    is just as strong. ``inf`` when a confounder that strong would settle the treatment by itself.
+    is just as strong and, as in the paper, unrelated to the measured ones. ``inf`` when a confounder that strong would
+    settle the treatment by itself.
     """
     blocks = [column.reshape(len(outcome), -1) for column in (*confounders.values(), treatment, outcome)]
     table = np.hstack(blocks)
