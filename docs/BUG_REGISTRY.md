@@ -6370,6 +6370,21 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
 
+## BUG-705: The live server ran new images with an old compose file, again
+- **Status:** fixed
+- **Found by:** comparing the server's containers with the repository after a deployment, 2026-12-24. `deploy/aws-free-tier/redeploy.sh`.
+- **Severity:** high (settings that a fix needs never arrive, and every sign says that it is live)
+- **Root cause:** the script looked for "the newest" twice, once for the images and once for the deploy files. For the files it ran `git fetch origin` and checked out `origin/main`. The server's clone was made from a feature branch, so it only ever fetched that branch, and its `origin/main` never moved. The script said "Redeployed" and `/health` showed the new build. The same happened in August for another reason (BUG-015).
+- **Failure scenario:** a fix changes `docker-compose.yml` and code. The server gets the code without the setting it needs.
+- **Fix:** the images decide. Each carries the commit it was built from (`AURA_GIT_SHA`), and the script checks out that commit by its id, whatever branch the clone follows. Images that do not name their commit change nothing. The script no longer takes a branch or tag: that only ever chose the files. Tests `aurabackend/tests/test_redeploy_bug705.py` run the whole script against a small repository.
+
+## BUG-711: A bad deployment cannot be rolled back
+- **Status:** fixed
+- **Found by:** reading the rollback guide while fixing BUG-705, 2026-12-24. `.github/workflows/cd.yml`, `deploy/aws-free-tier/README.md`.
+- **Severity:** high
+- **Root cause:** a build of `main` was only published as `latest`, so nothing could name the build before it. The guide named a release tag instead, with a `v` that the images' tags do not have. The last release is from August and does not run on the ARM server. A rollback by hand would also have lasted 15 minutes at most: cron's next run put the newest files back.
+- **Failure scenario:** a merge breaks the live site. The only way back is another merge: about 35 minutes for its tests and images.
+- **Fix:** each build of `main` keeps its images under the id of its commit too. `AURA_TAG=<commit id>` in the server's `.env` brings back that build with its deploy files, and cron leaves it there until `AURA_TAG=latest` is back.
 ## BUG-707: Finished audits were never recorded in the tamper-evident log
 - **Status:** fixed
 - **Found by:** reading the live site's log after a deployment, 2026-12-24. `aurabackend/counterfactual_service/engine.py`.
