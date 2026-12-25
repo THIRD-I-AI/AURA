@@ -519,6 +519,9 @@ async def init_database() -> None:
     global _schema_initialized
     engine = get_engine()
     async with engine.begin() as conn:
+        if engine.dialect.name == "sqlite":
+            # Without the write lock, two requests that come first together both find no tables, and one fails (BUG-726).
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
         await conn.run_sync(Base.metadata.create_all)
     _schema_initialized = True
     logger.info("api_gateway persistence ready (url=%s)", database_url())

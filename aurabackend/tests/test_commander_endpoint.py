@@ -5,7 +5,6 @@ the test exercises the flag gate, the worker-thread -> asyncio.Queue bridge,
 and the SSE framing without a network or a real model."""
 from __future__ import annotations
 
-import importlib
 import os
 import sys
 
@@ -16,11 +15,10 @@ from fastapi.testclient import TestClient
 
 
 def _app(monkeypatch, enabled: bool):
-    monkeypatch.setenv("AURA_COMMANDER_ENABLED", "true" if enabled else "false")
-    import shared.config as cfg
-    importlib.reload(cfg)
     import api_gateway.routers.chat as chat
-    importlib.reload(chat)
+    # Switched on the one settings object that every module holds. Reloading shared.config made a second one, and the
+    # settings that later tests switched on it never reached the code they test (BUG-730).
+    monkeypatch.setattr(chat.settings, "commander_enabled", enabled)
     app = FastAPI()
     app.include_router(chat.router)
     return app, chat

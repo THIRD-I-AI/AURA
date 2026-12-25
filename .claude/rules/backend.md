@@ -18,7 +18,9 @@ paths:
 - **Do not drive the ASGI lifespan in tests.** `TestClient` inside a `with` block
   starts it, and the lifespan leaves non-daemon `aiosqlite` threads that block
   `threading._shutdown` — pytest then finishes its tests and hangs forever on
-  exit.
+  exit. A bare `FastAPI()` with one router has no lifespan, and a test with two
+  WebSockets needs the `with`: outside it each socket gets an event loop of its own,
+  and one can wait forever for the other (BUG-732).
 
 ## Async safety
 

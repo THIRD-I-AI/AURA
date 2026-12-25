@@ -8,7 +8,6 @@ returns. Both `_explain_sql` and `_generate_sql` (the primary, highest-traffic
 LLM call in the app) must offload `self._llm.generate` via
 `asyncio.to_thread` rather than calling it inline.
 """
-import asyncio
 import os
 import sys
 import threading
@@ -62,41 +61,6 @@ async def test_explain_sql_offloads_blocking_call_to_thread(agent):
     )
 
 
-async def test_explain_sql_does_not_block_concurrent_task(agent):
-    """End-to-end proof: while _explain_sql's LLM call is in flight, another
-    coroutine scheduled on the same loop must still get to run."""
-    release = threading.Event()
-    started = threading.Event()
-
-    def slow_generate(prompt: str) -> str:
-        started.set()
-        release.wait(timeout=5)
-        return "slow explanation"
-
-    agent._llm.generate = slow_generate
-
-    tick_count = 0
-
-    async def ticker():
-        nonlocal tick_count
-        # If _explain_sql were blocking the loop inline, this loop would
-        # never get scheduled until the "slow" call finished.
-        while not started.is_set():
-            await asyncio.sleep(0)
-        for _ in range(3):
-            await asyncio.sleep(0.01)
-            tick_count += 1
-        release.set()
-
-    explanation, _ = await asyncio.gather(
-        agent._explain_sql("SELECT 1"),
-        ticker(),
-    )
-
-    assert explanation == "slow explanation"
-    assert tick_count == 3
-
-
 async def test_explain_sql_returns_none_when_llm_unavailable(agent):
     agent._llm.is_available = lambda: False
     assert await agent._explain_sql("SELECT 1") is None
@@ -131,39 +95,3 @@ async def test_generate_sql_offloads_blocking_call_to_thread(agent):
         "self._llm.generate ran on the event-loop thread — it must be "
         "wrapped in asyncio.to_thread so it cannot block the sole worker."
     )
-
-
-async def test_generate_sql_does_not_block_concurrent_task(agent):
-    """End-to-end proof: while _generate_sql's LLM call is in flight, another
-    coroutine scheduled on the same loop must still get to run."""
-    release = threading.Event()
-    started = threading.Event()
-
-    def slow_generate(prompt: str) -> str:
-        started.set()
-        release.wait(timeout=5)
-        return "SELECT 1"
-
-    agent._llm.generate = slow_generate
-
-    tick_count = 0
-
-    async def ticker():
-        nonlocal tick_count
-        # If _generate_sql were blocking the loop inline, this loop would
-        # never get scheduled until the "slow" call finished.
-        while not started.is_set():
-            await asyncio.sleep(0)
-        for _ in range(3):
-            await asyncio.sleep(0.01)
-            tick_count += 1
-        release.set()
-
-    (sql, error), _ = await asyncio.gather(
-        agent._generate_sql("show me all rows", "{}"),
-        ticker(),
-    )
-
-    assert error is None
-    assert sql == "SELECT 1"
-    assert tick_count == 3

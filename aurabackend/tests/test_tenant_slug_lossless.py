@@ -7,7 +7,7 @@ import pytest
 from shared.storage.base import tenant_slug
 
 
-@pytest.mark.parametrize("tid", ["default", "orgA", "tenant_1", "acme-corp", str(uuid.uuid4())])
+@pytest.mark.parametrize("tid", ["default", "orgA", "tenant_1", "acme-corp", "3f2b8c1e-5d47-4a90-9b6e-0c1d2e3f4a5b"])
 def test_already_safe_ids_keep_their_exact_old_name(tid):
     assert tenant_slug(tid) == tid
 

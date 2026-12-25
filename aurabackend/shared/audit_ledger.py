@@ -148,6 +148,9 @@ async def init_database() -> None:
     global _schema_initialized
     engine = get_engine()
     async with engine.begin() as conn:
+        if engine.dialect.name == "sqlite":
+            # The gateway and UASR write to one file: the first to come creates the table, the other waits (BUG-726).
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
         await conn.run_sync(Base.metadata.create_all)
     _schema_initialized = True
 

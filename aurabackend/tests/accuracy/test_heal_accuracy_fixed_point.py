@@ -47,6 +47,8 @@ from .harness import (
     metrics,
     register,
     run_isolated,
+    run_parts,
+    seeds_in_parts,
 )
 
 pytestmark = pytest.mark.heal_accuracy
@@ -56,27 +58,28 @@ PRECISION_GATE = 0.999
 PROPOSAL_FLOOR = 0.2  # of fixed_point trials that get the unit proposal: measured about 0.3; without the proof, 0
 
 
-async def _run():
+async def _run(part):
+    fault, seeds = part
     results, facts = [], {}
-    for fault in FIXED_POINT_FAULTS:
-        for seed in range(TRIALS):
-            try:
-                trial = build_trial(fault, seed)
-            except NotApplicable:
-                continue
-            out, _ = await heal_run(trial)
-            results.append(classify(trial, out))
-            facts[(fault, seed)] = {
-                "proposed": any(p.get("type") == "rescale" for p in out.get("proposed_repairs") or []),
-                "unproven_applied": any((r.get("proof") or {}).get("rate_not_excluded") for r in out.get("repairs") or []),
-                "rows": len(out.get("rows") or []),
-            }
+    for seed in seeds:
+        try:
+            trial = build_trial(fault, seed)
+        except NotApplicable:
+            continue
+        out, _ = await heal_run(trial)
+        results.append(classify(trial, out))
+        facts[(fault, seed)] = {
+            "proposed": any(p.get("type") == "rescale" for p in out.get("proposed_repairs") or []),
+            "unproven_applied": any((r.get("proof") or {}).get("rate_not_excluded") for r in out.get("repairs") or []),
+            "rows": len(out.get("rows") or []),
+        }
     return results, facts
 
 
 @pytest.fixture(scope="module")
 def lane():
-    (results, facts), elapsed = run_isolated(_run)
+    parts, elapsed = run_parts(_run, [(fault, seeds) for fault in FIXED_POINT_FAULTS for seeds in seeds_in_parts(TRIALS)])
+    results, facts = [r for part, _ in parts for r in part], {key: v for _, part in parts for key, v in part.items()}
     lines = [f"{f:<18}{m.trials:>7} trials  correct {m.correct:>4}  held {m.quarantined:>4}  wrong {m.wrong:>3}  "
              f"precision {m.precision:.4f}  recall {m.recall:.3f}" for f, m in sorted(by_fault(results).items())]
     for fault in FIXED_POINT_FAULTS:
