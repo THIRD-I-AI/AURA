@@ -46,7 +46,8 @@ from .harness import (
     metrics,
     report,
     report_path,
-    run_isolated,
+    run_parts,
+    seeds_in_parts,
     table,
 )
 
@@ -57,21 +58,23 @@ CLEAN_TRIALS = 2 * TRIALS
 PRECISION_GATE = 0.999
 
 
-async def _run_all():
+async def _run(part):
+    """One part of the lane: a fault type, or None for clean batches, and its seeds."""
+    fault, seeds = part
     faults, clean = [], []
-    for fault in FAULT_TYPES:
-        for seed in range(TRIALS):
-            try:
-                trial = build_trial(fault, seed)
-            except NotApplicable:
-                continue
-            out, pages = await heal_run(trial)
-            faults.append(classify(trial, out))
-            clean += pages
-    for seed in range(CLEAN_TRIALS):
-        trial = build_clean(seed)
-        out, _ = await heal_run(trial)
-        clean.append(classify_clean(trial, out))
+    for seed in seeds:
+        if fault is None:
+            trial = build_clean(seed)
+            out, _ = await heal_run(trial)
+            clean.append(classify_clean(trial, out))
+            continue
+        try:
+            trial = build_trial(fault, seed)
+        except NotApplicable:
+            continue
+        out, pages = await heal_run(trial)
+        faults.append(classify(trial, out))
+        clean += pages
     return faults, clean
 
 
@@ -79,7 +82,9 @@ async def _run_all():
 def bench():
     """Every trial, once per module, on an isolated SQLite file and with no LLM
     (``run_isolated``)."""
-    (faults, clean), elapsed = run_isolated(_run_all)
+    parts, elapsed = run_parts(_run, [(fault, seeds) for fault in FAULT_TYPES for seeds in seeds_in_parts(TRIALS)]
+                               + [(None, seeds) for seeds in seeds_in_parts(CLEAN_TRIALS)])
+    faults, clean = [r for f, _ in parts for r in f], [r for _, c in parts for r in c]
     print(f"\nADR-002 heal accuracy, {TRIALS} trials per fault type, {elapsed:.0f}s\n"
           + table(faults, clean) + "\n(a) failures:\n" + (failing_applied(faults) or "none")
           + "\nevery WRONG trial:\n" + (failing_classes(faults + clean) or "no failing case"))

@@ -6536,3 +6536,49 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a feed changes its currency while an approval holds. No screen lists the approval, and none can end it. A run whose data AURA changed says only that it succeeded; one with an alert shows the number of alerts, not what they say; one held because somebody rejected the repair does not say so. The cockpit called the queue empty before it had read it, and when it could not.
 - **Fix:** the Healing Queue lists the decided proposals, each with "End approval" or "Approve". The result of a run says what AURA did to the data, on whose approval and until when, with the same button; it shows the text of each alert, and whose decision keeps rows held. Ending takes two clicks, like every decision. The cockpit says that it is loading, or that the queue could not be read.
 - **Tests:** `HealingQueuePanel.test.tsx`, `HealingQueueApprovals.test.tsx`, `PipelinesPanel.test.tsx`, `Workbench.test.tsx`. Tried in a browser against a real gateway and UASR: a load held, approved in the queue, the next one repaired, the approval ended, the next one held again.
+
+## BUG-686: The backend's test jobs run into their time limits
+- **Status:** fixed
+- **Found by:** the durations of the CI runs, 2026-12-24. The next day the limit ended "Backend Tests (Python 3.12)" of PR #874 at 92 %, with no test failed. `.github/workflows/ci.yml`, `aurabackend/tests/conftest.py`.
+- **Severity:** medium (a required check that the limit ends blocks the merge, and a slow runner is enough)
+- **Root cause:** each job ran its tests in one process, on a machine with four processors. Backend Tests took up to 35 minutes (limit 35), Causal Tests up to 28 (30) and Heal Accuracy up to 19 (20), and every pull request adds tests. Several processes would have disturbed each other: they shared the gateway's test database in the temporary folder, `data/audit_ledger.db`, `data/metadata.db` and the folder of the signing keys.
+- **Failure scenario:** as on PR #874: nothing is wrong, and the required check is "cancelled" after 35 minutes.
+- **Fix:** four processes a job. Each test process keeps its databases and keys in a folder of its own and removes it at the end. The accuracy benchmark deals its seeded trials over the processes; its report is the same as from one. The backend job no longer stops at the first failure, so one run shows them all, and it lists what it skipped and why.
+- **Tests:** the suite itself, run in four processes in a fresh checkout. `test_per_source_cap_prevents_starvation_across_nodes` measured time, and failed beside other processes; it now waits for the events themselves.
+
+## BUG-712: Tests in seven files run in no CI job
+- **Status:** fixed
+- **Found by:** a comparison of the causal job's list with the test files that need the causal packages, 2026-12-24. `.github/workflows/ci.yml`.
+- **Severity:** medium (what they guard could break without a sign; two of them guard access to audit files and the withdrawal of a signing key, BUG-208 and BUG-209)
+- **Root cause:** Causal Tests is the only job that runs the suite with dowhy and econml installed, and it ran a list of files kept by hand. A test that needs them and is not on the list is skipped everywhere, and a skipped test is green. BUG-303 was the same gap; its fix was a comment that asks to keep the list complete.
+- **Failure scenario:** a change to `counterfactual_service` lets one customer open another one's audit file. `test_artifact_tenant_scope.py` fails on a developer's machine only.
+- **Fix:** the job looks for its files itself: the audit engine's own tests, and every file that names dowhy, econml or sklearn. That is 46 files instead of 32.
+- **Tests:** the seven files pass: `test_artifact_tenant_scope.py`, `test_audit_round_7_cf_signing.py`, `test_audit_round_7_cf_stats.py`, `test_audit_round_11_counterfactual.py`, `test_engine_rng_concurrent_jobs.py`, `test_key_revocation_fail_closed.py`, `test_no_process_pool_fanout.py`.
+
+## BUG-726: Of the first requests on a new SQLite database, all but one can fail
+- **Status:** fixed
+- **Found by:** `test_lineage_route_executes`, which failed in a run of the whole suite, 2026-12-25. `init_database` in `aurabackend/api_gateway/persistence.py` and `aurabackend/shared/audit_ledger.py`.
+- **Severity:** low (the gateway creates its tables when it starts, and a write to the audit ledger is tried three times)
+- **Root cause:** SQLAlchemy asks which tables exist and then creates the missing ones. Nothing keeps a second request out in between: both find none, and the second gets "table audit_ledger already exists".
+- **Failure scenario:** UASR runs on an empty volume, and two loads arrive at once. One entry of the audit ledger is written at the second try, with a warning in the log. Code that uses the gateway's database without the gateway's start, like tests and scripts, has no second try.
+- **Fix:** the transaction takes SQLite's write lock before it looks (`BEGIN IMMEDIATE`). The second request waits and finds the tables, also when it comes from another process.
+- **Limits:** on PostgreSQL nothing changes; there the migrations create the tables before the services start.
+- **Tests:** `aurabackend/tests/test_first_requests_bug726.py`: eight requests at once on a new file, for both databases.
+
+## BUG-729: Nine tests that say "does not block the event loop" pass when it is blocked
+- **Status:** fixed
+- **Found by:** a test run in which everything that is handed to a thread ran on the event loop instead, 2026-12-25.
+- **Severity:** low (tests only: the code that they watch was right)
+- **Root cause:** they ran a second task beside the call and counted its ticks, or compared the total time or the longest pause between two ticks with a bound. `asyncio.gather` waits for the second task in any case, so the count is always complete; a blocked loop delays the first tick, not the pauses after it; and the bounds on the total time were above what the two take one after the other. BUG-163 had raised one of these bounds and called the count the real proof.
+- **Failure scenario:** a change calls the AI provider directly from an async function again. Every other request waits for it, and these tests stay green.
+- **Fix:** the tests of the analysis, transform and research agents check on which thread the provider was called, and so does the intent agent's, which could fail but went by the clock. Six tests are gone: beside each stands one that checks the thread or the hand-over.
+- **Tests:** `test_analysis_agent.py`, `test_transform_agent.py`, `test_dar_research_agent.py`, `test_intent_agent.py`. In the same run on the event loop all four now fail.
+
+## BUG-730: Tests that reload the settings switch off what later tests switch on
+- **Status:** fixed
+- **Found by:** three tests of `test_collab.py`, which failed in a run of the suite in four processes, 2026-12-25. `aurabackend/tests/test_commander_endpoint.py`.
+- **Severity:** low (tests only; which tests fail depends on the order of the files)
+- **Root cause:** `test_commander_endpoint.py` reloaded `shared.config` to switch the commander on. That makes a second settings object: modules loaded before keep the first one, and later tests change the second.
+- **Failure scenario:** the two files run in one process, this one first. "A connection without a token is refused" then switches sign-in on where the code under test does not look, and the connection is accepted. In the order of their names the two never met.
+- **Fix:** the tests set the flag on the settings object that the router holds, and reload nothing. No other test reloads that module.
+- **Tests:** `test_commander_endpoint.py` followed by `test_collab.py`: 3 failed before, all pass now.

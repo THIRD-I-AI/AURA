@@ -105,16 +105,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c constraints.txt
-          pip install pytest pytest-asyncio pytest-cov
+          pip install pytest pytest-asyncio pytest-cov pytest-xdist
 
       - name: Run tests with coverage
         if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
+        # One process took up to the job's 35 minutes (BUG-686). Four share the test files now, each with databases
+        # of its own (tests/conftest.py), and the run shows every failure, not only the first.
         run: |
           python -m pytest tests/ tests_contract/ \
+            -n 4 --dist loadfile \
             --tb=short \
-            -q \
+            -q -rs \
+            --durations=15 \
             --ignore=tests/test_operability.py \
-            -x \
             --cov=. \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \
@@ -207,22 +210,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c constraints.txt
           pip install -r requirements-causal.txt -c constraints.txt
-          pip install pytest pytest-asyncio pytest-cov
+          pip install pytest pytest-asyncio pytest-cov pytest-xdist
 
       - name: Run tests with coverage
+        # This job alone installs the causal packages, so a test file that needs them and does not run here is skipped
+        # in all of CI (BUG-303, BUG-712): every file that names one runs. One thread each for the numeric libraries,
+        # because four processes share the machine.
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
         run: |
-          # BUG-303: every file gated on dowhy/econml must be listed here -- this is the
-          # only lane that installs them, so anything left out is skipped in all of CI.
-          python -m pytest tests/test_counterfactual_*.py tests/test_uasr_canary_causal_estimator.py \
-            tests/test_audit_encode.py tests/test_audit_endpoint.py tests/test_critic_timeout.py \
-            tests/test_demo_endpoints.py tests/test_demo_scenarios.py tests/test_iv_estimator.py \
-            tests/test_instrument_not_adjusted.py tests/test_audit_round_10_causal.py \
-            tests/test_public_page_examples.py \
+          python -m pytest $( (ls tests/test_counterfactual_*.py; grep -lE 'dowhy|econml|sklearn' tests/test_*.py) | sort -u ) \
+            -n 4 --dist loadfile -m "not slow" \
             --tb=short \
-            -q \
+            -q -rs \
+            --durations=15 \
             --cov=counterfactual_service \
             --cov-report=term-missing \
             --cov-fail-under=60
+
+      - name: Tests that measure time, alone on the machine
+        run: python -m pytest $(grep -l 'pytest.mark.slow' tests/test_*.py) -m slow --tb=short -q
 
   # ── Streaming tests ──────────────────────────────────────────────────────
   streaming-test:
@@ -556,6 +564,9 @@ jobs:
       - name: Run the full heal accuracy benchmark
         env:
           AURA_HEAL_BENCH_TRIALS: "500"
+          AURA_HEAL_BENCH_PROCESSES: "4"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
           AURA_HEAL_BENCH_REPORT: heal_accuracy_report.json
         run: python -m pytest tests/accuracy -m heal_accuracy -v -s --tb=short -p no:logging
 
@@ -620,6 +631,9 @@ jobs:
       - name: Real datasets (50 trials per dataset and fault type)
         env:
           AURA_HEAL_BENCH_REAL_TRIALS: "50"
+          AURA_HEAL_BENCH_PROCESSES: "4"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
           AURA_HEAL_BENCH_REPORT: heal_realism_report.json
         run: python -m pytest tests/accuracy/test_heal_accuracy_real.py -m heal_realism -v -s --tb=short -p no:logging
 
@@ -627,6 +641,9 @@ jobs:
         if: always()
         env:
           AURA_HEAL_BENCH_STEADY_TRIALS: "500"
+          AURA_HEAL_BENCH_PROCESSES: "4"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
           AURA_HEAL_BENCH_REPORT: heal_realism_report.json
         run: python -m pytest tests/accuracy/test_heal_accuracy_steady.py -m heal_realism -v -s --tb=short -p no:logging
 

@@ -47,6 +47,8 @@ from .harness import (
     report,
     report_path,
     run_isolated,
+    run_parts,
+    seeds_in_parts,
     table,
 )
 from .realdata import REAL_SOURCES
@@ -59,23 +61,24 @@ CLEAN_TRIALS = 2 * TRIALS
 PRECISION_GATE = 0.999
 
 
-async def _run_all():
+async def _run(part):
+    """One part of the lane: a dataset, a fault type, or None for clean batches, and its seeds."""
+    source, fault, seeds = part
     faults, clean, skipped = [], [], []
-    for source in REAL_SOURCES:
-        for fault in FAULT_TYPES:
-            for seed in range(TRIALS):
-                try:
-                    trial = build_trial(fault, seed, source)
-                except NotApplicable:
-                    skipped.append((source, fault))
-                    continue
-                out, pages = await heal_run(trial)
-                faults.append(classify(trial, out))
-                clean += pages
-        for seed in range(CLEAN_TRIALS):
+    for seed in seeds:
+        if fault is None:
             trial = build_clean(seed, source)
             out, _ = await heal_run(trial)
             clean.append(classify_clean(trial, out))
+            continue
+        try:
+            trial = build_trial(fault, seed, source)
+        except NotApplicable:
+            skipped.append((source, fault))
+            continue
+        out, pages = await heal_run(trial)
+        faults.append(classify(trial, out))
+        clean += pages
     return faults, clean, skipped
 
 
@@ -88,7 +91,10 @@ def _not_applicable(skipped) -> str:
 
 @pytest.fixture(scope="module")
 def real_bench():
-    (faults, clean, skipped), elapsed = run_isolated(_run_all)
+    parts, elapsed = run_parts(_run, [
+        (source, fault, seeds) for source in REAL_SOURCES for fault in (*FAULT_TYPES, None)
+        for seeds in seeds_in_parts(CLEAN_TRIALS if fault is None else TRIALS)])
+    faults, clean, skipped = ([r for part in parts for r in part[k]] for k in range(3))
     print(f"\nADR-002 heal accuracy on REAL data, {TRIALS} trials per (dataset, fault type), "
           f"{len(REAL_SOURCES)} datasets, {elapsed:.0f}s\n"
           + table(faults, clean) + "\n"
