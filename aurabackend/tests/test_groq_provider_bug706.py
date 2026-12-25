@@ -28,13 +28,14 @@ class _Handler(BaseHTTPRequestHandler):
         asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, asked["model"]))
         if asked["model"] != OFFERED:
-            return self._answer(404, {"error": {"message": f"The model `{asked['model']}` does not exist or you do "
-                                                           "not have access to it.", "code": "model_not_found"}})
-        if len(self.server.requests) <= self.server.busy:
-            return self._answer(429, {"error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}},
-                                {"retry-after": str(self.server.retry_after)})
-        self._answer(200, {"id": "1", "object": "chat.completion", "created": 1, "model": OFFERED, "choices": [
-            {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": self.server.content}}]})
+            self._answer(404, {"error": {"message": f"The model `{asked['model']}` does not exist or you do "
+                                                    "not have access to it.", "code": "model_not_found"}})
+        elif len(self.server.requests) <= self.server.busy:
+            self._answer(429, {"error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}},
+                         {"retry-after": str(self.server.retry_after)})
+        else:
+            self._answer(200, {"id": "1", "object": "chat.completion", "created": 1, "model": OFFERED, "choices": [
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": self.server.content}}]})
 
     def _answer(self, status, body, headers=None):
         data = json.dumps(body).encode()
