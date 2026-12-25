@@ -5,7 +5,6 @@ exchange rate near it. A person has answered that, so the test is waived for the
 proof (range, moments, histogram, neighbours, exact restore) is not."""
 from __future__ import annotations
 
-import logging
 import random
 
 import pytest
@@ -14,8 +13,6 @@ from uasr.actuator_agent import prove_scale
 from uasr.drift_detector import DriftDetector
 from uasr.models import BatchPayload
 from uasr.recovery_loop import _decided_factors
-
-logging.disable(logging.CRITICAL)
 
 
 def _dist(seed: int = 5):
