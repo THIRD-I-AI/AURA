@@ -8,6 +8,7 @@ base lane."""
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import uuid
 
 import pytest
@@ -103,6 +104,50 @@ async def test_concurrent_appends_stay_gap_free_and_ordered(ledger_db):
     seqs = [r.seq for r in hist]
     assert seqs == list(range(1, n + 1))               # gap-free, ordered, no dup seq
     assert (await L.verify_chain("orgA"))["ok"]
+
+
+@pytest.mark.asyncio
+async def test_once_returns_the_record_that_is_there_and_adds_only_what_is_not(ledger_db):
+    first = await L.append_audit(**_fields(), once=True)
+    assert await L.append_audit(**_fields(), once=True) == first
+    for other in ({"cert_hash": "c" * 64}, {"subject_id": "model-2"}, {"kind": "human_review"}, {"tenant_id": "orgB"}):
+        added = await L.append_audit(**_fields(**other), once=True)
+        assert added.record_hash != first.record_hash
+    assert (await L.append_audit(**_fields())).seq == 5  # a caller that does not ask for it still adds a second one
+    assert (await L.verify_chain("orgA"))["ok"]
+
+
+@pytest.mark.asyncio
+async def test_once_holds_between_instances_that_do_not_share_a_lock(ledger_db, monkeypatch):
+    monkeypatch.setattr(L, "_lock_for", lambda tenant_id: asyncio.Lock())
+    records = await asyncio.gather(*[L.append_audit(**_fields(), once=True) for _ in range(6)])
+    assert len({r.record_hash for r in records}) == 1
+    assert (await L.verify_chain("orgA"))["count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads", [1, 2], ids=["between the two reads", "between the reads and the insert"])
+async def test_once_finds_a_record_another_instance_writes_at_the_worst_moment(ledger_db, monkeypatch, reads):
+    execute, done = L.AsyncSession.execute, []
+
+    async def execute_then_lose_the_race(self, *args, **kwargs):
+        result = await execute(self, *args, **kwargs)
+        done.append(1)
+        if len(done) == reads:
+            row = {**_fields(), "payload_json": "{}", "seq": 1, "prev_hash": "", "record_hash": "d" * 64, "ts": "now"}
+            del row["payload"]
+            with sqlite3.connect(ledger_db) as other:
+                other.execute(f"INSERT INTO audit_ledger ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                              list(row.values()))
+            other.close()
+        return result
+
+    monkeypatch.setattr(L.AsyncSession, "execute", execute_then_lose_the_race)
+    assert (await L.append_audit(**_fields(), once=True)).record_hash == "d" * 64
+    monkeypatch.undo()
+    with sqlite3.connect(ledger_db) as db:
+        assert db.execute("SELECT count(*) FROM audit_ledger").fetchone() == (1,)
+    db.close()
 
 
 @pytest.mark.asyncio

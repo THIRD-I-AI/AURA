@@ -81,7 +81,8 @@ refuses to start that way.
   no longer matches.
 - Not in the trail: health checks, requests refused by the rate limit, and calls to an AI model that failed.
 - **A full disk stops the trail, not AURA.** The next line that can be written says how many are missing.
-- A decision in the Healing Queue is stored with the person's name, but is neither signed nor in the ledger.
+- A decision in the Healing Queue is stored with the person's name, but is neither signed nor in the ledger. A decision
+  on a proposed change of unit goes into the ledger, and an approval counts only once it is there.
 
 ## Signatures
 
@@ -196,8 +197,9 @@ With `ENVIRONMENT=production` the services refuse to start until rows 2 to 5 are
 **What does it need?** The live site runs on a server with 2 GB of memory and 20 GB of disk. Nobody has measured how
 many users or how much data that carries, so test with your own.
 
-**Is it safe to let it repair data?** It changes a value only when the batch itself proves the repair, and holds the
-rest. The README has the rules and how often it is right:
+**Is it safe to let it repair data?** It changes a value only when the batch itself proves the repair, or when
+somebody in your organisation approved exactly that repair for that source. It holds the rest. The README has the
+rules and how often it is right:
 [Self-healing](README.md#self-healing-what-is-and-is-not-automatic).
 
 **How do I report a security problem?** With

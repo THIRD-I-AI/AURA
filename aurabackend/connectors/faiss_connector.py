@@ -47,6 +47,7 @@ backend's transient failure breaking the whole DAG.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
@@ -96,7 +97,7 @@ class FAISSConnector(BaseConnector):
         self._index_path = self.config.connection_string or None
         # Build / load the index
         try:
-            await self._build_or_load_index()
+            await asyncio.to_thread(self._build_or_load_index)
             self._is_connected = True
             self.metadata.connected = True
             return True
@@ -104,7 +105,7 @@ class FAISSConnector(BaseConnector):
             logger.warning("FAISSConnector connect failed: %s", exc)
             return False
 
-    async def _build_or_load_index(self) -> None:
+    def _build_or_load_index(self) -> None:
         """Build a fresh empty index OR load from ``self._index_path``."""
         import faiss  # type: ignore[import-untyped]
         import pandas as pd
@@ -150,7 +151,7 @@ class FAISSConnector(BaseConnector):
         """Persist the index (if a path is configured) and clear state."""
         if self._index is not None and self._index_path:
             try:
-                await self._persist()
+                await asyncio.to_thread(self._persist)
             except Exception as exc:
                 logger.warning("FAISSConnector persist on disconnect failed: %s", exc)
         self._index = None
@@ -159,7 +160,7 @@ class FAISSConnector(BaseConnector):
         self.metadata.connected = False
         return True
 
-    async def _persist(self) -> None:
+    def _persist(self) -> None:
         """Write the index + metadata to disk at ``self._index_path``."""
         import faiss
 
@@ -338,7 +339,7 @@ class FAISSConnector(BaseConnector):
         # write durability without a separate flush call.
         if self._index_path:
             try:
-                await self._persist()
+                await asyncio.to_thread(self._persist)
             except Exception as exc:
                 logger.warning(
                     "FAISSConnector persist after add_vectors failed: %s", exc,

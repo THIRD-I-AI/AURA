@@ -23,19 +23,22 @@ import time
 import types
 import uuid
 from collections import Counter
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
 from agents.base import AgentContext
 
 from .actuator_agent import (
+    _RATE_MEAN_Z,
     SynthesisActuatorAgent,
     canonical_type,
     cast_losslessly,
+    digits_lost,
     in_baseline_range,
     location_shift,
     prove_cast_values,
     prove_renames,
     prove_scale,
+    reads_better_as_sent,
     restore_scaled,
 )
 from .drift_detector import _NO_DISTRIBUTION, _SIG_P, DriftDetector, _end_rows_p
@@ -54,6 +57,7 @@ from .models import (
     StandingRepairs,
     set_transformed_rows,
 )
+from .number_text import decimal_places, may_be_single, why_not_cast
 from .reflector_agent import DiagnosticReflectorAgent
 from .repair_canary import Signature, repair_signature
 
@@ -80,10 +84,28 @@ def _short(value: Any, limit: int = 80) -> str:
     return text if len(text) <= limit else text[:limit] + "..."
 
 
-def _fractional(value: Any) -> bool:
-    """A finite number, as a number or as its text, with a non-zero fraction."""
+def _finer(value: Any, decimals: int) -> bool:
+    """A number, as a number or as its text, with a fraction of more decimal places than ``decimals``."""
     ok, out = cast_losslessly(value, "float")
-    return bool(ok and out is not None and math.isfinite(out) and not float(out).is_integer())
+    return bool(ok and out is not None and not float(out).is_integer() and DriftDetector._decimal_places(out) > decimals)
+
+
+def _changed_on_the_way(arrived: List[Any], places: Optional[int], used: Optional[int]) -> Optional[str]:
+    """What shows that the numbers of a column whose type changed are no longer its own values, or None.
+
+    ``places``: the decimal places the column has room for ("48.00" has two), ``used``: those its values needed so far
+    (none, if all were whole). None if unknown.
+    """
+    finer = [v for v in arrived if places is not None and _finer(v, places)]
+    if finer:
+        return (f"{len(finer)} value(s) carry {'more digits' if places else 'a fraction'} (e.g. {_short(finer[0])}) "
+                f"where the column records {f'{places} decimal place(s)' if places else 'whole numbers'}, "
+                "so its values changed, not only their type")
+    floats = [v for v in arrived if isinstance(v, float) and math.isfinite(v)]
+    if may_be_single(floats, used):
+        return (f"every value fits a 32-bit float, which rounds numbers of this size (e.g. "
+                f"{_short(max(floats, key=abs))}), so digits may be missing")
+    return None
 
 
 def _precision(decimals: Optional[int]) -> str:
@@ -104,6 +126,39 @@ def _alert(drift_type: str, vector: Dict[str, Any]) -> Dict[str, Any]:
         "severity": getattr(severity, "value", severity),
         "affected_columns": list(vector.get("affected_columns") or []),
         "details": vector.get("details", ""),
+    }
+
+
+def _decided_factors(
+    approved: Mapping[Signature, Dict[str, Any]], lapsed: Iterable[Signature], column: str, baseline: Optional[str],
+) -> Tuple[Set[str], Set[str]]:
+    """The unit factors of ``column`` a person's approval covers, and those whose approval has ended.
+
+    An approval counts only against the baseline it was given for: against another one the same factor can restore
+    another currency. It is compared here, with the baseline this proof uses, because whoever read the approvals may
+    have read them before the baseline was replaced (another request, or another instance)."""
+    mine = {param: approval["baseline"] for (kind, col, param), approval in approved.items()
+            if kind == "rescale" and col == column}
+    ended = {param for kind, col, param in lapsed if kind == "rescale" and col == column}
+    in_force = {param for param, given_for in mine.items() if given_for == baseline}
+    return in_force, ended | (mine.keys() - in_force)
+
+
+MEAN_SHIFT_ALERT = "approval_mean_shift"
+
+
+def _mean_shift(shifted: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The warning on a batch whose repair rests on an approval alone. The approval waived the one test that tells a unit
+    change from a rate near the factor, and this batch is where that test would have refused: a feed that has moved to
+    a conversion rate looks exactly like this. The person answered the question, so the repair is applied (it says
+    nothing of that: ``/uasr/ingest`` gives the same verdict and changes no row)."""
+    return {
+        "severity": "medium", "affected_columns": list(shifted),
+        "details": "; ".join(
+            f"the repair of column '{col}' rests on the approval of {proof['approval']['decided_by']}: the batch's mean is "
+            f"{proof['mean_z']:.1f} standard errors from the baseline's" for col, proof in shifted.items()) + (
+            f". Without an approval more than {_RATE_MEAN_Z:g} is refused, because a conversion rate does this too: "
+            "revoke the approval if the feed is no longer in plain units of the same currency"),
     }
 
 
@@ -477,6 +532,9 @@ class RecoveryLoop:
     async def prove_repairs(
         self, drift_result: DriftDetectionResult, batch: BatchPayload,
         blocked: FrozenSet[Signature] = frozenset(),
+        approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
+        lapsed: FrozenSet[Signature] = frozenset(),
+        declined: FrozenSet[Signature] = frozenset(),
     ) -> ProvenHealPlan:
         """Repair what the data proves, quarantine the rest, change nothing else.
 
@@ -494,10 +552,18 @@ class RecoveryLoop:
         is not applied, and the batch is quarantined with that reason. The plan's
         ``canary_evidence`` says, per stage, what the batch showed, so the canary can
         tell a repair that failed on its own column from drift elsewhere.
+
+        ``approved`` maps the repairs a person approved for this source (``repair_proposals``) to who approved
+        them and when. It authorizes, it does not apply: a unit change no batch can prove (BUG-622) is
+        applied only when its signature is here, the approval was given for the baseline the batch is measured
+        against (``approval["baseline"]``), and the batch still proves it. ``lapsed`` holds the repairs whose approval
+        ended: they are proposed again, never applied. ``declined`` holds those a person rejected or revoked: none of
+        them is applied, not even to a batch whose own digits prove it.
         """
         # detect() can block on Redis under the fleet state backend, and the rules
         # are a few passes over every row: keep both off the event loop.
-        return await asyncio.to_thread(self._prove_repairs, drift_result, batch, blocked)
+        return await asyncio.to_thread(
+            self._prove_repairs, drift_result, batch, blocked, approved or {}, lapsed, declined)
 
     @staticmethod
     def _findings(drift: DriftDetectionResult) -> Dict[str, Dict[str, Any]]:
@@ -831,7 +897,7 @@ class RecoveryLoop:
         numeric = DriftDetector._baseline_edges(dist.histogram or {}) is not None and dist.mean is not None
         if kind == "retype" and not done:
             target = canonical_type(param.rsplit("->", 1)[-1])
-            cast = [cast_losslessly(v, target) for v in values] if target else []
+            cast = [cast_losslessly(v, target, dist.written_as) for v in values] if target else []
             values = [out for ok, out in cast if ok and out is not None]
             if len(values) * 2 < len(cast):
                 return True  # most values no longer cast back: the type change is another one
@@ -932,7 +998,12 @@ class RecoveryLoop:
     def _prove_repairs(
         self, drift: DriftDetectionResult, batch: BatchPayload,
         blocked: FrozenSet[Signature] = frozenset(),
+        approved: Optional[Mapping[Signature, Dict[str, Any]]] = None,
+        lapsed: FrozenSet[Signature] = frozenset(),
+        declined: FrozenSet[Signature] = frozenset(),
     ) -> ProvenHealPlan:
+        approved = approved or {}
+        shifted: Dict[str, Dict[str, Any]] = {}  # the columns only an approval let through, with their proofs
         source = batch.source_id
         schema = self._detector.schema_baseline(source) or {}
         baseline = self._detector.baseline_distributions(source)
@@ -942,6 +1013,7 @@ class RecoveryLoop:
         alive = list(range(len(rows)))
         held: Dict[int, str] = {}
         repairs: List[ProvenRepair] = []
+        proposals: List[ProvenRepair] = []
         unproven: List[str] = []
         snapshot = dict(batch.schema_snapshot) if batch.schema_snapshot else None
         findings = self._findings(drift)
@@ -1014,6 +1086,8 @@ class RecoveryLoop:
                             f"column '{col}' changed type from {old_t!r} to {new_t!r} and no "
                             f"lossless cast back to {old_t!r} is defined")
                         continue
+                    dist = baseline.get(col)
+                    written_as = dist.written_as if dist is not None else None
                     cast = failed = 0
                     casts: Dict[int, Any] = {}
                     uncastable: Dict[int, Any] = {}
@@ -1021,7 +1095,7 @@ class RecoveryLoop:
                         if col not in rows[i]:
                             continue
                         value = rows[i][col]
-                        ok, out = cast_losslessly(value, target)
+                        ok, out = cast_losslessly(value, target, written_as)
                         if ok:
                             casts[i] = out
                         else:
@@ -1035,19 +1109,23 @@ class RecoveryLoop:
                     # there is held too: returning only the null rows made the re-check
                     # read the column as 100% null (a null-rate alert the batch never had).
                     proven, why_not = prove_cast_values(
-                        [v for v in casts.values() if v is not None], baseline.get(col))
+                        [v for v in casts.values() if v is not None], dist)
                     # PR #806 review 3: a value with a fraction where the column records
                     # whole numbers is no failed cast of its own row: the column's values
                     # changed (x2.5 sends an odd count as 7.5), and the whole-valued
                     # ones cast back to the wrong ints. prove_cast_values saw only those,
                     # and the 7.5 held only its own row. Non-numeric junk ("n/a") is a
                     # value that does not cast; it still holds only its own row.
-                    fractional = [v for v in uncastable.values() if target == "int" and _fractional(v)]
-                    if fractional and proven:
-                        proven, why_not = False, (
-                            f"{len(fractional)} value(s) carry a fraction (e.g. {_short(fractional[0])}) "
-                            f"where the column records whole numbers, so its values changed, not "
-                            f"only their type")
+                    # BUG-722: the same for numbers in a text column, against the decimal places its texts have.
+                    if proven and (target == "int" or (target == "str" and written_as)):
+                        arrived = [v for i in alive if (v := rows[i].get(col)) is not None
+                                   and (target == "int" or not isinstance(v, str))]
+                        places = used = 0
+                        if target == "str":
+                            places, used = decimal_places(written_as), dist.decimals
+                            places, used = (used if places is None else places), (places if used is None else used)
+                        why_not = _changed_on_the_way(arrived, places, used) or ""
+                        proven = not why_not
                     if not proven:
                         failed_columns.add(col)
                         voided.add(col)
@@ -1062,9 +1140,10 @@ class RecoveryLoop:
                         continue
                     for i, value in uncastable.items():
                         failed += 1
+                        why = why_not_cast(value, target, written_as)
                         held.setdefault(i, (
                             f"column '{col}': value {_short(value)} does not cast losslessly "
-                            f"back to {old_t}"))
+                            f"back to {old_t}{': ' if why else ''}{why}"))
                     for i, out in casts.items():
                         value = rows[i][col]
                         if type(out) is not type(value) or out != value:
@@ -1073,6 +1152,8 @@ class RecoveryLoop:
                     alive = keep_alive()
                     if snapshot is not None:
                         snapshot[col] = old_t
+                    if failed and all(out is None for out in casts.values()):
+                        continue  # every value is held: nothing was repaired
                     repairs.append(ProvenRepair(type="retype", column=col, proof={
                         "rule": "lossless_round_trip", "from": new_t, "to": old_t,
                         "values_cast": cast, "rows_quarantined": failed,
@@ -1100,7 +1181,8 @@ class RecoveryLoop:
                 for col in scale_seen:
                     dist = baseline.get(col)
                     values = [rows[i][col] for i in alive if rows[i].get(col) is not None]
-                    power, proof = prove_scale(values, dist)
+                    in_force, ended = _decided_factors(approved, lapsed, col, dist.identity() if dist else None)
+                    power, proof = prove_scale(values, dist, in_force, ended)
                     if power is not None and refuse_blocked(repair_signature("rescale", col, proof)):
                         continue
                     if power is None or dist is None:
@@ -1123,15 +1205,51 @@ class RecoveryLoop:
                             f"to the column's precision ({_precision(dist.decimals)}), so the "
                             "unit factor is not proven")
                         continue
+                    if digits_lost(restored.values(), dist):
+                        failed_columns.add(col)
+                        unproven.append(
+                            f"column '{col}': its values carry more digits than these do, so digits were lost on the "
+                            f"way and dividing by {10.0 ** power:g} does not bring them back")
+                        continue
+                    sig = repair_signature("rescale", col, proof)
+                    if proof.get("approved"):
+                        # A person approved this factor for this column (ADR-002 phase 2c) and the batch still
+                        # proves it: the repair is applied like any other, and its proof says who approved it.
+                        proof = {**proof, "approval": approved[sig]}
+                        if proof["mean_z"] > _RATE_MEAN_Z:
+                            shifted[col] = proof
+                    elif sig in declined or proof.get("rate_not_excluded"):
+                        # The repair is proposed with its proof and not applied: the batch is held as sent. BUG-622:
+                        # every value restores exactly, but a conversion by a rate near the factor gives values that do
+                        # too (integer cents of a two-decimal amount: any whole number does), and the batch's
+                        # distribution cannot tell a rate near 1 from none. And what a person rejected or revoked is not
+                        # applied to any batch, not even to one whose digits rule a rate out.
+                        why = ("a person rejected or revoked that repair for this source, so it is proposed (see "
+                               "proposed_repairs) and not applied until somebody approves it" if sig in declined else
+                               "these values do not rule out a conversion by a rate near that, so that repair is "
+                               "proposed (see proposed_repairs) and not applied")
+                        # Not a failed column (as in ``refuse_blocked``): a batch in cents says nothing about the x10 or
+                        # the cast that brought the column back before, and counting it as a failure rolled those back.
+                        refused.add(sig)
+                        proposals.append(ProvenRepair(type="rescale", column=col, proof=proof))
+                        unproven.append(f"column '{col}': every value restores exactly by {10.0 ** power:g}, but {why}")
+                        continue
                     outside = 0
                     for i, value in restored.items():
-                        if in_baseline_range(value, dist):
-                            rows[i] = {**rows[i], col: value}
+                        sent = rows[i][col]
+                        if not in_baseline_range(value, dist):
+                            why = "is still outside the baseline range"
+                        elif reads_better_as_sent(sent, value, dist):
+                            # On the day a feed changes over, rows still in the old unit can be among the new ones. $42
+                            # divides to $0.42 as exactly as 4200 does to $42, and a row with two readings is not a
+                            # row the batch proves.
+                            why = (f"is {_short(value)}, which is outside everything the baseline holds, while as sent it is "
+                                   "an ordinary value of the column: the row may still be in the old unit")
                         else:
-                            outside += 1
-                            held.setdefault(i, (
-                                f"column '{col}': {_short(rows[i][col])} scaled back by "
-                                f"{10.0 ** power:g} is still outside the baseline range"))
+                            rows[i] = {**rows[i], col: value}
+                            continue
+                        outside += 1
+                        held.setdefault(i, f"column '{col}': {_short(sent)} scaled back by {10.0 ** power:g} {why}")
                     alive = keep_alive()
                     repairs.append(ProvenRepair(
                         type="rescale", column=col, proof={**proof, "rows_quarantined": outside}))
@@ -1180,7 +1298,12 @@ class RecoveryLoop:
             reason = "; ".join(unproven)
             for i in alive:
                 held[i] = reason
+            # A repair that would have run under an approval is reported all the same, or whoever counts what waits for a
+            # person never hears that this one no longer does.
+            proposals += [r for r in repairs if r.proof.get("approval")]
             alive, repairs = [], []
+        elif shifted:
+            alerts[MEAN_SHIFT_ALERT] = _mean_shift(shifted)
         return ProvenHealPlan(
             canary_evidence=evidence,
             rows=[rows[i] for i in alive],
@@ -1188,6 +1311,7 @@ class RecoveryLoop:
                 QuarantinedRow(index=i, row=batch.rows[i], reason=held[i]) for i in sorted(held)
             ],
             repairs=repairs,
+            proposals=proposals,
             alerts=[_alert(t, v) for t, v in alerts.items()],
             unproven=unproven,
         )
