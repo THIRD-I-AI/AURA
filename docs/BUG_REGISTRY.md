@@ -6370,6 +6370,13 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
 
+## BUG-704: Every load above about 200,000 rows fails, from its second run on
+- **Status:** fixed
+- **Found by:** loading a large made-up table twice through a real UASR, 2026-12-24. `aurabackend/shared/service_factory.py`.
+- **Severity:** high
+- **Root cause:** every service allows 100 requests a minute for each address. That is right for the gateway, where an address is a visitor. The services behind it only ever see the gateway's address, so the 100 were for all users and pipelines together. A pipeline asks UASR once for each 2,000 rows (less for wide tables), and a copy of a database table once for each 500.
+- **Failure scenario:** a pipeline loads 260,000 rows. The first run only stores what normal looks like and succeeds. The second run fails after 98 of 130 pages: "UASR answered HTTP 429 for source 'orders'; no rows were written". Several smaller loads in the same minute do the same to each other.
+- **Fix:** only the gateway is created with `public=True` and keeps the limit for each visitor. A service behind it takes 6,000 requests a minute from one address, or `AURA_RATE_LIMIT_REQUESTS` if that is more. The same 260,000 rows now go through, at about 180 requests a minute. Tests `aurabackend/tests/test_internal_rate_limit_bug704.py`.
 ## BUG-706: Groq withdrew AURA's default model, and nothing said so
 - **Status:** fixed
 - **Found by:** looking for the reason of slow chat answers on the live site, 2026-12-24. `aurabackend/shared/llm_provider.py`.
