@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # ────────────────────────────────────────────────────────────────────
 # Enums
@@ -57,6 +57,37 @@ class StepType(str, Enum):
     LIMIT = "limit"
     UNION = "union"
     CUSTOM_SQL = "custom_sql"
+
+
+# Every setting a step reads. The engine refuses any other: ignored, a "limit" step
+# asked for {"rows": 10} kept 100 rows and reported success.
+STEP_SETTINGS: Dict[StepType, List[str]] = {
+    StepType.FILTER: ["column", "operator", "value", "condition"],
+    StepType.SORT: ["column", "direction"],
+    StepType.DROP_COLUMNS: ["columns"],
+    StepType.RENAME_COLUMNS: ["mapping"],
+    StepType.ADD_COLUMN: ["name", "expression"],
+    StepType.CAST_TYPE: ["column", "new_type"],
+    StepType.FILL_MISSING: ["column", "strategy", "fill_value"],
+    StepType.DEDUPLICATE: ["columns"],
+    StepType.AGGREGATE: ["group_by", "aggregations"],
+    StepType.JOIN: ["join_type", "left_key", "right_key", "right_table"],
+    StepType.WINDOW: ["function", "column", "partition_by", "order_by", "alias"],
+    StepType.PIVOT: ["values_column", "pivot_column", "agg_function"],
+    StepType.UNPIVOT: ["columns"],
+    StepType.LIMIT: ["count"],
+    StepType.CUSTOM_SQL: ["expression"],
+}
+
+# What the /etl endpoints call the same settings. Pipelines saved from the Visual Builder
+# before BUG-715 hold these names too.
+_ETL_SETTINGS = {
+    "rename_columns": {"mappings": "mapping"},
+    "sort": {"order": "direction"},
+    "cast_type": {"to_type": "new_type"},
+    "fill_missing": {"value": "fill_value"},
+    "custom_sql": {"sql": "expression"},
+}
 
 
 class PipelineStatus(str, Enum):
@@ -114,6 +145,27 @@ class ProcessingStep(BaseModel):
     config: Dict[str, Any] = Field(default_factory=dict)
     # For JOIN steps: the right-hand source
     join_source: Optional[JoinSource] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _one_vocabulary(cls, step: Any) -> Any:
+        if not isinstance(step, dict):
+            return step
+        kind = getattr(step.get("type"), "value", step.get("type"))
+        kind = "rename_columns" if kind == "rename" else kind
+        names = _ETL_SETTINGS.get(kind, {})
+        config = {names.get(k, k): v for k, v in (step.get("config") or {}).items()}
+        for k in ("columns", "group_by", "partition_by"):
+            if isinstance(config.get(k), str):  # read as a list, "region" is six columns
+                config[k] = [config[k]] if config[k] else []
+        if kind == "custom_sql" and isinstance(config.get("expression"), str):
+            config["expression"] = config["expression"].replace("{{input}}", "{{prev}}")
+        if kind == "aggregate" and isinstance(config.get("aggregations"), list):
+            config["aggregations"] = [
+                {"function" if k == "func" else k: v for k, v in a.items()} if isinstance(a, dict) else a
+                for a in config["aggregations"]
+            ]
+        return {**step, "type": kind, "config": config}
 
 
 # ────────────────────────────────────────────────────────────────────
