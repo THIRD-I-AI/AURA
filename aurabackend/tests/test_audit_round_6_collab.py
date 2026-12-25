@@ -2,6 +2,7 @@
 
 import os
 import sys
+from contextlib import contextmanager
 
 import pytest
 from fastapi import FastAPI
@@ -15,10 +16,14 @@ from api_gateway.routers.collab import router as collab_router
 from shared.config import settings
 
 
-def _client() -> TestClient:
+@contextmanager
+def _client():
     app = FastAPI()
     app.include_router(collab_router)
-    return TestClient(app)
+    # BUG-732: outside a ``with`` each socket gets an event loop of its own, and one that sleeps never hears its peer.
+    with TestClient(app) as client:
+        yield client
+    collab_module._rooms.clear()
 
 
 @pytest.fixture
@@ -26,8 +31,8 @@ def api_key_only(monkeypatch):
     # BUG-456: the documented opt-in gate -- AURA_API_KEY set, JWT left off.
     monkeypatch.setattr(settings, "api_key", "secret")
     monkeypatch.setattr(settings, "jwt_enabled", False)
-    yield _client()
-    collab_module._rooms.clear()
+    with _client() as client:
+        yield client
 
 
 def test_bug456_ws_without_api_key_is_rejected(api_key_only):
@@ -58,11 +63,8 @@ def test_bug456_ws_with_api_key_header_or_query_is_relayed(api_key_only):
 def test_bug456_no_api_key_configured_keeps_open_mode(monkeypatch):
     monkeypatch.setattr(settings, "api_key", None)
     monkeypatch.setattr(settings, "jwt_enabled", False)
-    client = _client()
-    try:
+    with _client() as client:
         with client.websocket_connect("/ws/collab/room-z") as a:
             with client.websocket_connect("/ws/collab/room-z") as b:
                 a.send_text("hi")
                 assert b.receive_text() == "hi"
-    finally:
-        collab_module._rooms.clear()

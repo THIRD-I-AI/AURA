@@ -110,10 +110,12 @@ jobs:
       - name: Run tests with coverage
         if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
         # One process took up to the job's 35 minutes (BUG-686). Four share the test files now, each with databases
-        # of its own (tests/conftest.py), and the run shows every failure, not only the first.
+        # of its own (tests/conftest.py), and the run shows every failure, not only the first. A test that hangs fails
+        # after ten minutes, with every thread's stack; it used to hold the job until that was cancelled (BUG-732).
         run: |
           python -m pytest tests/ tests_contract/ \
             -n 4 --dist loadfile \
+            -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true \
             --tb=short \
             -q -rs \
             --durations=15 \
@@ -222,6 +224,7 @@ jobs:
         run: |
           python -m pytest $( (ls tests/test_counterfactual_*.py; grep -lE 'dowhy|econml|sklearn' tests/test_*.py) | sort -u ) \
             -n 4 --dist loadfile -m "not slow" \
+            -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true \
             --tb=short \
             -q -rs \
             --durations=15 \

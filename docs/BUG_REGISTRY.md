@@ -6582,3 +6582,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** the two files run in one process, this one first. "A connection without a token is refused" then switches sign-in on where the code under test does not look, and the connection is accepted. In the order of their names the two never met.
 - **Fix:** the tests set the flag on the settings object that the router holds, and reload nothing. No other test reloads that module.
 - **Tests:** `test_commander_endpoint.py` followed by `test_collab.py`: 3 failed before, all pass now.
+
+## BUG-732: A test with two WebSockets can wait forever for a message that has arrived
+- **Status:** fixed
+- **Found by:** both Backend Tests of PR #875, 2026-12-25: at 99 % after 9 and 16 minutes, then nothing until the limit cancelled them. `aurabackend/tests/test_audit_round_9_collab.py` and `test_audit_round_6_collab.py`.
+- **Severity:** low (tests only: the server has one event loop)
+- **Root cause:** outside a `with` block, FastAPI's `TestClient` runs every WebSocket on an event loop of its own. When the handler of one socket sends to the other or closes it, it does so from a foreign thread: the message is put down, and the loop that waits for it is not woken. A message that comes before the wait is found, so the tests passed until four processes shared the machine.
+- **Failure scenario:** as on PR #875: two required checks are "cancelled" after 35 minutes, and only a stack trace in the log says which test it was.
+- **Fix:** both files open their client in a `with` block, as `test_collab.py` does: one event loop for all its sockets. In the jobs that run four processes a test that takes ten minutes now ends its process, and the run goes on and names it as failed.
+- **Tests:** with every relayed message 0.2 s late, the old files hang and the new ones pass.
