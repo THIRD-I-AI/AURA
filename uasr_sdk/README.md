@@ -71,6 +71,10 @@ uasr metrics                                 # pipeline-health (Hᵤ)
 uasr sources                                 # all sources + shim state
 uasr approve  <recovery_id> --approver alice --note "verified"
 uasr reject   <recovery_id> --approver alice --reason "false positive"
+uasr proposals --source orders               # repairs held for a person: e.g. a unit change in integer cents
+uasr approve-proposal <proposal_id> --approver alice --note "the vendor moved to cents"
+uasr reject-proposal  <proposal_id> --approver alice --reason "that is a euro feed"
+uasr revoke-proposal  <proposal_id> --approver alice --reason "the feed changed currency"
 uasr rollback orders                         # stop applying the last approved repair
 ```
 

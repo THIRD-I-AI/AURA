@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from shared.exceptions import NotFoundError
 from shared.sql_expression_guard import reject_logging_sql
-from shared.sql_identifiers import quote_identifier
+from shared.sql_identifiers import quote_identifier, quote_literal
 
 from .base import BaseConnector, ConnectorConfig
 
@@ -246,7 +246,7 @@ class DuckDBConnector(BaseConnector):
         if not self._conn:
             return []
         if not query:
-            query = f"SELECT * FROM '{file_path}' LIMIT {limit}"
+            query = f"SELECT * FROM {quote_literal(file_path)} LIMIT {limit}"
         return await self.execute_query(query, limit=limit)
 
     async def register_file_as_table(self, file_path: str, table_name: str) -> bool:

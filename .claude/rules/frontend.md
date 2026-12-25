@@ -8,12 +8,12 @@ paths:
 
 ## Style
 
-- **shadcn/ui + Tailwind v4** for all new frontend work. Match the patterns in
-  `src/ui-kit/` and the already-retrofitted panels under `src/workbench/panels/`.
+- **shadcn/ui + Tailwind v4** for all frontend work. Match the patterns in
+  `src/components/ui-kit/` and the panels under `src/workbench/panels/`.
 - Tailwind utility classes and `@theme` tokens; avoid inline styles.
 - Components strictly typed — `npm run build` (`tsc -b && vite build`) is the
   typecheck CI actually runs. `tsc --noEmit` against the root tsconfig misses
-  project references, which once shipped 20 type errors CI-green.
+  project references.
 - Verify design tokens by grepping the **built CSS**, not by eyeballing the dev
   server.
 
@@ -44,8 +44,7 @@ mono rules below apply to the Workbench and its panels.
   no ad hoc `font-family` declarations. Sharp corners (`rounded-none`) is the house
   style; don't introduce rounded cards.
 - Avoid clichés: no floating card without a bordered `Panel` backing it, no carousels,
-  no purple/indigo gradient text — see the "Avoid AI slop tropes" list in
-  `frontend/CLAUDE.md`; this doesn't duplicate that list, just flags it applies here too.
+  no purple/indigo gradient text.
 
 ## Tables, filters & heavy data views
 
@@ -70,22 +69,19 @@ mono rules below apply to the Workbench and its panels.
 
 - **No floating soft cards.** `border border-border rounded-none` is the house
   card, not `shadow-xl rounded-3xl` — sharp corners, hairline borders, no drop
-  shadow (already stated above; restating because it's the #1 generic-SaaS tell).
-  `Panel`/`PanelHeader`/`PanelBody` already give you this — compose from them
-  before hand-rolling a card `<div>`.
+  shadow. `Panel`/`PanelHeader`/`PanelBody` already give you this — compose from
+  them before hand-rolling a card `<div>`.
 - **Three-pane pattern** (collapsible left nav → central data view → optional
   right detail drawer) is the right default shape for a new complex view — the
-  Workbench shell already has the collapsible left rail (`Workbench.tsx`); a
-  right contextual drawer doesn't exist yet anywhere, so don't assume one is
-  already built when reaching for this pattern.
+  Workbench shell has the collapsible left rail (`Workbench.tsx`); for the drawer,
+  start from `@/components/ui-kit/sheet`, which no view uses yet.
 - **Cascade-layer trap**: Tailwind utilities here compile into `@layer utilities`
-  (see `tailwind.css`'s header comment), and `design-system.css` still carries a
-  few plain, unlayered rules (`a { color: var(--text-link) }` is one — hit this
-  exact conflict migrating `AuditFrontDoor.tsx`, PR #202). Unlayered CSS beats
-  ANY layered CSS regardless of specificity. If a Tailwind color/text utility on an `<a>`/native element
-  visibly doesn't apply, this is almost always why — check `getComputedStyle`
-  before assuming the class is wrong, and use the `!` important-prefix
-  (`!text-signal`) as the fix, not a specificity hack.
+  (see `tailwind.css`'s header comment), and `design-system.css` carries a few
+  plain, unlayered rules (`a { color: var(--text-link) }` is one). Unlayered CSS
+  beats any layered CSS regardless of specificity. If a Tailwind color/text utility
+  on an `<a>`/native element visibly doesn't apply, this is almost always why —
+  check `getComputedStyle` before assuming the class is wrong, and use the `!`
+  important-prefix (`!text-signal`) as the fix, not a specificity hack.
 
 ## Forms
 
@@ -95,26 +91,15 @@ mono rules below apply to the Workbench and its panels.
   styling `Button`/form primitives already carry (see `button.tsx`) — don't
   invent a separate red-border convention.
 - Every async submit button needs a real `disabled`/loading state during the
-  request — this codebase already does this everywhere real fetches happen
-  (`disabled={busy === r.id}` etc. in the native panels); keep doing it.
+  request (`disabled={busy === r.id}` etc. in the native panels).
 
-## Loading states — Skeleton exists now, most panels still use EmptyState
+## Loading states
 
-`@/components/ui-kit/skeleton` (`animate-pulse bg-raised rounded-none`,
-composed via className into whatever shape you need) is the real primitive
-now — wired into the Cockpit stat tiles and Query History as the reference
-usage. `workbench.css`'s older `.aw-skeleton` (gradient sweep, not a plain
-pulse) is unrelated and still unused; don't reach for it, use the `ui-kit`
-one.
-
-Most native panels still use `EmptyState intent="awaiting"` (icon + one line
-of text) for their initial loading state, and that's still correct for a
-whole-panel "nothing has loaded yet" wait. Reach for `Skeleton` instead when
-the surrounding layout is already known and showing its real shape is worth
-the extra markup (a stat tile, a table row) — same judgment call as before,
-just with the primitive now built. Don't silently convert an `EmptyState` to
-a `Skeleton` on your own judgment across the whole panel set in one pass —
-that's still a visible product decision per view, do it deliberately.
+- A whole panel in which nothing has loaded yet: `EmptyState intent="awaiting"`.
+- A layout whose shape is already known (a stat tile, a table row):
+  `@/components/ui-kit/skeleton`, as in the Cockpit stat tiles and Query History.
+- Switching a view from one to the other is a visible product decision. Make it for
+  that view, not for all panels in one pass.
 
 ## Semantic color naming — two layers, don't cross them
 
@@ -138,10 +123,8 @@ that's still a visible product decision per view, do it deliberately.
 
 ## No fabricated data
 
-Covered at length already in `Workbench.tsx`'s own comments — never map a
-hardcoded array of N sample items to prototype a list. Real components read
-real state (`x: T[] | null`) and render the honest `0`/`1`/`1000+` cases, same
-as every native panel already does.
+Never map a hardcoded array of sample items to prototype a list. Components read
+real state (`x: T[] | null`) and render the honest `0`/`1`/`1000+` cases.
 
 ## Responsive checks
 
@@ -162,6 +145,6 @@ backend and the on-disk code are fine — only the dev-server process is poisone
 - **Prevention:** the committed `post-checkout` hook (`.github/hooks/post-checkout`,
   installed by `scripts/install-hooks.ps1`) warns when a branch switch touches
   `frontend/`.
-- **Discipline:** do NOT churn the working-tree branch while the human is using a
+- **Discipline:** don't switch the working tree's branch while someone is using a
   dev server. If you must, restart vite afterward and say so. When automation
   looks right but the human's tab does not, suspect stale vite before the code.

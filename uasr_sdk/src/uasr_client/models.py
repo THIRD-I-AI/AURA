@@ -106,6 +106,7 @@ class BaselineResult(_Resp):
     reference_version: Optional[str] = None
     row_count: Optional[int] = None
     columns: List[str] = Field(default_factory=list)
+    approvals_ended: int = 0
 
 
 class DeploymentInfo(_Resp):

@@ -446,13 +446,12 @@ class OllamaProvider(LLMProvider):
 # ────────────────────────────────────────────────────────────────────
 
 class GroqProvider(LLMProvider):
-    """Calls the Groq API (OpenAI-compatible). Free tier: 30 RPM, 14.4k RPD."""
+    """Calls the Groq API (OpenAI-compatible)."""
 
     provider_name = "groq"
 
     def __init__(self, model: str = "", **kwargs: Any) -> None:
-        default_model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-        super().__init__(model=model or default_model, **kwargs)
+        super().__init__(model=model or os.getenv("GROQ_MODEL") or _setting("groq_model") or "", **kwargs)
         self._api_key = os.getenv("GROQ_API_KEY") or _setting("groq_api_key")
         self._base_url = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
         self._client: Any = None
@@ -463,7 +462,8 @@ class GroqProvider(LLMProvider):
             return
         try:
             from groq import Groq
-            self._client = Groq(api_key=self._api_key)
+            # The SDK adds /openai/v1 to every path itself.
+            self._client = Groq(api_key=self._api_key, base_url=self._base_url.removesuffix("/openai/v1"))
         except ImportError:
             # Fallback: use httpx directly (no extra dependency needed)
             self._client = "httpx"
@@ -473,10 +473,12 @@ class GroqProvider(LLMProvider):
     def is_available(self) -> bool:
         return self._client is not None and self._api_key is not None
 
-    def _generate_via_sdk(self, messages: list, temperature: float, max_tokens: int) -> Optional[str]:
-        """Call the Groq Python SDK."""
+    def _generate_via_sdk(self, messages: list, temperature: float, max_tokens: int,
+                          wait_for_limit: bool = True) -> Optional[str]:
+        """Call the Groq Python SDK, which waits up to a minute, twice, when Groq is at its limit."""
+        client = self._client if wait_for_limit else self._client.with_options(max_retries=0)
         try:
-            response = self._client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 temperature=temperature,
@@ -486,13 +488,22 @@ class GroqProvider(LLMProvider):
             if choice and choice.message:
                 _capture_usage_from_response(response, provider="groq", model=self.model,
                                              finish_reason=getattr(choice, "finish_reason", ""))
-                return (choice.message.content or "").strip()
+                # A model that used up max_tokens on thinking answers with nothing.
+                return (choice.message.content or "").strip() or None
         except Exception as exc:
+            if getattr(exc, "status_code", None) == 404:
+                self._log_unknown_model()
+                return None
             exc_str = str(exc).lower()
             if any(kw in exc_str for kw in ("rate", "too large", "413", "limit")):
                 raise LLMRateLimitError(f"Groq rate/size limit: {exc}") from exc
             logger.warning("Groq SDK generation failed: %s", exc)
         return None
+
+    def _log_unknown_model(self) -> None:
+        # Groq withdraws models. The next provider then answers every question, and nothing else says why (BUG-706).
+        logger.error("Groq does not offer the model %r. Set GROQ_MODEL to one from "
+                     "https://console.groq.com/docs/models", self.model)
 
     def _generate_via_httpx(self, messages: list, temperature: float, max_tokens: int) -> Optional[str]:
         """Fallback: raw httpx call to Groq's OpenAI-compatible API."""
@@ -522,7 +533,9 @@ class GroqProvider(LLMProvider):
                         model=self.model,
                         finish_reason=choices[0].get("finish_reason", ""),
                     )
-                    return (choices[0].get("message", {}).get("content", "") or "").strip()
+                    return (choices[0].get("message", {}).get("content", "") or "").strip() or None
+            elif resp.status_code == 404:
+                self._log_unknown_model()
             elif resp.status_code in (413, 429):
                 raise LLMRateLimitError(
                     f"Groq HTTP {resp.status_code}: prompt too large or rate limit exceeded. "
@@ -545,10 +558,7 @@ class GroqProvider(LLMProvider):
         max_tokens = kwargs.get("max_tokens", _DEFAULT_MAX_TOKENS)
 
         if self._client != "httpx":
-            result = self._generate_via_sdk(messages, temperature, max_tokens)
-            if result is not None:
-                return result
-
+            return self._generate_via_sdk(messages, temperature, max_tokens, kwargs.get("wait_for_limit", True))
         return self._generate_via_httpx(messages, temperature, max_tokens)
 
 
@@ -720,11 +730,15 @@ class _FallbackProvider(LLMProvider):
     def is_available(self) -> bool:
         return self._primary.is_available()
 
+    def _options(self, provider: LLMProvider, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """Only the last provider may wait for its rate limit; before it, the next one can answer now."""
+        return kwargs if provider is self._providers[-1] else {**kwargs, "wait_for_limit": False}
+
     def generate(self, prompt: Union[str, List[str]], **kwargs: Any) -> Optional[str]:
         last_exc: Optional[Exception] = None
         for provider in self._providers:
             try:
-                result = provider.generate(prompt, **kwargs)
+                result = provider.generate(prompt, **self._options(provider, kwargs))
                 if result is not None:
                     return result
             except LLMRateLimitError as exc:
@@ -754,7 +768,7 @@ class _FallbackProvider(LLMProvider):
         last_exc: Optional[Exception] = None
         for provider in self._providers:
             try:
-                result = provider.generate_json(prompt, **kwargs)
+                result = provider.generate_json(prompt, **self._options(provider, kwargs))
                 if result is not None:
                     return result
             except LLMRateLimitError as exc:

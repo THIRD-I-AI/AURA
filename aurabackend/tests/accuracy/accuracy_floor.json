@@ -9,15 +9,15 @@
  "synthetic": {
   "500": {
    "trials": 7500,
-   "correct": 5303,
-   "recall": 0.707067,
+   "correct": 5120,
+   "recall": 0.682667,
    "silent_miss": 0,
    "missed_alert": 0
   },
   "50": {
    "trials": 750,
-   "correct": 534,
-   "recall": 0.712,
+   "correct": 506,
+   "recall": 0.674667,
    "silent_miss": 0,
    "missed_alert": 0
   }
@@ -25,20 +25,20 @@
  "real": {
   "50": {
    "trials": 8950,
-   "correct": 4692,
-   "recall": 0.524246,
+   "correct": 4495,
+   "recall": 0.502235,
    "silent_miss": 550,
    "missed_alert": 19
   }
  },
  "steady": {
   "500": {
-   "trials": 977,
-   "correct": 772,
-   "recall": 0.790174,
+   "trials": 935,
+   "correct": 730,
+   "recall": 0.780749,
    "silent_miss": 9,
    "missed_alert": 0
   }
  },
- "_recorded": "2026-11-30, feature/heal-realism-bench after the PR #806 third-review fixes (a kept new column no longer counts as a repair the value hold protects; product line d6a94a7, main a26668a). Only the real lane moved: correct 4606 -> 4692 (recall 0.514637 -> 0.524246), the 86 new_column trials that had been held whole for one value with a decimal place more than the baseline's sample showed; no miss count moved. 2026-11-27 reconfirmed the 2026-11-26 floor (synthetic 500 5303, synthetic 50 534, real 50 4606, steady 500 772), which had raised the first floor (2026-11-22, heal-hardening 891c3ba: 5296, 533, 4411, 768)."
+ "_recorded": "2026-12-24, PR #842, recall lowered by decision of the owner (Mouni, 2026-12-24): a unit change whose values do not carry the digits of a multiplication is proposed to a person instead of applied, because a converted price list looks the same (BUG-622, 658, 661, 664). synthetic 500 5303 -> 5120, synthetic 50 534 -> 506, real 50 4692 -> 4495, steady 500 772 of 977 -> 730 of 935 (a repair that is not applied starts no canary, so fewer batches follow it). No miss count moved. Before that: 2026-11-30, feature/heal-realism-bench after the PR #806 third-review fixes (a kept new column no longer counts as a repair the value hold protects; product line d6a94a7, main a26668a). Only the real lane moved: correct 4606 -> 4692 (recall 0.514637 -> 0.524246), the 86 new_column trials that had been held whole for one value with a decimal place more than the baseline's sample showed; no miss count moved. 2026-11-27 reconfirmed the 2026-11-26 floor (synthetic 500 5303, synthetic 50 534, real 50 4606, steady 500 772), which had raised the first floor (2026-11-22, heal-hardening 891c3ba: 5296, 533, 4411, 768)."
 }
