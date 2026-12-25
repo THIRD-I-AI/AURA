@@ -30,6 +30,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from .lost_digits import digits_used, lost_digits, lost_zeros
 from .models import (
     BatchPayload,
     ColumnDistribution,
@@ -547,6 +548,8 @@ class DriftDetector:
                     values, dist, declared.get(col), name=col, keyed=col in declared_key)
                 if dist.value_kind == "str":
                     dist.written_as = writing_rules(values)
+                if dist.decimals is not None or dist.full_digits is not None:
+                    dist.digits = digits_used(values)
             # Also register a reference embedding so semantic drift works
             emb = self._compute_batch_embedding(batch, exclude=self._no_distribution_columns(distributions))
             if emb:
@@ -592,8 +595,8 @@ class DriftDetector:
             for col, dist in distributions.items():
                 prev = (st.baseline or {}).get(col)
                 if dist.role is None and prev is not None and prev.role and prev.value_kind == dist.value_kind:
-                    dist.role, dist.value_format, dist.value_bound, dist.written_as = (
-                        prev.role, prev.value_format, prev.value_bound, prev.written_as)
+                    dist.role, dist.value_format, dist.value_bound, dist.written_as, dist.digits = (
+                        prev.role, prev.value_format, prev.value_bound, prev.written_as, prev.digits)
             st.baseline = distributions
             # BUG-568: a distributions-only re-baseline (mapek_worker) carries
             # no row-level facts, so the previous batch's duplicate profile is
@@ -774,10 +777,22 @@ class DriftDetector:
             # on a copy of kl_history: the old early return never recorded a
             # KL sample for a schema-drifted batch, and the adaptive zeta
             # must keep learning only from batches it would have learned from.
-            stat_st = replace(st, kl_history=list(st.kl_history)) if schema_drift else st
+            lost = {} if schema_drift else self._digit_changes(batch, st.baseline)
+            stat_st = replace(st, kl_history=list(st.kl_history)) if schema_drift or lost else st
             stat_drift, d2 = self._check_statistical_drift(batch, stat_st)
-            if not schema_drift:
+            if not schema_drift and not lost:
                 dirty = dirty or d2
+            # BUG-724: a column that moved as well is a matter for the statistical finding (dollars that arrive as whole
+            # cents), and its repaired values are checked again.
+            lost = {c: why for c, why in lost.items() if not stat_drift or c not in stat_drift["affected_columns"]}
+            if lost:
+                findings.append((DriftType.SCHEMA, {
+                    "type": "lost_digits",
+                    "affected_columns": sorted(lost),
+                    "severity": DriftSeverity.MEDIUM,
+                    "details": "Digits are missing that no repair can bring back: "
+                               + "; ".join(f"{c}: {why}" for c, why in sorted(lost.items())),
+                }))
             if stat_drift:
                 findings.append((DriftType.STATISTICAL, stat_drift))
 
@@ -1190,6 +1205,20 @@ class DriftDetector:
             } - allowed)
             if new:
                 out[col] = {"baseline_formats": list(dist.value_format), "new_formats": new[:5]}
+        return out
+
+    @staticmethod
+    def _digit_changes(batch: BatchPayload, baseline: Optional[Dict[str, ColumnDistribution]]) -> Dict[str, str]:
+        """Columns whose numbers have lost digits though their type stayed, with what shows it (BUG-724)."""
+        out: Dict[str, str] = {}
+        for col, dist in (baseline or {}).items():
+            if dist.digits is None:
+                continue
+            values = [v for r in batch.rows if (v := r.get(col)) is not None]
+            why = (lost_digits(dist.digits, digits_used(values), dist.std or 0.0)
+                   or lost_zeros(values, dist.written_as, dist.digits.get("all", [0])[0]))
+            if why:
+                out[col] = why
         return out
 
     def _schema_intent_covers(

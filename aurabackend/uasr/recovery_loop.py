@@ -1161,7 +1161,8 @@ class RecoveryLoop:
                 second, second_details = self._probe(batch, rows, alive, columns, snapshot)
             elif vec:
                 failed_columns.update(_finding_columns(vec))
-                unproven.append(f"schema still differs from the baseline: {first_details}")
+                unproven.append(first_details if vec.get("type") == "lost_digits"
+                                else f"schema still differs from the baseline: {first_details}")
                 second, second_details = first, first_details
             else:
                 second, second_details = first, first_details
