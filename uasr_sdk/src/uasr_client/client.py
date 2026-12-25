@@ -163,6 +163,9 @@ class UASRClient:
         columns: Optional[Sequence[str]] = None,
         schema_snapshot: Optional[Dict[str, Any]] = None,
     ) -> BaselineResult:
+        """Make ``rows`` the reference for ``source_id``, replacing the baseline it has. An approval people gave for the
+        source was given for that baseline, so another one ends it (``approvals_ended`` counts them): the next batch
+        that needs the repair is held and proposed again."""
         body = {"source_id": source_id, **_rows_to_payload(rows, columns)}
         if schema_snapshot is not None:
             body["schema_snapshot"] = schema_snapshot
@@ -192,7 +195,9 @@ class UASRClient:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Register ``batch`` (a list of dicts or a DataFrame) as the reference for ``source_id``. An
-        existing baseline is kept unless ``replace=True``: replacing it makes today's drift the new normal."""
+        existing baseline is kept unless ``replace=True``: replacing it makes today's drift the new normal, and
+        ends the approvals people gave for the source (``approvals_ended``), which were for the baseline it had.
+        The same rows registered again are the same baseline, and end nothing."""
         rows = to_rows(batch)
         out = self._request("POST", "/uasr/baseline", json={
             "source_id": source_id, "columns": columns_of(rows), "rows": rows, "only_if_absent": not replace,
@@ -331,6 +336,45 @@ class UASRClient:
         body = {"approver": approver, "reason": reason}
         return self._request("POST", f"/uasr/recovery/{recovery_id}/reject", json=body)
 
+    # Proposals: repairs a batch supports but cannot prove (a unit change in integer cents, for one), held and
+    # filed once per source for a person to decide on. Approving one authorizes that repair for that source; every
+    # heal still proves it on its own batch (ADR-002 phase 2c).
+
+    def proposals(self, *, status: str = "pending", source_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        """The proposed repairs, newest first. ``status`` is pending, approved, rejected, revoked, expired (an approval
+        that ended and that no batch has needed since) or all. ``approval_ended`` says why an approval no longer holds
+        (``lapsed`` or ``new_baseline``), and a ``warning`` is something to check before you approve."""
+        params: Dict[str, Any] = {"status": status, "limit": limit}
+        if source_id:
+            params["source_id"] = source_id
+        return self._request("GET", "/uasr/proposals", params=params)["proposals"]
+
+    def approve_proposal(
+        self, proposal_id: str, *, approver: str, note: Optional[str] = None, expires_in_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Authorize the repair for its source: from the next batch on it is applied whenever the batch proves it.
+
+        You vouch that the feed is in this unit and this currency, which no batch can check, so the approval lapses:
+        after ``expires_in_days`` (1 to 365; the service's default, 90, when omitted) the repair is held and proposed
+        again until it is approved once more. A new baseline ends it too. One that is in force is not approved a second
+        time: to change how long it lasts, revoke it and approve it again.
+
+        A 503 that says the approval is saved means that the audit ledger has not recorded it: it is not in force yet,
+        and takes effect by itself once the ledger has it. Approving again does no harm."""
+        body: Dict[str, Any] = {"approver": approver, "note": note}
+        if expires_in_days is not None:
+            body["expires_in_days"] = expires_in_days
+        return self._request("POST", f"/uasr/proposals/{proposal_id}/approve", json=body)["proposal"]
+
+    def reject_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        body = {"approver": approver, "reason": reason}
+        return self._request("POST", f"/uasr/proposals/{proposal_id}/reject", json=body)["proposal"]
+
+    def revoke_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        """End an approval: from the next batch on the repair is held, and stays held until someone approves it again."""
+        body = {"approver": approver, "reason": reason}
+        return self._request("POST", f"/uasr/proposals/{proposal_id}/revoke", json=body)["proposal"]
+
     def rollback(self, source_id: str) -> Any:
         return self._request("POST", "/uasr/rollback", json={"source_id": source_id})
 
@@ -390,6 +434,7 @@ class AsyncUASRClient:
         columns: Optional[Sequence[str]] = None,
         schema_snapshot: Optional[Dict[str, Any]] = None,
     ) -> BaselineResult:
+        """See ``UASRClient.register_baseline``: it replaces the baseline and ends the approvals given for it."""
         body = {"source_id": source_id, **_rows_to_payload(rows, columns)}
         if schema_snapshot is not None:
             body["schema_snapshot"] = schema_snapshot
@@ -442,6 +487,31 @@ class AsyncUASRClient:
     async def reject(self, recovery_id: str, *, approver: str, reason: str) -> Any:
         body = {"approver": approver, "reason": reason}
         return await self._request("POST", f"/uasr/recovery/{recovery_id}/reject", json=body)
+
+    async def proposals(
+        self, *, status: str = "pending", source_id: Optional[str] = None, limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """The proposed repairs, newest first (see ``UASRClient.proposals``)."""
+        params: Dict[str, Any] = {"status": status, "limit": limit}
+        if source_id:
+            params["source_id"] = source_id
+        return (await self._request("GET", "/uasr/proposals", params=params))["proposals"]
+
+    async def approve_proposal(
+        self, proposal_id: str, *, approver: str, note: Optional[str] = None, expires_in_days: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"approver": approver, "note": note}
+        if expires_in_days is not None:
+            body["expires_in_days"] = expires_in_days
+        return (await self._request("POST", f"/uasr/proposals/{proposal_id}/approve", json=body))["proposal"]
+
+    async def reject_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        body = {"approver": approver, "reason": reason}
+        return (await self._request("POST", f"/uasr/proposals/{proposal_id}/reject", json=body))["proposal"]
+
+    async def revoke_proposal(self, proposal_id: str, *, approver: str, reason: str) -> Dict[str, Any]:
+        body = {"approver": approver, "reason": reason}
+        return (await self._request("POST", f"/uasr/proposals/{proposal_id}/revoke", json=body))["proposal"]
 
     async def rollback(self, source_id: str) -> Any:
         return await self._request("POST", "/uasr/rollback", json={"source_id": source_id})

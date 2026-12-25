@@ -20,7 +20,7 @@ import sys
 import textwrap
 from collections import Counter
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Collection, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 
@@ -556,6 +556,7 @@ _MIN_FINGERPRINT_VALUES = 20    # fewer values cannot tell two columns apart
 _SCALE_INSIDE = 0.999           # ADR-002: >= 99.9% of values back inside the baseline range
 _SCALE_POWERS = tuple(n for n in range(-9, 10) if n != 0)
 _SCALE_NEIGHBOURS = (0.5, 0.8, 1.25, 2.0)  # factors a proven power of ten must beat
+_RATE_MEAN_Z = 3.0  # BUG-622: standard errors the mean of a batch a rate explains too may be from the baseline's
 # The baseline's range is the min/max of a finite sample, so clean values land past it
 # (about 2n/(n0+1) of n values -- more than 0.1% for any batch of real size): widen it
 # by half its span on each side. A wrong power of ten still lands far outside, and the
@@ -591,9 +592,11 @@ def _baseline_range(dist: ColumnDistribution) -> Optional[Tuple[float, float]]:
     return lo - margin, hi + margin
 
 
-def _moments_match(values: List[float], dist: ColumnDistribution) -> bool:
+def _moments_match(values: List[float], dist: ColumnDistribution, spread: bool = True) -> bool:
     """Mean and spread agree with the baseline's within five standard errors of the
-    two samples, so a correct repair fails this about once in a million batches."""
+    two samples, so a correct repair fails this about once in a million batches.
+    ``spread=False`` checks the mean only: a sample's standard deviation is unstable
+    in a heavy tail, so it is no reliable evidence AGAINST a factor (BUG-622)."""
     n = len(values)
     n0 = max(int(dist.sample_size or 0), 1)
     mu, sigma = float(dist.mean or 0.0), float(dist.std or 0.0)
@@ -603,7 +606,7 @@ def _moments_match(values: List[float], dist: ColumnDistribution) -> bool:
         return abs(mean - mu) <= 1e-9 * max(1.0, abs(mu))
     if abs(mean - mu) > 5 * sigma * math.sqrt(1 / n + 1 / n0):
         return False
-    if n < 2:
+    if n < 2 or not spread:
         return True
     ratio = float(arr.std()) / sigma
     t = 5 * math.sqrt(1 / (2 * n) + 1 / (2 * n0)) + 0.05
@@ -646,17 +649,30 @@ def location_shift(values: List[Any], dist: Optional[ColumnDistribution]) -> Opt
     return DriftDetector._rank_shift(arr.tolist(), dist)
 
 
-def _fits_baseline(values: List[float], dist: ColumnDistribution) -> Tuple[float, bool]:
+def _mean_z(values: List[float], dist: ColumnDistribution) -> float:
+    """How many standard errors of the two samples the batch's mean is from the baseline's."""
+    n = len(values)
+    n0 = max(int(dist.sample_size or 0), 1)
+    mu, sigma = float(dist.mean or 0.0), float(dist.std or 0.0)
+    gap = abs(float(np.mean(values)) - mu)
+    se = sigma * math.sqrt(1 / n + 1 / n0)
+    if se <= 1e-12:
+        return 0.0 if gap <= 1e-9 * max(1.0, abs(mu)) else math.inf
+    return gap / se
+
+
+def _fits_baseline(values: List[float], dist: ColumnDistribution, spread: bool = True) -> Tuple[float, bool]:
     """(share inside the baseline's range, whether the values are indistinguishable
     from the baseline: >= 99.9% inside, same moments, and the detector's own
-    aligned-histogram G test finds no difference)."""
+    aligned-histogram G test finds no difference). ``spread=False`` leaves the
+    standard deviation out of the moments (``_moments_match``)."""
     bounds = _baseline_range(dist)
     edges = DriftDetector._baseline_edges(dist.histogram or {})
     if bounds is None or edges is None or not values:
         return 0.0, False
     arr = np.asarray(values, dtype=float)
     inside = float(((arr >= bounds[0]) & (arr <= bounds[1])).mean())
-    if inside < _SCALE_INSIDE or not _moments_match(values, dist):
+    if inside < _SCALE_INSIDE or not _moments_match(values, dist, spread):
         return inside, False
     _, significant = DriftDetector._aligned_kl(
         DriftDetector._histogram_on_edges(arr, edges)["counts"], dist.histogram["counts"])
@@ -897,8 +913,19 @@ def restore_scaled(
     digits (``kind`` "float", ``decimals`` None) admits both, so the original is
     unknown and picking the shorter is a guess (a real dataset held the longer
     one): None. With no kind given nothing is known of the column, as before.
+
+    BUG-622: a column recorded to a fixed precision is also scaled in decimals, not only
+    in binary floats: an amount in integer cents is exactly 100 times its dollars, yet
+    35.7 * 100 is 3570.0000000000005, so the float check above refused a tenth to a third of
+    the cent values of a two-decimal column and one refusal voids the column. With the
+    precision known (``decimals``), a value that scales back exactly in decimal
+    arithmetic (``_restore_scaled_decimal``) is restored too. Such values may carry no
+    evidence of the factor, and a batch of them is held to a stricter scale proof
+    (``prove_scale``, ``_rate_not_excluded``).
     """
     restored = _restore_scaled(value, power)
+    if restored is None and decimals is not None:
+        restored = _restore_scaled_decimal(value, power)
     if restored is None:
         return None
     if decimals is not None and DriftDetector._decimal_places(restored) > decimals:
@@ -949,18 +976,87 @@ def _restore_scaled(value: Any, power: int) -> Optional[float]:
     return None
 
 
+def _restore_scaled_decimal(value: Any, power: int) -> Optional[float]:
+    """``value`` divided by 10**power in decimal arithmetic, as the float it writes as, or None.
+
+    Accepted only when that float's shortest decimal scaled back by 10**power is exactly
+    the value sent, so a value the float can not hold (a quotient of more than 15
+    significant digits) has no restoration here."""
+    if not _is_number(value):
+        return None
+    sent = Decimal(repr(value))
+    restored = float(sent.scaleb(-power))
+    return restored if Decimal(repr(restored)).scaleb(power) == sent else None
+
+
 def in_baseline_range(value: float, dist: ColumnDistribution) -> bool:
     bounds = _baseline_range(dist)
     return bounds is not None and bounds[0] <= value <= bounds[1]
 
 
-def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[Optional[int], Dict[str, Any]]:
+def reads_better_as_sent(sent: float, restored: float, dist: ColumnDistribution) -> bool:
+    """Whether a value of a rescaled column may still be in the old unit (BUG-659): as sent it lies in the range the
+    baseline itself spans (``_baseline_range`` without its margin for values not seen yet), restored it does not, and as
+    sent it is the nearer of the two in size to what the column usually holds. A column that starts at 0 spans every
+    value sent in a much larger unit, so the range alone does not say that one is ordinary."""
+    edges = DriftDetector._baseline_edges(dist.histogram)
+    usual = math.hypot(dist.mean, dist.std)
+    return (edges[0] <= sent <= edges[-1] and not edges[0] <= restored <= edges[-1]
+            and abs(math.log(abs(sent) / usual)) <= abs(math.log(abs(restored) / usual)))
+
+
+# At least this many values must carry digits that only the multiplication leaves. Converted by a rate and rounded, the
+# same values are ones that the multiplication does not explain: if half the batch had been, ten with the digits and
+# none without an explanation would have a chance of 1 in 1,000 (0.5 ** 10).
+_DIGIT_TRACES = 10
+
+
+def _rate_not_excluded(values: List[Any], power: int, dist: ColumnDistribution) -> bool:
+    """Whether a conversion by a rate near 10**power, rounded as amounts are, could have given this batch too: then "every
+    value restores exactly" proves nothing about the factor, and a person has to say which it was.
+
+    Only the digits a float multiplication leaves exclude a rate: the true factor alone restores 1998.9999999999998. They
+    speak for the batch if multiplying explains every value (35.7 * 100 is 3570.0000000000005, so a 3570 was not made that
+    way) and if enough rows carry them, because one says nothing about the rows beside it.
+
+    Everything else leaves no trace of the factor. Integer cents of a two-decimal amount (BUG-622): every whole number
+    restores to a valid amount. Trailing zeros (BUG-635, BUG-658, BUG-664): $126 at 104 yen is 13,104, which is written
+    13,100, and that divides by 100 to a whole $131. A column that carries a float's full digits (BUG-661): every value
+    restores.
+    """
+    if dist.decimals is None:
+        return True
+    allowed = dist.decimals - power
+    # a whole float (8555.0) has no places; _decimal_places counts its ".0"
+    traces = sum(not float(v).is_integer() and DriftDetector._decimal_places(v) > allowed for v in values)
+    return traces < _DIGIT_TRACES or any(_restore_scaled(v, power) is None for v in values)
+
+
+def digits_lost(restored: Collection[Any], dist: ColumnDistribution) -> bool:
+    """Whether the column's values carry more digits than these do (BUG-660): thousandths of a degree as integers (36841)
+    restore to 36.841, and the column holds 36.84129731003271. Whatever the factor, what was measured is not in the
+    batch. Where only some of the column's values are that long, a few rows without one are no sign of it."""
+    return ((1 - (dist.full_digits or 0.0)) ** len(restored) < 0.001
+            and DriftDetector._recorded_decimals(np.unique([float(v) for v in restored])) is not None)
+
+
+def prove_scale(
+    values: List[Any], dist: Optional[ColumnDistribution], approved: Collection[str] = (), lapsed: Collection[str] = (),
+) -> Tuple[Optional[int], Dict[str, Any]]:
     """Find the one power of ten that explains a drifted numeric column (ADR-002).
 
     Returns ``(power, proof)`` when exactly one factor 10**n (n = -9..9, n != 0) brings
     >= 99.9% of the values inside the baseline's range with the baseline's mean,
     spread and histogram; the unscaled values do not fit; and no factor near it
     (``_SCALE_NEIGHBOURS``) fits either. Otherwise ``(None, {"reason": ...})``.
+
+    ``approved`` holds the factors (as ``repr(float)``, the signature's param) a person approved for this
+    column (ADR-002 phase 2c). A batch that a rate near the factor explains too (``_rate_not_excluded``) is held to a
+    mean test that guesses which of the two it was (``_RATE_MEAN_Z``); a person has answered that, so the test is
+    waived for an approved factor and the ordinary proof still decides. The proof then says ``approved``.
+    ``lapsed`` holds the factors whose approval ended with nobody having decided since. The test is waived for them
+    too, but the proof does not say ``approved``: the repair is proposed, so that a person is asked again instead of
+    the batch being held in silence.
     """
     if dist is None or _baseline_range(dist) is None:
         return None, {"reason": "the baseline column is not numeric, so no unit factor applies"}
@@ -968,8 +1064,8 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
         return None, {"reason": "the column holds non-numeric values, so no unit factor applies"}
     nums = np.asarray([float(v) for v in values], dtype=float)
 
-    def fit(factor: float) -> Tuple[float, bool]:
-        return _fits_baseline(list(nums / factor), dist)
+    def fit(factor: float, spread: bool = True) -> Tuple[float, bool]:
+        return _fits_baseline(list(nums / factor), dist, spread)
 
     if fit(1.0)[1]:
         return None, {"reason": "the values already fit the baseline unscaled, so the drift is not a unit error"}
@@ -981,12 +1077,25 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
             else f"more than one factor fits ({[10.0 ** n for n in passing]}), so the scale is ambiguous"
         )}
     n = passing[0]
+    # BUG-622: when the digits say nothing about the factor (USD dollars to EUR cents at 0.8 are 80 times the
+    # dollars, and whole numbers like the USD cents), the batch's distribution alone must pin it, and it must do so
+    # beyond the noise of one sample: a neighbouring factor the mean and the histogram still accept is
+    # not ruled out by a standard deviation that happens to differ (a heavy tail's does, often), and the
+    # chosen factor must hold the mean tightly: a true unit change is within 3 standard errors 99.7% of the time.
+    rate_not_excluded = _rate_not_excluded(values, n, dist)
     # "No other factor does": a batch that also fits at 0.8x or 1.25x the factor does
     # not pin the factor down -- a x7 or x12 fault would pass as x10 (ADR-002).
-    near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m)[1]]
+    near = [m for m in _SCALE_NEIGHBOURS if fit(10.0 ** n * m, spread=not rate_not_excluded)[1]]
     if near:
         return None, {"reason": (
             f"factor {10.0 ** n:g} fits, but so do {[10.0 ** n * m for m in near]}; "
+            "the values do not pin the scale down")}
+    param = repr(10.0 ** n)
+    z = _mean_z(list(nums / 10.0 ** n), dist) if rate_not_excluded else 0.0
+    if z > _RATE_MEAN_Z and param not in approved and param not in lapsed:
+        return None, {"reason": (
+            f"factor {10.0 ** n:g} fits only loosely (the batch's mean is {z:.1f} standard errors from the "
+            "baseline's), and a conversion rate near it would give values like these too; "
             "the values do not pin the scale down")}
     return n, {
         "rule": "unit_scale",
@@ -994,4 +1103,10 @@ def prove_scale(values: List[Any], dist: Optional[ColumnDistribution]) -> Tuple[
         "inside_ratio": round(results[n][0], 6),
         "runner_up_inside_ratio": round(max(r for m, (r, _) in results.items() if m != n), 6),
         "neighbours_rejected": [10.0 ** n * m for m in _SCALE_NEIGHBOURS],
+        "baseline": dist.identity(),  # what the batch was measured against, and what an approval of it is given for
+        # The mean test an approval waives is not forgotten: how far this batch's mean sits from the baseline's is
+        # on the proof, so a drift after the approval (a conversion rate near the factor replacing the unit change)
+        # is a number somebody can watch, and ``_prove_repairs`` raises it as a warning past the test's own limit.
+        **({"rate_not_excluded": True, "mean_z": round(z, 2)} if rate_not_excluded else {}),
+        **({"approved": True} if rate_not_excluded and param in approved else {}),
     }

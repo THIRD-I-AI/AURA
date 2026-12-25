@@ -989,6 +989,13 @@ class DriftDetector:
             most = max(most, places)
         return most
 
+    @classmethod
+    def _full_digit_share(cls, values: np.ndarray) -> float:
+        """The share of ``values`` past ``_RECORDED_DECIMALS`` places (``ColumnDistribution.full_digits``), measured on
+        about a thousand of them, evenly spread, because each is written out to count its places."""
+        sample = values[::max(1, len(values) // 1000)].tolist()
+        return sum(cls._decimal_places(v) > _RECORDED_DECIMALS for v in sample) / len(sample)
+
     # Declared snapshot type names for a float column ("number" and "unknown" are
     # not: they leave the recorded kind standing).
     _DECLARED_FLOAT = frozenset({"float", "double", "float32", "float64", "real"})
@@ -2007,9 +2014,11 @@ class DriftDetector:
             # preserving the previous all-or-nothing type detection while
             # replacing three O(n) Python passes (per-element float(),
             # sum-of-squares, set()) with GIL-releasing numpy kernels.
+            # Sorted, so that the sums below come out the same to the last bit whatever order the rows are in: the same
+            # baseline has one name (``ColumnDistribution.identity``).
             numeric_arr = None
             try:
-                numeric_arr = np.asarray(values, dtype=float)
+                numeric_arr = np.sort(np.asarray(values, dtype=float))
             except (ValueError, TypeError):
                 numeric_arr = None
 
@@ -2021,6 +2030,8 @@ class DriftDetector:
                 distinct = np.unique(numeric_arr)
                 dist.distinct_count = int(distinct.size)
                 dist.decimals = self._recorded_decimals(distinct)
+                if dist.decimals is None:
+                    dist.full_digits = self._full_digit_share(numeric_arr)
                 if bin_edges and col in bin_edges:
                     dist.histogram = self._histogram_on_edges(numeric_arr, bin_edges[col])
                 else:

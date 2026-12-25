@@ -26,7 +26,7 @@
 | Column rename | The new name matches exactly one removed column, by normalised name or by value fingerprint (≥ 99% of values identical in type and distribution to the baseline column), and no other candidate comes close | Quarantine the batch |
 | Retype (cast back) | Each value casts losslessly (round-trip equal), **and** the cast-back values pass the same distribution proof against the baseline as a unit repair (range, moments and the aligned-histogram test; the label test for a categorical column). A lossless cast proves the representation, not the values: an int column ×2.5 sent as floats casts its whole values back exactly (BUG-577). An identifier or date has no distribution to compare (BUG-573) | Rows that fail the cast are quarantined, never nulled. If the cast-back values fail the distribution proof, or a value carries a fraction where the column records whole numbers (an int count ×2.5 sends an odd count as 7.5), the change is unproven and every row carrying the column is quarantined |
 | New column | Kept: the schema evolves, nothing is dropped. The destination gains the column, or it is held in an overflow field | — |
-| Unit or scale (×10ⁿ) | One factor brings ≥ 99.9% of values back inside the baseline's range and moments, and no other factor does | Quarantine |
+| Unit or scale (×10ⁿ) | One factor brings ≥ 99.9% of values back inside the baseline's range and moments, and no other factor does. The values carry the digits only the multiplication leaves, or a person approved the repair (phase 2c) | Quarantine; if only the digits are missing, the repair is proposed |
 | Duplicates | The rows are exact duplicates on the declared key, or on the full row when no key is declared. A declared key (the baseline's `metadata.key_columns`) is unique by declaration: a key value repeated in a batch, or already delivered by an earlier page of the same run (`metadata.run_id`), is a duplicate every time | Report and alert only |
 | Null spike, volume drop, missing or late run | Detection only. There is nothing to repair in the data | Alert and mark the run DEGRADED. A late run is re-run once |
 
@@ -130,12 +130,14 @@ under (a) and is gated at 0 misses. Duplicates on keyless data stay as they were
 
 **The public claim** is stated per lane, with both numbers named, and never as a bare "99.9%
 accurate": "≥ 99.9% of automatic fixes correct; healed automatically N%, detected M% (by lane)".
-At the floor of 2026-11-30: no wrong fix in 5,332 synthetic, 4,749 real and 776 steady-state
-applied batches; healed automatically 70.7% on synthetic data, 52.4% on real data and 79.0% in
-steady state; detected 100%, 93.9% and 99.1%. A fault not healed was held back (quarantined,
+At the floor of 2026-12-24: no wrong fix in 5,163 synthetic, 4,553 real and 734 steady-state
+applied batches; healed automatically 68.3% on synthetic data, 50.2% on real data and 78.1% in
+steady state; detected 100%, 93.9% and 99.0%. (The floor before it healed 70.7%, 52.4% and 79.0%.
+The owner lowered it for phase 2c below: a unit change no batch can prove is proposed, not
+applied.) A fault not healed was held back (quarantined,
 never written) or missed: no miss on synthetic data; 550 silent misses in 8,950 real trials (448
 duplicates on keyless data, 65 decoy rescales by x2.5 or x7, 25 rescales, 10 null spikes, 2
-combinations) and 19 missed alerts (combinations); 9 silent misses in 977 steady-state fault
+combinations) and 19 missed alerts (combinations); 9 silent misses in 935 steady-state fault
 batches (7 duplicates on keyless data, 2 rescales).
 
 ## Phases
@@ -221,6 +223,84 @@ data.
   re-run cover it. Writing unchecked data would be a guess.
 - **Accuracy:** the phase-2a benchmark stays green. Pipeline tests reuse its fault injectors
   end to end.
+
+## Phase 2c contract (2026-12-02): a person can approve what no batch can prove
+
+Decision 1 (no human gate) stands for everything a batch proves. One class of repair cannot be proven by data at
+all: a unit change whose values a conversion by a rate near the factor could have left too. In integer cents of a
+two-decimal amount every whole number restores to a valid amount whatever the factor behind it, and a rate within a few
+percent of 1 cannot be told from the unit change by any batch (BUG-622: a version that applied it repaired 34 of 150
+x0.98 conversions wrongly). The same goes for whole units sent in a larger one (BUG-635), for numbers that end in zeros
+(BUG-658: `94000` at 9.8 divides by ten exactly; BUG-664: `126` at 104 is `13104`, which a price list writes as `13100`)
+and for a column that uses all the digits of a float (BUG-661: every value restores by any factor). What does exclude a
+rate is a trace of the multiplication itself: in floats `19.99 * 100` is `1998.9999999999998`, and only the true factor
+restores that. A batch speaks for itself when at least ten of its values carry such digits and the multiplication
+explains every other one (`actuator_agent._rate_not_excluded`).
+Decision 2 therefore holds everything else: quarantine, with the reason. Phase 2c
+adds what to do next, because a held batch that nobody is told about heals nothing.
+
+- **Filed, once.** The repair is returned in `proposed_repairs` and filed per source and repair
+  (`uasr_repair_proposals`, unique on source, type, column and factor). A feed that sends cents every day files one
+  proposal and counts the batches (`times_seen`), not one per batch.
+- **A person answers the one question the data cannot.** `POST /uasr/proposals/{id}/approve` authorizes exactly that
+  repair for exactly that source. `reject` keeps it held and stops it showing as pending; `revoke` ends an approval. What
+  a person rejected or revoked is not applied to any batch, not even to one whose own digits prove it. A
+  rejected, revoked or lapsed proposal can be approved again. An approval in force is not renewed in place: revoke it,
+  then approve again. The deciding principal is the authenticated caller, never the request body, and another tenant's
+  proposal answers like a missing one.
+- **Authorization is not a transform.** It applies nothing by itself and it is not a standing shim (a shim applies last
+  week's proof to today's data). `prove_repairs` re-proves the repair on every batch: the factor must be the one power
+  of ten that fits, no neighbour (x0.5, x0.8, x1.25, x2) may fit, every value restores exactly, the rows land inside
+  the baseline's range, and the sandbox passes. Only the mean test for such batches is waived, because it exists to
+  guess what the person has now said. A batch whose repair is only proposed is no evidence against the other repairs of
+  its column (BUG-665). The canary watches the repair like any other, and one it rolled back stays
+  blocked for 1 hour, then 6, then 24, approval or not. After that the approval still authorizes it, so a person who
+  wants it to stay off revokes the approval. A feed that returns to dollars needs nothing (a batch that fits the
+  baseline is untouched), and one that moves to another power of ten is judged on its own. One that moves to a
+  conversion rate near 1 is still repaired under the approval (next point); one further away is held with the reason
+  and no proposal.
+- **It ends, and it warns.** An approval vouches that the feed is in this unit and this currency, which no batch
+  can check: a conversion rate near the factor looks the same, and nothing in a batch notices when a feed switches
+  to one. So the approval expires (90 days unless the person grants 1 to 365), revoking is one call, and it names the
+  baseline it was given for (`ColumnDistribution.identity`, a digest of the column's statistics), because against another
+  one the same factor can restore another currency. While the column has another baseline the approval does not hold; the
+  same baseline registered again keeps it, and the old one registered again brings it back unless somebody has decided on
+  the repair since. (None of that is a decision
+  or has a ledger record; the approval's own record names its baseline.) The next batch that needs a repair whose
+  approval ended is
+  held and puts the proposal back to `pending`, so runs count it and the list shows it like a new one. That includes a
+  batch only the approval would have let through, which would otherwise be held with nobody asked: its proposal carries
+  a `warning` to check the currency. The mean test the approval waives is not forgotten: every batch applied under it
+  records `proof.mean_z`, and one past the test's own limit (3 standard errors from the baseline's mean) is applied with
+  an `approval_mean_shift` alert, which leaves the run DEGRADED and says to revoke if the feed is no longer in plain
+  units of the same currency. The alert is no safeguard against a rate near 1. On the demo feed, of 100 batches of 2,000
+  rows per rate (the largest page a pipeline run sends), 92 or more were repaired at every rate from x0.9 to x1.03 and
+  61 at x1.05, and the alert came with 23 at x0.9, none at x0.95 to x0.99, 4 at x1.02, 12 at x1.03 and 21 at x1.05.
+  That is why a person approves only after the vendor confirms the unit and the currency.
+- **Nobody writes a status.** Batches write the proposal, a person adds a decision (`uasr_repair_decisions`, numbered
+  per proposal, so of two people deciding at once one is told that the other was first), and a baseline has a name of its
+  own. Where the proposal stands is read from the three, so a batch, a person and a new baseline can come at the same
+  moment, on different instances, without undoing each other.
+- **Audited.** Each decision is chained into the tenant's audit ledger (`uasr.repair_decision`: who, when, until when,
+  the repair, the baseline, a digest of the note). The two are different databases, so a decision is saved first and
+  chained second. An approval changes what UASR does to the next batch, so it holds only once the ledger has it: until
+  then what held before still does, and the caller gets a 503. A rejection or a revoke only stops a repair, so it holds
+  once saved. What a dead process or a slow ledger leaves without its record (`ledger_hash` is null) is chained by
+  the next drifted batch, list or decision that touches it, with the time it was made and in the order they were made. Any number
+  of them may try: the ledger takes each decision once (`append_audit(once=True)`), and a try that arrives late finds
+  the record already there. A source no tenant owns has its decisions in the chain `unscoped`,
+  where its receipts are, not in the chain of the admin who made them. The signed receipt of every batch names the
+  proposals it applied or held rows for (`proposals`), and its ledger record the applied ones (`approvals`), so the
+  ledger alone answers which batches ran under which decision.
+- **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
+  (`heal.proposals`, and `proposed_repairs` per source, at most 50 of them), in the stream's metrics (a count: the
+  proposals that were pending when a micro-batch last needed them), through the gateway (`/api/v1/uasr/proposals`), the
+  SDK and its CLI. The Pipelines page shows a run's pending proposals and can approve one; rejecting, revoking and the
+  full list are in the API, the SDK and the CLI. An approved repair that was not applied comes back in
+  `proposed_repairs` marked approved: `quarantine_only` never applies one, and a batch another column holds returns
+  nothing. Rows already held are not released by an approval; the next run, or a re-send, is healed.
+- **Measured.** The fixed-point lane's approval part (`tests/accuracy/test_heal_accuracy_fixed_point.py`) approves
+  every proposed trial and sends the batch again: it must come back as the exact original dollars.
 
 ## Detection limits (BUG-579)
 

@@ -356,14 +356,30 @@ def test_verify_uploads_are_listed_then_deleted_and_nothing_else_is(tmp_path: Pa
     assert files["customer"].exists() and files["near_miss"].exists() and files["too_deep"].exists()
 
 
-def test_an_unreadable_uploads_fallback_is_skipped_not_a_crash(tmp_path: Path, monkeypatch) -> None:
-    # CI runners have a root-only /var/lib/docker: the fallback exists but cannot be read.
+def _load_script(monkeypatch):
+    """The script as a module, for what its command line cannot show."""
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("cleanup_mod", SCRIPT_PATH)
     mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "cleanup_mod", mod)  # dataclasses look the module up
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_every_uasr_table_that_holds_a_source_is_cleaned(monkeypatch) -> None:
+    # The proposals table was new and not in the script's list, so what a live check filed there would have stayed.
+    from metadata_store.db import Base
+    from uasr import models  # noqa: F401  (registers the tables)
+
+    with_a_source = {name for name, table in Base.metadata.tables.items()
+                     if name.startswith("uasr_") and "source_id" in table.columns}
+    assert with_a_source == set(_load_script(monkeypatch).UASR_TABLES)
+
+
+def test_an_unreadable_uploads_fallback_is_skipped_not_a_crash(tmp_path: Path, monkeypatch) -> None:
+    # CI runners have a root-only /var/lib/docker: the fallback exists but cannot be read.
+    mod = _load_script(monkeypatch)
 
     def denied(self):
         raise PermissionError(13, "Permission denied", str(self))
