@@ -172,6 +172,10 @@ class SourceHealSummary(BaseModel):
     pages: int = 0
     repairs: List[Dict[str, Any]] = Field(default_factory=list)
     alerts: List[Dict[str, Any]] = Field(default_factory=list)
+    # Not in ``repairs``: a proposal is a fix UASR supports but cannot prove (a unit change in
+    # integer cents), so it changed no row and the batch's rows were quarantined instead.
+    # One entry per proposal, as UASR last reported it during the run.
+    proposed_repairs: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class PipelineHealSummary(BaseModel):
@@ -180,6 +184,9 @@ class PipelineHealSummary(BaseModel):
     rows_quarantined: int = 0
     repairs: int = 0
     alerts: int = 0
+    # Distinct proposals still pending: the fixes waiting on a person's decision. One that
+    # was approved or rejected meanwhile needs none, so it is not counted.
+    proposals: int = 0
     # The per-pipeline DuckDB table (in the tenant's pipeline_tables.duckdb) that holds
     # this run's quarantined rows; None when nothing was quarantined.
     quarantine_table: Optional[str] = None

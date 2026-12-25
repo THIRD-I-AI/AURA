@@ -22,6 +22,7 @@ Usage
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -422,7 +423,7 @@ class DuckDBAdapter(DatabaseAdapter):
         if not self._conn:
             return {"ok": False, "error": "not connected"}
         try:
-            self._conn.execute("SELECT 1")
+            await asyncio.to_thread(self._conn.execute, "SELECT 1")
             return {"ok": True, "backend": "duckdb"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -432,13 +433,14 @@ class DuckDBAdapter(DatabaseAdapter):
     ) -> List[Dict[str, Any]]:
         if not self._conn:
             return []
-        try:
-            if params:
-                result = self._conn.execute(query, list(params))
-            else:
-                result = self._conn.execute(query)
+
+        def read() -> List[Dict[str, Any]]:
+            result = self._conn.execute(query, list(params or ()))
             cols = [desc[0] for desc in result.description]
             return [dict(zip(cols, row)) for row in result.fetchmany(limit)]
+
+        try:
+            return await asyncio.to_thread(read)
         except Exception as exc:
             logger.warning("DuckDB query failed: %s", exc)
             return []
@@ -449,11 +451,9 @@ class DuckDBAdapter(DatabaseAdapter):
         if not self._conn:
             return 0
         try:
-            if params:
-                self._conn.execute(query, list(params))
-            else:
-                self._conn.execute(query)
-            return self._conn.execute("SELECT changes()").fetchone()[0]  # type: ignore
+            # DuckDB answers a write with its row count, and other statements with no row.
+            count = await asyncio.to_thread(lambda: self._conn.execute(query, list(params or ())).fetchone())
+            return count[0] if count else 0
         except Exception as exc:
             logger.warning("DuckDB write failed: %s", exc)
             return 0

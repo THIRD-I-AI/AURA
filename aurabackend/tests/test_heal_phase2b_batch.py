@@ -280,6 +280,31 @@ async def test_repaired_source_column_reaches_the_sink_as_ground_truth(tmp_path,
     assert strict_equal(_read(tmp_path, "acme", "out"), t.expected)
 
 
+async def test_a_column_whose_type_changed_reaches_the_sink_with_every_digit_or_not_at_all(tmp_path, uasr):
+    """BUG-722/723: ZIP codes loaded as INTEGER and 64-bit keys loaded as DOUBLE went to the sink as "repaired", the
+    codes without their zeros and the keys rounded."""
+    sql = ("SELECT range AS n, CAST(printf('%05d', 501 + (range * 7919 + {seed}) % 90000) AS {zip}) AS zip, "
+           "CAST(2004886124585450602 + (range + {seed}) * 1000003 AS {key}) AS key FROM range(400)")
+    tenant, pid = "acme", f"pipe_{uuid.uuid4().hex[:8]}"
+    was = {"zip": "VARCHAR", "key": "BIGINT"}
+    _put_source(tmp_path, tenant, "src.duckdb", [], sql=sql.format(seed=1, **was))
+    assert (await _run(_pipeline(pid), tenant)).status == PipelineStatus.SUCCESS
+
+    _put_source(tmp_path, tenant, "src.duckdb", [], sql=sql.format(seed=5000, **{**was, "zip": "INTEGER"}))
+    run = await _run(_pipeline(pid), tenant)
+    assert [(r["type"], r["column"]) for r in run.heal.sources[0].repairs] == [("retype", "zip")], run.error
+    truth = duckdb.connect().execute(sql.format(seed=5000, **was)).fetchall()
+    assert any(row[1].startswith("0") for row in truth)
+    assert [tuple(r.values()) for r in _read(tmp_path, tenant, "out")] == truth
+    assert _types(tmp_path, tenant, "out") == {"n": "BIGINT", **{"zip": "VARCHAR", "key": "BIGINT"}}
+
+    _put_source(tmp_path, tenant, "src.duckdb", [], sql=sql.format(seed=9000, **{**was, "key": "DOUBLE"}))
+    run = await _run(_pipeline(pid), tenant)
+    source = run.heal.sources[0]
+    assert (source.rows_out, source.rows_quarantined, source.repairs) == (0, 400, []), source
+    assert "a float of this size is rounded" in _quarantine(tmp_path, tenant, pid)[0]["reason"]
+
+
 def _quarantine(tmp_path, tenant: str, pid: str) -> List[Dict[str, Any]]:
     return _read(tmp_path, tenant, f"_aura_quarantine_{pid}") or []
 

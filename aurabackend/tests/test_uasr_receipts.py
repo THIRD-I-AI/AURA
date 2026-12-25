@@ -16,6 +16,10 @@ import pytest_asyncio
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "uasr_sdk", "src"))
+
+from uasr_client import receipt as SDK  # noqa: E402
+
 from shared import audit_ledger as L  # noqa: E402
 from shared.receipt_keys import Keyring  # noqa: E402
 from uasr import receipts as R  # noqa: E402
@@ -248,6 +252,50 @@ async def test_quarantine_only_records_proposals_and_applies_nothing(env):
     body = receipt["body"]
     assert body["repairs"] == [] and body["proposed_repairs"][0]["type"] == "rescale"
     assert body["counts"] == {"sent": 4, "clean": 0, "repaired": 0, "quarantined": 4}
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_names_the_approval_a_repair_ran_under_and_the_proposal_one_waits_on(env):
+    approval = {"proposal_id": "ab12", "decided_by": "ops@acme.test", "decided_at": "2026-12-01T09:30:00",
+                "expires_at": "2027-03-01T09:30:00"}
+    applied = {"type": "rescale", "column": "amount", "proof": {"factor": 100.0, "approved": True, "approval": approval}}
+    waiting = {"type": "rescale", "column": "fee", "proof": {"factor": 100.0}, "proposal_id": "cd34",
+               "status": "pending", "times_seen": 2}
+    response = dict(RESPONSE, repairs=[applied], proposed_repairs=[waiting])
+    receipt = await _issue(env, response=response)
+    assert receipt["body"]["proposals"] == [
+        {"proposal_id": "ab12", "type": "rescale", "column": "amount", "status": "approved", "applied": True},
+        {"proposal_id": "cd34", "type": "rescale", "column": "fee", "status": "pending", "applied": False}]
+    # A client from before proposals recomputes these entries whole, so nothing may be added to them.
+    for repair in receipt["body"]["repairs"] + receipt["body"]["proposed_repairs"]:
+        assert set(repair) == {"type", "column", "proof_sha256"}
+    assert "ops@acme.test" not in json.dumps(receipt)  # who decided is in the ledger, in the decision's own record
+    record = await L.record_for_cert("acme", receipt["ledger"]["cert_hash"])
+    assert record.payload["approvals"] == ["ab12"]
+
+    keys = env.public_keys()
+    assert R.verify_receipt(receipt, keys, response=response).trusted
+    another = {**applied, "proof": {**applied["proof"], "approval": {**approval, "proposal_id": "ef56"}}}
+    for edited in (dict(response, repairs=[another]),
+                   dict(response, proposed_repairs=[dict(waiting, status="approved")]),
+                   dict(response, proposed_repairs=[dict(waiting, proposal_id="ef56")])):
+        assert not R.verify_receipt(receipt, keys, response=edited).valid
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_without_approvals_says_nothing_about_them(env):
+    receipt = await _issue(env)
+    assert receipt["body"]["proposals"] == []
+    record = await L.record_for_cert("acme", receipt["ledger"]["cert_hash"])
+    assert "approvals" not in record.payload
+
+
+def test_a_receipt_from_before_proposals_still_describes_its_response():
+    earlier = {k: v for k, v in R.claims_of(RESPONSE).items() if k != "proposals"}
+    assert R.claim_problems(earlier, RESPONSE) == SDK.claim_problems(earlier, RESPONSE) == []
+    waiting = dict(RESPONSE, proposed_repairs=[{"type": "rescale", "column": "fee", "proof": {}, "proposal_id": "cd34"}])
+    for claims in (R, SDK):  # and it cannot be passed off as the receipt of a heal that a person has a part in
+        assert "the receipt's proposals is not what the response says" in claims.claim_problems(earlier, waiting)
 
 
 def test_non_finite_numbers_in_a_batch_do_not_break_the_fingerprint():

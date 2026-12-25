@@ -104,6 +104,14 @@ class HealResult:
         self.alerts: List[Dict[str, Any]] = raw.get("alerts") or []
         self.receipt: Optional[Dict[str, Any]] = raw.get("receipt")
 
+    @property
+    def proposals(self) -> List[Dict[str, Any]]:
+        """The repairs this batch did not get and a person decides on (``UASRClient.approve_proposal``): each has a
+        ``proposal_id`` and its ``status``: pending, rejected or revoked, or approved when something else held the batch
+        (another column, or ``quarantine_only``). Once every one of them is approved, the next batch that still proves
+        them is repaired."""
+        return [r for r in self.repairs if not r["applied"] and r.get("proposal_id")]
+
     def _fields(self) -> tuple:
         return self.clean_rows, self.quarantined_rows, self.repairs, self.alerts, self.receipt
 

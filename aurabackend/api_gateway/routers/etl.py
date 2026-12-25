@@ -308,15 +308,13 @@ def _build_transform_sql(table: str, steps: List[ETLTransformStep], con=None) ->
                         replaces.append(f'COALESCE({qc}, MEDIAN({qc}) OVER ()) AS {qc}')
                     elif strategy in ("mean", "median") and not is_numeric:
                         if fill_val and not _val_is_numeric:
-                            safe = fill_val.replace("'", "''")
-                            replaces.append(f"COALESCE({qc}, '{safe}') AS {qc}")
+                            replaces.append(f"COALESCE({qc}, {quote_literal(fill_val)}) AS {qc}")
                     elif is_numeric and fill_val and _val_is_numeric:  # BUG-185: numeric only, re-rendered
                         replaces.append(f'COALESCE({qc}, {_numeric_fill_literal(fill_val)}) AS {qc}')
                     elif is_numeric and not fill_val:
                         replaces.append(f'COALESCE({qc}, 0) AS {qc}')
                     elif not is_numeric and fill_val and not _val_is_numeric:
-                        safe = fill_val.replace("'", "''")
-                        replaces.append(f"COALESCE({qc}, '{safe}') AS {qc}")
+                        replaces.append(f"COALESCE({qc}, {quote_literal(fill_val)}) AS {qc}")
                 if replaces:
                     cte_parts.append(f'{alias} AS (SELECT * REPLACE ({", ".join(replaces)}) FROM {_q(prev)})')
                 else:
@@ -672,7 +670,7 @@ async def etl_from_natural_language(req: ETLNaturalLanguageRequest, request: Req
 
         def _load_and_sample():
             file_info = smart_load_file(con, duckdb_uri, table_name, use_llm=True)
-            sample = con.execute(f'SELECT * FROM "{table_name}" LIMIT 5').fetchall()
+            sample = con.execute(f"SELECT * FROM {_q(table_name)} LIMIT 5").fetchall()
             return file_info, sample
 
         file_info, sample = await asyncio.to_thread(_load_and_sample)
@@ -699,7 +697,7 @@ async def etl_from_natural_language(req: ETLNaturalLanguageRequest, request: Req
         if con is not None:
             con.close()
 
-    llm = get_llm()
+    llm = await asyncio.to_thread(get_llm)
 
     prompt = f"""You are a data transformation expert. Given a source table schema and user instruction,
 generate a list of ETL transform steps as JSON.
@@ -721,7 +719,7 @@ Return ONLY the JSON array, no markdown, no explanation."""
 
     transforms = []
     llm_error = None
-    if llm.is_available():
+    if await asyncio.to_thread(llm.is_available):
         try:
             parsed = await asyncio.to_thread(llm.generate_json, prompt)
             if isinstance(parsed, list):

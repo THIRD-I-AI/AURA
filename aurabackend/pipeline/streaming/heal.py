@@ -71,6 +71,9 @@ class HealOutcome:
     quarantined: List[Tuple[StreamEvent, str]] = field(default_factory=list)
     repairs: List[Dict[str, Any]] = field(default_factory=list)
     alerts: List[Dict[str, Any]] = field(default_factory=list)
+    # Fixes UASR supports but cannot prove, held for a person to approve: the rows they
+    # concern are in ``quarantined``, not changed, so they are not in ``repairs``.
+    proposed_repairs: List[Dict[str, Any]] = field(default_factory=list)
     degraded: bool = False
     reason: Optional[str] = None
     baseline_registered: bool = False
@@ -175,6 +178,7 @@ def _outcome(events: List[StreamEvent], body: Dict[str, Any]) -> HealOutcome:
         quarantined=quarantined,
         repairs=list(body.get("repairs") or []),
         alerts=list(body.get("alerts") or []),
+        proposed_repairs=list(body.get("proposed_repairs") or []),
         degraded=bool(body.get("degraded")),
         reason=body.get("reason"),
     )

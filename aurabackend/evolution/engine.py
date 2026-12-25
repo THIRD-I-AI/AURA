@@ -337,8 +337,8 @@ class EvolutionEngine:
         Ask the LLM to analyse context and propose a concrete improvement.
         Returns an unsaved ImprovementProposal or None if LLM is unavailable.
         """
-        llm = get_llm()
-        if not llm.is_available():
+        llm = await asyncio.to_thread(get_llm)
+        if not await asyncio.to_thread(llm.is_available):
             return None
 
         prompt = (
