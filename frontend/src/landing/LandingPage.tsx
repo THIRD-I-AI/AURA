@@ -45,7 +45,7 @@ const METHODS: { kind: string; names: string[] }[] = [
   { kind: 'Repairs, when the batch proves them', names: ['A renamed column', 'Numbers sent as text', 'A new column, kept as it is'] },
   { kind: 'Flags, or holds for you', names: ['Repeated ids', 'More empty cells than usual', 'Text where a number belongs', 'A missing column', 'Values far from their history', 'Amounts in another unit'] },
   { kind: 'Estimates of a cause', names: ['Double machine learning', 'Targeted maximum likelihood', 'Instrumental variables, if you name one', 'Four more through the API'] },
-  { kind: 'Checks that try to break it', names: ['Placebo treatment', 'Random common cause', 'Data subset', 'E-value sensitivity'] },
+  { kind: 'Checks that try to break it', names: ['Placebo treatment', 'Random common cause', 'Data subset', 'Hidden confounder'] },
 ];
 
 function JobExample({ job }: { job: number }) {

@@ -38,6 +38,7 @@ from .models import (
     DriftType,
     schema_types_match,
 )
+from .number_text import writing_rules
 from .state_store import InMemoryStateStore, SourceState, StateStore
 
 logger = logging.getLogger("uasr.drift_detector")
@@ -544,6 +545,8 @@ class DriftDetector:
                 values = [r.get(col) for r in batch.rows]
                 dist.role, dist.value_format, dist.value_bound = self._infer_role(
                     values, dist, declared.get(col), name=col, keyed=col in declared_key)
+                if dist.value_kind == "str":
+                    dist.written_as = writing_rules(values)
             # Also register a reference embedding so semantic drift works
             emb = self._compute_batch_embedding(batch, exclude=self._no_distribution_columns(distributions))
             if emb:
@@ -589,8 +592,8 @@ class DriftDetector:
             for col, dist in distributions.items():
                 prev = (st.baseline or {}).get(col)
                 if dist.role is None and prev is not None and prev.role and prev.value_kind == dist.value_kind:
-                    dist.role, dist.value_format, dist.value_bound = (
-                        prev.role, prev.value_format, prev.value_bound)
+                    dist.role, dist.value_format, dist.value_bound, dist.written_as = (
+                        prev.role, prev.value_format, prev.value_bound, prev.written_as)
             st.baseline = distributions
             # BUG-568: a distributions-only re-baseline (mapek_worker) carries
             # no row-level facts, so the previous batch's duplicate profile is
@@ -988,6 +991,13 @@ class DriftDetector:
                 return None
             most = max(most, places)
         return most
+
+    @classmethod
+    def _full_digit_share(cls, values: np.ndarray) -> float:
+        """The share of ``values`` past ``_RECORDED_DECIMALS`` places (``ColumnDistribution.full_digits``), measured on
+        about a thousand of them, evenly spread, because each is written out to count its places."""
+        sample = values[::max(1, len(values) // 1000)].tolist()
+        return sum(cls._decimal_places(v) > _RECORDED_DECIMALS for v in sample) / len(sample)
 
     # Declared snapshot type names for a float column ("number" and "unknown" are
     # not: they leave the recorded kind standing).
@@ -2007,9 +2017,11 @@ class DriftDetector:
             # preserving the previous all-or-nothing type detection while
             # replacing three O(n) Python passes (per-element float(),
             # sum-of-squares, set()) with GIL-releasing numpy kernels.
+            # Sorted, so that the sums below come out the same to the last bit whatever order the rows are in: the same
+            # baseline has one name (``ColumnDistribution.identity``).
             numeric_arr = None
             try:
-                numeric_arr = np.asarray(values, dtype=float)
+                numeric_arr = np.sort(np.asarray(values, dtype=float))
             except (ValueError, TypeError):
                 numeric_arr = None
 
@@ -2021,6 +2033,8 @@ class DriftDetector:
                 distinct = np.unique(numeric_arr)
                 dist.distinct_count = int(distinct.size)
                 dist.decimals = self._recorded_decimals(distinct)
+                if dist.decimals is None:
+                    dist.full_digits = self._full_digit_share(numeric_arr)
                 if bin_edges and col in bin_edges:
                     dist.histogram = self._histogram_on_edges(numeric_arr, bin_edges[col])
                 else:

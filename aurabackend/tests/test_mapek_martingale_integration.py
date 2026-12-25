@@ -413,7 +413,7 @@ async def test_knowledge_update_does_not_register_martingale_baseline_without_fl
     assert w._martingale is None
 
 
-def test_manual_baseline_endpoint_registers_martingale(monkeypatch) -> None:
+def test_manual_baseline_endpoint_registers_martingale(uasr_db, monkeypatch) -> None:
     """DSR-009: /uasr/baseline is the other place a baseline can be
     registered (outside the Kafka/mapek_worker batch loop). It must also
     reach the martingale channel when a worker with the flag on exists."""

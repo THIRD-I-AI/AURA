@@ -209,7 +209,7 @@ _HEIGHT_SCHEMA = {"key": "int", "height": "float"}
 
 
 def _height_rows(n: int, rnd: random.Random):
-    # A measurement recorded to one decimal, wide enough that a 5% factor hides in it.
+    # A measurement recorded to one decimal, wide enough that a 1% factor hides in it.
     return [{"key": rnd.randrange(1, 10 ** 6), "height": round(rnd.gauss(2800.0, 392.0), 1)} for _ in range(n)]
 
 
@@ -226,8 +226,8 @@ async def test_a_factor_that_is_not_a_power_of_ten_is_not_proven_as_one():
     rnd = random.Random(100)
     baseline = _height_rows(900, rnd)
     truth = _height_rows(184, rnd)
-    sent = [{**r, "height": r["height"] * 1050} for r in truth]
-    # Precondition: the column's distribution alone cannot tell x1050 from x1000.
+    sent = [{**r, "height": round(r["height"] * 1010)} for r in truth]
+    # Precondition: the column's distribution alone cannot tell x1010 from x1000.
     det = DriftDetector()
     det.register_baseline("h", BatchPayload(source_id="h", columns=list(_HEIGHT_SCHEMA), rows=baseline))
     power, _ = prove_scale([r["height"] for r in sent], det.baseline_distributions("h")["height"])
@@ -240,16 +240,16 @@ async def test_a_factor_that_is_not_a_power_of_ten_is_not_proven_as_one():
     assert "precision (1 decimal place(s))" in out["reason"]
 
 
-async def test_a_real_x1000_on_the_same_column_is_still_repaired():
+async def test_a_real_x1000_on_the_same_column_is_proposed():
+    # Not refused like the x1010, and not applied either: whole numbers say nothing about the factor (BUG-664).
     rnd = random.Random(178)
     baseline = _height_rows(900, rnd)
     truth = _height_rows(184, rnd)
-    sent = [{**r, "height": r["height"] * 1000} for r in truth]
+    sent = [{**r, "height": round(r["height"] * 1000)} for r in truth]
 
     out = await _heal_height(baseline, sent)
 
-    assert out["healed"] is True, out.get("reason")
-    assert out["rows"] == truth and [r["type"] for r in out["repairs"]] == ["rescale"]
+    assert out["rows"] == [] and [p["proof"]["factor"] for p in out["proposed_repairs"]] == [1000.0], out.get("reason")
 
 
 @pytest.mark.parametrize("value, power, kind, decimals, expected", [

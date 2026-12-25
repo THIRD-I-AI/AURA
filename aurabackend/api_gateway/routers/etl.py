@@ -430,7 +430,7 @@ async def etl_from_natural_language(req: ETLNaturalLanguageRequest, request: Req
 
         def _load_and_sample():
             file_info = smart_load_file(con, duckdb_uri, table_name, use_llm=True)
-            sample = con.execute(f'SELECT * FROM "{table_name}" LIMIT 5').fetchall()
+            sample = con.execute(f"SELECT * FROM {_q(table_name)} LIMIT 5").fetchall()
             return file_info, sample
 
         file_info, sample = await asyncio.to_thread(_load_and_sample)
@@ -457,7 +457,7 @@ async def etl_from_natural_language(req: ETLNaturalLanguageRequest, request: Req
         if con is not None:
             con.close()
 
-    llm = get_llm()
+    llm = await asyncio.to_thread(get_llm)
 
     prompt = f"""You are a data transformation expert. Given a source table schema and user instruction,
 generate a list of ETL transform steps as JSON.
@@ -481,7 +481,7 @@ Return ONLY the JSON array, no markdown, no explanation."""
 
     transforms = []
     llm_error = None
-    if llm.is_available():
+    if await asyncio.to_thread(llm.is_available):
         try:
             parsed = await asyncio.to_thread(llm.generate_json, prompt)
             if isinstance(parsed, list):

@@ -226,7 +226,7 @@ def _locked_source_connection(uri: Optional[str], alias: str) -> Any:
     con = new_connection()
     try:
         # The budget the query had when it ran on the run's own connection.
-        con.execute(f"SET memory_limit='{RUN_MEMORY_LIMIT}'")
+        con.execute(f"SET memory_limit={quote_literal(RUN_MEMORY_LIMIT)}")
         # The rows cross into the run as Arrow; without this a SUM arrives as
         # DECIMAL(38,0), a UUID as text and a TIMETZ without its offset.
         con.execute("SET arrow_lossless_conversion=true")
@@ -316,7 +316,7 @@ class PipelineEngine:
                 raise ValueError(
                     f"A pipeline may have at most {MAX_PIPELINE_STEPS} steps; this one has {len(pipeline.steps)}"
                 )
-            conn.execute(f"SET memory_limit='{RUN_MEMORY_LIMIT}'")
+            await asyncio.to_thread(conn.execute, f"SET memory_limit={quote_literal(RUN_MEMORY_LIMIT)}")
 
             # ── 1. LOAD SOURCE ────────────────────────────────────────
             source_table = await self._load_source(conn, pipeline.source, source_progress_cb, tenant)
@@ -324,8 +324,8 @@ class PipelineEngine:
 
             # Count source rows
             src_count = (await asyncio.to_thread(
-                conn.execute, f"SELECT COUNT(*) FROM {_q(source_table)}"
-            )).fetchone()[0]
+                lambda: conn.execute(f"SELECT COUNT(*) FROM {_q(source_table)}").fetchone()
+            ))[0]
             run.rows_read = src_count
 
             # Source columns
@@ -370,8 +370,8 @@ class PipelineEngine:
 
             # Get output metadata
             out_count = (await asyncio.to_thread(
-                conn.execute, f"SELECT COUNT(*) FROM {_q(final_table)}"
-            )).fetchone()[0]
+                lambda: conn.execute(f"SELECT COUNT(*) FROM {_q(final_table)}").fetchone()
+            ))[0]
             out_cols = [desc[0] for desc in (await asyncio.to_thread(
                 conn.execute, f"SELECT * FROM {_q(final_table)} LIMIT 0"
             )).description]
@@ -379,9 +379,9 @@ class PipelineEngine:
             run.columns_out = out_cols
 
             # Preview rows
-            preview_rows = (await asyncio.to_thread(
-                conn.execute, f"SELECT * FROM {_q(final_table)} LIMIT {preview_limit}"
-            )).fetchall()
+            preview_rows = await asyncio.to_thread(
+                lambda: conn.execute(f"SELECT * FROM {_q(final_table)} LIMIT {preview_limit}").fetchall()
+            )
             col_descs = [desc[0] for desc in (await asyncio.to_thread(
                 conn.execute, f"SELECT * FROM {_q(final_table)} LIMIT 0"
             )).description]
@@ -822,8 +822,7 @@ class PipelineEngine:
                 if not literals:
                     raise _bad(f"no values for {op.upper()}")
                 return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op.upper()} ({', '.join(literals)})"
-            safe_val = str(val).replace("'", "''")
-            return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op} '{safe_val}'"
+            return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op} {quote_literal(val)}"
 
         elif t == StepType.SORT:
             col = cfg.get("column", "")

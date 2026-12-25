@@ -206,7 +206,7 @@ class PipelineGenerator:
             if local_fallback is not None:
                 logger.info("[Generator] LLM returned no result — using local parser result")
                 return local_fallback
-            if not self._llm.is_available():
+            if not await asyncio.to_thread(self._llm.is_available):
                 raise ValueError(
                     "No LLM provider available. Check that GROQ_API_KEY (or another provider key) is set."
                 )

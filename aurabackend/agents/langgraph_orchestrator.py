@@ -16,6 +16,7 @@ the planner emits a chain that exceeds the canonical 4-stage path.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -233,7 +234,6 @@ def _dpc_registry(con: Any) -> Any:
     running no verification at all, because a false mismatch teaches users to
     ignore the warning.
     """
-    import asyncio as _asyncio
 
     from agents.tool_registry import Tool, ToolRegistry
 
@@ -245,7 +245,7 @@ def _dpc_registry(con: Any) -> Any:
             cur = con.execute(query)
             return [d[0] for d in cur.description], cur.fetchall()
 
-        cols, rows = await _asyncio.to_thread(_run)
+        cols, rows = await asyncio.to_thread(_run)
         return {"columns": cols, "rows": [list(r) for r in rows]}
 
     reg = ToolRegistry()
@@ -286,7 +286,7 @@ async def verify_node(state: OrchestratorState) -> Dict[str, Any]:
         vr = await verify_sql_result(
             state.user_prompt, state.sql.sql,
             state.execution.columns, state.execution.rows,
-            _dpc_registry(con), get_llm(),
+            _dpc_registry(con), await asyncio.to_thread(get_llm),
             timeout=dpc_timeout(), max_rows=dpc_max_rows(),
         )
         out = VerificationOutput(

@@ -8,13 +8,13 @@ export const COMPAS = {
     { method: 'Double machine learning', point: '+2.4', ci: '−3.0 to +7.8' },
     { method: 'Targeted max. likelihood', point: '+2.3', ci: '−0.5 to +5.0' },
   ],
-  // The four refutation checks of that run, as reported (sensitivity did not pass:
-  // the estimate is not robust to modest hidden confounding).
+  // The four checks. The last one asks what is left of the effect if a hidden factor is as
+  // strong as the strongest measured one, here the prior offenses. Nothing is left.
   checks: [
     { name: 'Placebo treatment', result: 'passed' },
     { name: 'Random common cause', result: 'passed' },
     { name: 'Data subset', result: 'passed' },
-    { name: 'E-value sensitivity', result: 'fragile to hidden confounding' },
+    { name: 'Hidden confounder', result: 'fragile to hidden confounding' },
   ],
   // The engine's own sentence, word for word.
   verdict: 'No material disparate impact detected after causal adjustment.',

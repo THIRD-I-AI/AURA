@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import httpx
 
 from pipeline.models import PipelineHealSummary, SourceHealSummary
+from pipeline.proposals import approvals_used
 from shared.sql_identifiers import quote_identifier as _q
 
 logger = logging.getLogger("aura.pipeline.heal")
@@ -44,6 +45,9 @@ PAGE_MAX_ROWS = 2000
 PAGE_MAX_CELLS = 200_000
 _TIMEOUT_SECONDS = 120.0
 _MAX_ALERTS_KEPT = 50
+# A wide table whose every column changed units raises a proposal per column (UASR files up
+# to 100 for one batch); the run record keeps this many per source, each still current.
+_MAX_PROPOSALS_KEPT = 50
 
 QUARANTINE_STAGE = "__aura_quarantine_stage"
 # The private row id a run gives each source row while it heals the table. DuckDB's
@@ -109,6 +113,8 @@ class RunHealer:
         self.pipeline_id = pipeline_id
         self.run_id = run_id
         self.sources: List[SourceHealSummary] = []
+        # The last status of every proposal the run met: a source's summary keeps only _MAX_PROPOSALS_KEPT of them.
+        self._proposal_status: Dict[Tuple[Any, ...], Any] = {}
         self.quarantined = 0
         self._stage_ready = False
         # Set by the engine once the quarantined rows are written to the pipeline's table.
@@ -147,6 +153,7 @@ class RunHealer:
             rows_quarantined=self.quarantined,
             repairs=sum(len(s.repairs) for s in self.sources),
             alerts=sum(len(s.alerts) for s in self.sources),
+            proposals=sum(status == "pending" for status in self._proposal_status.values()),
             quarantine_table=self.quarantine_table,
         )
 
@@ -280,6 +287,17 @@ class RunHealer:
         for a in out.get("alerts") or []:
             if len(summary.alerts) < _MAX_ALERTS_KEPT:
                 summary.alerts.append(a)
+        raised = _proposals_in(out)
+        _merge_proposals(summary.proposed_repairs, raised)
+        self._proposal_status.update({_proposal_key(p, summary.source_id): p.get("status") for p in raised})
+        used = approvals_used(out.get("repairs"))
+        self._proposal_status.update({("id", proposal_id): "approved" for proposal_id in used})
+        for p in summary.proposed_repairs:  # an earlier page raised it, and this one ran under the approval given since
+            approval = used.get(p.get("proposal_id"))
+            if approval:
+                p.pop("warning", None)
+                p.update({k: approval.get(k) for k in ("decided_by", "decided_at", "expires_at")},
+                         status="approved", approval_ended=None)
         if out.get("degraded"):
             self._uasr_degraded = True
 
@@ -451,6 +469,42 @@ def _page_table(table: str, k: int) -> str:
 
 def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", str(name)) or "pipeline"
+
+
+def _proposal_key(p: Dict[str, Any], source_id: str = "") -> Tuple[Any, ...]:
+    """What makes two entries one proposal: its id, or, for an entry that carries none, the
+    repair itself on ``source_id`` (ids are unique across sources, a bare repair is not)."""
+    if p.get("proposal_id"):
+        return ("id", p["proposal_id"])
+    proof = p.get("proof")
+    return ("repair", source_id, p.get("type"), p.get("column"),
+            proof.get("factor") if isinstance(proof, dict) else None)
+
+
+def _proposals_in(out: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The entries of a heal answer's ``proposed_repairs``. ``_check_answer`` guards what row
+    handling needs; this field only reports a fix, so what is malformed in it is skipped instead
+    of failing a load whose rows are all accounted for."""
+    page = out.get("proposed_repairs")
+    return [p for p in page if isinstance(p, dict)] if isinstance(page, list) else []
+
+
+def _merge_proposals(kept: List[Dict[str, Any]], raised: List[Dict[str, Any]]) -> None:
+    """Fold the proposals one page raised into the source's list.
+
+    A later entry replaces an earlier one for the same proposal: a person can approve or
+    reject it while the run is still paging, and the summary must say where it ended, not
+    where it started. Past ``_MAX_PROPOSALS_KEPT`` a new proposal is left out (the run still
+    counts it), a kept one still updates.
+    """
+    at = {_proposal_key(p): i for i, p in enumerate(kept)}
+    for p in raised:
+        key = _proposal_key(p)
+        if key in at:
+            kept[at[key]] = p
+        elif len(kept) < _MAX_PROPOSALS_KEPT:
+            at[key] = len(kept)
+            kept.append(p)
 
 
 def _check_answer(out: Dict[str, Any], sent: int, source: str) -> Set[int]:

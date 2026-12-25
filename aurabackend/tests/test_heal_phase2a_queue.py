@@ -273,22 +273,22 @@ async def test_unrelated_drift_does_not_roll_back_a_correct_repair():
 
 async def test_a_different_proven_rescale_on_the_column_does_not_roll_back_the_watched_one():
     """Review of bb2bbac, finding 1, case 1: a x100 rescale is watched and upstream
-    switches to x1000. The batch is healed exactly by a proven x1000 rescale, so the
+    switches to x10. The batch is healed exactly by a proven x10 rescale, so the
     column is back on the baseline: that is not the x100 repair's regression. It used
-    to roll the x100 back, and the x1000 when upstream went back to cents, until both
+    to roll the x100 back, and the x10 when upstream went back to cents, until both
     factors were blocked for good and every provable batch was quarantined."""
     source = _source()
     _register(source)
     await _deploy_rescale(source)
 
     truth = _rows(300, 160)
-    out = await _heal(source, [{**r, "amount": r["amount"] * 1000} for r in truth])
+    out = await _heal(source, [{**r, "amount": r["amount"] * 10} for r in truth])
     assert out["healed"] is True and out["rows"] == truth
-    assert [(r["type"], float(r["proof"]["factor"])) for r in out["repairs"]] == [("rescale", 1000.0)]
+    assert [(r["type"], float(r["proof"]["factor"])) for r in out["repairs"]] == [("rescale", 10.0)]
     assert out["canary"]["rolled_back"] == []
-    assert [w["param"] for w in out["canary"]["opened"]] == ["1000.0"]
+    assert [w["param"] for w in out["canary"]["opened"]] == ["10.0"]
 
-    # Back to cents: the x100 proves again, and the x1000 is not blamed either.
+    # Back to cents: the x100 proves again, and the x10 is not blamed either.
     truth = _rows(300, 161)
     out = await _heal(source, _x100(truth))
     assert out["healed"] is True and out["rows"] == truth and out["canary"]["rolled_back"] == []
@@ -297,7 +297,7 @@ async def test_a_different_proven_rescale_on_the_column_does_not_roll_back_the_w
 
     # A batch that did not exercise a repair is not counted as clean for it either.
     by_param = {w.signature[2]: w.batches_seen for w in service._canary.watches(source)}
-    assert by_param == {"100.0": 1, "1000.0": 0}
+    assert by_param == {"100.0": 1, "10.0": 0}
 
 
 async def test_a_different_proven_retype_on_the_column_does_not_roll_back_the_watched_one():
@@ -940,15 +940,14 @@ async def test_a_reload_after_expiry_keeps_the_new_watch_and_drops_the_block():
 
 async def test_a_blocked_repair_does_not_roll_back_another_watch_on_its_column():
     # Review of 342dd7f: a refused (rolled-back) x100 counted as a failure on 'amount',
-    # so a correct x1000 watch on the same column was rolled back too.
+    # so a correct x10 watch on the same column was rolled back too.
     source = _source()
     _register(source)
     await _deploy_rescale(source)
     await _roll_back_rescale(source, 340)
-    x1000 = [{**r, "amount": r["amount"] * 1000} for r in _rows(300, 341)]
-    out = await _heal(source, x1000)
-    assert out["healed"] is True and [w["param"] for w in out["canary"]["opened"]] == ["1000.0"]
+    out = await _heal(source, [{**r, "amount": r["amount"] * 10} for r in _rows(300, 341)])
+    assert out["healed"] is True and [w["param"] for w in out["canary"]["opened"]] == ["10.0"]
 
     held = await _heal(source, _x100(_rows(300, 342)))  # the blocked fault again
     assert held["rows"] == [] and held["canary"]["rolled_back"] == []
-    assert [w.signature[2] for w in service._canary.watches(source)] == ["1000.0"]
+    assert [w.signature[2] for w in service._canary.watches(source)] == ["10.0"]

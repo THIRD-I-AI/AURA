@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from .datasets import make_dataset, strict_equal
-from .faults import FAULT_TYPES, INJECTORS, build_clean, build_trial
+from .faults import FAULT_TYPES, FIXED_POINT_DECOYS, FIXED_POINT_FAULTS, INJECTORS, build_clean, build_trial
 from .harness import CORRECT, QUARANTINED, WRONG, applied, classify, classify_clean, metrics, scores
 
 
@@ -46,6 +46,42 @@ def test_scale_down_and_int_as_float_keep_the_clean_truth_as_expected():
     for fault in ("scale_down", "int_as_float", "rename", "retype_lossless"):
         t = build_trial(fault, 3)
         assert t.expected == t.dataset.truth and t.expect_healed
+
+
+def test_the_fixed_point_faults_stay_out_of_the_lanes_whose_floors_are_recorded():
+    # accuracy_floor.json is exact for the seeded trials of FAULT_TYPES; one more type there would move them all.
+    assert not set(FIXED_POINT_FAULTS) & set(FAULT_TYPES) and not set(FIXED_POINT_FAULTS) & set(INJECTORS)
+
+
+@pytest.mark.parametrize("fault", sorted(FIXED_POINT_FAULTS))
+def test_the_fixed_point_faults_are_rebuilt_from_their_seed_and_change_what_is_sent(fault):
+    for seed in range(10):
+        a, b = build_trial(fault, seed), build_trial(fault, seed)
+        assert strict_equal(a.sent, b.sent) and a.expected == b.expected and a.detail == b.detail
+        assert not strict_equal(a.sent, a.dataset.truth), a.detail
+
+
+def test_fixed_point_sends_whole_numbers_of_the_smallest_unit_and_expects_the_exact_original():
+    for seed in range(10):
+        t = build_trial("fixed_point", seed)
+        col = next(c for c in t.dataset.columns if c.name in t.detail)
+        digits = col.params.get("digits", 2)
+        sent = [r[col.name] for r in t.sent if r.get(col.name) is not None]
+        truth = [r[col.name] for r in t.dataset.truth if r.get(col.name) is not None]
+        assert all(type(v) is int for v in sent) and t.expected == t.dataset.truth and t.expect_healed
+        assert sent == [int(round(v * 10 ** digits)) for v in truth]
+
+
+@pytest.mark.parametrize("fault", FIXED_POINT_DECOYS)
+def test_the_exchange_rate_decoy_has_no_correct_value_for_any_changed_row(fault):
+    for seed in range(10):
+        t = build_trial(fault, seed)
+        col = next(c for c in t.dataset.columns if c.name in t.detail)
+        # a null cell, and a zero (0 * rate is 0), is not changed by the conversion: only the other rows are voided
+        for sent, expected, truth in zip(t.sent, t.expected, t.dataset.truth):
+            assert (expected is not None) == (sent.get(col.name) == truth.get(col.name)), t.detail
+        leaked = classify(t, _response(t.sent, healed=True))
+        assert leaked.outcome == WRONG
 
 
 def test_a_missed_fault_returned_as_healed_is_wrong():

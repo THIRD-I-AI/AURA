@@ -216,7 +216,7 @@ class TestDuckDBAdapter:
         await adapter.connect()
         await adapter.execute_write("CREATE TABLE test_tbl (id INTEGER, name VARCHAR)")
         affected = await adapter.execute_write("INSERT INTO test_tbl VALUES (1, 'Alice')")
-        assert affected >= 0  # DuckDB changes() may vary
+        assert affected == 1
         rows = await adapter.execute_query("SELECT * FROM test_tbl")
         assert len(rows) == 1
         assert rows[0]["name"] == "Alice"
