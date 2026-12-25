@@ -282,6 +282,7 @@ If UASR cannot answer, nothing is written.
 | A column under a new name | Renames it back when only case or separators differ, or when at least 99% of its values fit the missing column and no other column comes close |
 | Numbers sent as text | Casts them back when every value survives the round trip; a cell that cannot (`N/A`) holds its row, and the rest load |
 | Text codes sent as numbers | Writes them the way the history did (`1917` becomes `01917` again); holds a number that may have been written in two ways, and one that a float has rounded |
+| Numbers that lost digits before they arrived (`12.99` as `13`, a long id rounded by a float, `01917` as `1917`) | Holds the batch and says which digits are missing: no repair can bring them back |
 | A column in another unit | Restores it when exactly one power of ten fits, every value comes back exact, and at least ten values carry the digits a multiplication leaves (`1998.9999999999998`). **Dollars that switch to whole cents carry none: they are held until a person approves the repair** |
 | A new column | Keeps it |
 | A missing column, values far from their history, anything else | Holds the batch |

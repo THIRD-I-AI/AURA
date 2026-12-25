@@ -305,6 +305,23 @@ async def test_a_column_whose_type_changed_reaches_the_sink_with_every_digit_or_
     assert "a float of this size is rounded" in _quarantine(tmp_path, tenant, pid)[0]["reason"]
 
 
+async def test_prices_without_their_cents_never_reach_the_sink(tmp_path, uasr):
+    """BUG-724: DECIMAL(10,2) became DECIMAL(10,0) at the source, and the rounded prices went to the sink as clean."""
+    sql = ("SELECT range AS n, CAST(5 + hash(range + {seed}) % 9000 / 100 AS {price}) AS price, "
+           "printf('%05d', 501 + (range * 7919 + {seed}) % 90000) AS zip FROM range(400)")
+    tenant, pid = "acme", f"pipe_{uuid.uuid4().hex[:8]}"
+    for seed in (1, 5000):
+        _put_source(tmp_path, tenant, "src.duckdb", [], sql=sql.format(seed=seed, price="DECIMAL(10,2)"))
+        run = await _run(_pipeline(pid), tenant)
+        assert (run.status, run.heal.sources[0].rows_quarantined) == (PipelineStatus.SUCCESS, 0), run.error
+
+    _put_source(tmp_path, tenant, "src.duckdb", [], sql=sql.format(seed=9000, price="DECIMAL(10,0)"))
+    run = await _run(_pipeline(pid), tenant)
+    source = run.heal.sources[0]
+    assert (source.rows_out, source.rows_quarantined, source.repairs) == (0, 400, []), source
+    assert "price: 400 of 400 values are whole numbers" in _quarantine(tmp_path, tenant, pid)[0]["reason"]
+
+
 def _quarantine(tmp_path, tenant: str, pid: str) -> List[Dict[str, Any]]:
     return _read(tmp_path, tenant, f"_aura_quarantine_{pid}") or []
 
