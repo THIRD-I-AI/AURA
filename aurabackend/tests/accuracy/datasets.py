@@ -20,6 +20,8 @@ from typing import Any, Callable, Dict, List, Optional
 # Kinds a unit/scale fault can hit: measures, never identifiers, labels or dates.
 MEASURE_KINDS = ("normal", "uniform", "lognormal", "count", "centred", "money")
 INT_KINDS = ("id_int", "count")
+# Measures recorded to a fixed number of decimals, which a fixed-point encoding can carry.
+FIXED_POINT_KINDS = ("normal", "uniform", "lognormal", "centred", "money")
 NUMERIC_KINDS = MEASURE_KINDS + ("id_int",)
 
 _NAMES = {

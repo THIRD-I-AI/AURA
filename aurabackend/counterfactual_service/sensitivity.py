@@ -1,7 +1,7 @@
 """
 Sensitivity analysis primitives — Sprint S23.
 
-Two complementary tools, both deterministic (no RNG, no sampling), both
+Three complementary tools, all deterministic (no RNG, no sampling), all
 pure NumPy:
 
 * **E-value** (VanderWeele & Ding 2017): how strong would an unmeasured
@@ -16,6 +16,10 @@ pure NumPy:
   confounder would need with BOTH treatment and outcome to bring the
   estimate down to zero (RV_q=1) or to lose statistical significance
   (RV_{q,alpha}). Closed-form from the t-statistic and residual dof.
+
+* **Hidden confounder** (Cinelli & Hazlett 2020, section 4.4): the largest
+  bias an unmeasured confounder could cause if it were as strong as the
+  strongest one that was measured. The engine's "sensitivity" refuter.
 
 Both numbers are byte-stable functions of (point, ci_lower, ci_upper,
 n_samples, n_controls, outcome_sd) — so embedding them in the
@@ -35,7 +39,9 @@ the caller can route to ``sensitivity=None``.
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional
+from typing import Dict, List, Optional
+
+import numpy as np
 
 # Chinn (2000) conversion constant. d -> log(RR) ≈ 0.91 · d.
 # Documented in VanderWeele & Ding (2017) Section 4 for continuous-
@@ -223,6 +229,54 @@ def compute_robustness_value(
         "robustness_value": round(rv, 6),
         "extreme_scenario_adjusted": round(adjusted, 6),
     }
+
+
+def hidden_confounder_bias(outcome: np.ndarray, treatment: np.ndarray, confounders: Dict[str, np.ndarray]) -> float:
+    """The largest bias a hidden confounder could cause if it were as strong as any one of ``confounders``.
+
+    Each value of ``confounders`` holds the column of one measured confounder, or the indicator columns of a
+    categorical one. ``sensemakr::ovb_partial_r2_bound`` with kd = ky = 1: how much a measured confounder explains of
+    the treatment (r_d) and of the outcome (r_y), beyond the others, bounds the same two shares for a hidden one that
+    is just as strong. ``inf`` when a confounder that strong would settle the treatment by itself.
+    """
+    blocks = [column.reshape(len(outcome), -1) for column in (*confounders.values(), treatment, outcome)]
+    table = np.hstack(blocks)
+    length = np.linalg.norm(table, axis=0)
+    table = table - table.mean(axis=0)
+    size = np.linalg.norm(table, axis=0)
+    varies = size > 1e-12 * length
+    # The triangular factor has the same lengths and angles as the columns, in a few rows instead of a million.
+    table = np.linalg.qr(np.where(varies, table, 0.0) / np.where(varies, size, 1.0), mode="r")
+    *measured, d, y = np.split(table, np.cumsum([block.shape[1] for block in blocks])[:-1], axis=1)
+    rounding = 1e-9
+
+    def unexplained(target: np.ndarray, given: List[np.ndarray]) -> float:
+        x = np.hstack([table[:, :0], *given])
+        return float(np.sum((target - x @ np.linalg.lstsq(x, target, rcond=rounding)[0]) ** 2))
+
+    # A country and its code: neither explains anything beyond the other, so only the first one counts.
+    distinct: List[np.ndarray] = []
+    for columns in measured:
+        if unexplained(columns, distinct) > rounding:
+            distinct.append(columns)
+    if not distinct:
+        raise ValueError("no measured confounder to compare a hidden one with")
+    left_d, left_y = unexplained(d, distinct), unexplained(y, [*distinct, d])
+    if left_d < rounding:
+        return math.inf
+    if left_y < rounding:
+        return 0.0
+    worst = 0.0
+    for columns in distinct:
+        others = [other for other in distinct if other is not columns]
+        r_d = 1.0 - left_d / unexplained(d, others)
+        r_y = 1.0 - left_y / unexplained(y, [*others, d])
+        if r_d >= 0.5:
+            return math.inf
+        hidden_d = r_d / (1.0 - r_d)
+        hidden_y = min((1.0 + hidden_d) / (1.0 - hidden_d) * r_y / (1.0 - r_y), 1.0)
+        worst = max(worst, math.sqrt(left_y / left_d * hidden_y * hidden_d / (1.0 - hidden_d)))
+    return float(worst * size[-1] / size[-2])
 
 
 def compute_sensitivity_report(

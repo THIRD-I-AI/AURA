@@ -74,10 +74,10 @@ test-cov: ## Run tests with coverage report
 	cd aurabackend && python -m pytest tests/ --tb=short --ignore=tests/test_operability.py --cov=. --cov-report=term-missing
 
 lint: ## Run ruff linter on backend
-	cd aurabackend && python -m ruff check . --ignore E501,E402,F401,W191,W291,W293,F841,E701,E712,F823
+	cd aurabackend && python -m ruff check .
 
 lint-fix: ## Auto-fix ruff lint errors
-	cd aurabackend && python -m ruff check . --fix --ignore E501,E402,F401,W191,W291,W293,F841,E701,E712,F823
+	cd aurabackend && python -m ruff check . --fix
 
 fmt: ## Format backend code with ruff
 	cd aurabackend && python -m ruff format .

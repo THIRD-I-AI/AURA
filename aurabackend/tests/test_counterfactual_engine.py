@@ -105,9 +105,48 @@ async def test_run_refuters_run_on_synthetic():
     refuters = await run_refuters(df, treatment, outcome, synthetic_dag_full())
     refuter_names = [r.refuter for r in refuters]
     assert refuter_names == sorted({"random_common_cause", "placebo", "data_subset", "sensitivity"})
-    # Each refuter is one record (either ran or returned an error) — fan-out
-    # contract holds even on partial failure.
-    assert len(refuters) == 4
+    # BUG-708: "sensitivity" never gave a number, and this test took its failure for an answer.
+    assert [(r.refuter, r.error) for r in refuters if r.error or r.estimate_after is None] == []
+    assert all(r.passed for r in refuters)
+
+
+@pytest.mark.asyncio
+async def test_sensitivity_says_what_a_hidden_confounder_would_leave():
+    """BUG-708. The region is a text, and it moves the treatment and the outcome."""
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(3)
+    region = rng.choice(["north", "south", "east"], size=3_000)
+    south = region == "south"
+    dose = 1.0 * south + rng.standard_normal(3_000)
+    dag = {"edges": [["region", "dose"], ["region", "outcome"], ["dose", "outcome"]]}
+    up = InterventionSpec(column="dose", actual=2.0, counterfactual=0.0)
+    down = InterventionSpec(column="dose", actual=0.0, counterfactual=2.0)
+    outcome = OutcomeSpec(column="outcome", agg="sum", window=("1900-01-01", "2099-01-01"))
+
+    async def check(effect, treatment):
+        df = pd.DataFrame({"region": region, "dose": dose, "outcome": effect * dose + 1.0 * south + rng.standard_normal(3_000)})
+        [found] = await run_refuters(df, treatment, outcome, dag, refuters=["sensitivity"])
+        assert found.error is None
+        return found
+
+    strong = await check(1.0, up)
+    assert strong.passed and 1.0 < strong.estimate_after < 1.9  # a dose of 2 does 2.0
+    assert -1.9 < (await check(1.0, down)).estimate_after < -1.0
+    weak = await check(0.05, up)
+    assert not weak.passed and weak.estimate_after == 0.0
+
+
+@pytest.mark.asyncio
+async def test_sensitivity_says_why_it_has_no_answer():
+    df = synthetic_dataset(n=400)
+    treatment = InterventionSpec(column="treatment", actual=1.0, counterfactual=0.0)
+    outcome = OutcomeSpec(column="outcome", agg="sum", window=("1900-01-01", "2099-01-01"))
+    [found] = await run_refuters(df, treatment, outcome, {"edges": [["treatment", "outcome"]]}, refuters=["sensitivity"])
+    assert not found.passed and "no measured confounder" in found.error
+    df.loc[0, "outcome"] = None
+    [found] = await run_refuters(df, treatment, outcome, synthetic_dag_full(), refuters=["sensitivity"])
+    assert not found.passed and found.estimate_after is None and "empty cells" in found.error
 
 
 @pytest.mark.asyncio
@@ -260,6 +299,30 @@ async def test_run_job_produces_sealed_artifact(monkeypatch, tmp_path):
     # Estimates and refutations are sorted (hash-stable contract)
     assert [e.method for e in artifact.estimates] == sorted(e.method for e in artifact.estimates)
     assert [r.refuter for r in artifact.refutations] == sorted(r.refuter for r in artifact.refutations)
+
+
+@pytest.mark.asyncio
+async def test_run_job_is_recorded_in_the_audit_log(monkeypatch, tmp_path):
+    """BUG-707: the call had arguments that the log does not take, and the error was only a warning."""
+    from shared import audit_log
+    install_mock(monkeypatch, UnifiedMockLLM(default_response='{"challenges": []}'))
+    monkeypatch.setenv("AURA_AUDIT_DIR", str(tmp_path / "audit"))
+    monkeypatch.setattr(audit_log, "AUDIT_ENABLED", True)
+    monkeypatch.setattr(audit_log, "_writer", audit_log._AuditWriter(tmp_path / "audit", "test"))
+
+    query = CounterfactualQuery(
+        question="recorded",
+        treatment=InterventionSpec(column="treatment", actual=1.0, counterfactual=0.0),
+        outcome=OutcomeSpec(column="outcome", agg="sum", window=("2025-01-01", "2025-12-31")),
+        dag=DAGSpec(edges=synthetic_dag_full()["edges"]),
+        dataset=DatasetRef(source_id="synthetic"),
+    )
+    artifact = await run_job(query, df=synthetic_dataset(n=300), methods=["linear_regression"])
+
+    [log] = (tmp_path / "audit").glob("*.jsonl")
+    [record] = [r for r in map(json.loads, log.read_text().splitlines()) if r["kind"] == "counterfactual_audit"]
+    assert record["payload"]["artifact_hash"] == artifact.audit_record_hash
+    assert audit_log.verify_chain(log)["ok"]
 
 
 @pytest.mark.asyncio

@@ -381,6 +381,7 @@ app = create_service(
     lifespan=_lifespan,
     health_checks={"db": _check_db, "data_dir": _check_data_dir},
     ops_checks={"backup": _check_backup},
+    public=True,
 )
 
 

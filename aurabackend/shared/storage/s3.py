@@ -8,12 +8,8 @@ from typing import Any, List, Optional
 from urllib.parse import urlparse
 
 from shared.config import get_settings
+from shared.sql_identifiers import quote_literal
 from shared.storage.base import ObjectInfo, StorageBackend, safe_object_name, tenant_slug
-
-
-def _sql_lit(value: str) -> str:
-    """Escape a value for a single-quoted DuckDB SQL string literal."""
-    return str(value or "").replace("'", "''")
 
 
 class S3Backend(StorageBackend):
@@ -115,17 +111,17 @@ class S3Backend(StorageBackend):
         if self._endpoint_url:
             parsed = urlparse(self._endpoint_url)
             host = parsed.netloc or parsed.path
-            endpoint_clause = f", ENDPOINT '{_sql_lit(host)}'"
+            endpoint_clause = f", ENDPOINT {quote_literal(host)}"
             use_ssl = parsed.scheme == "https"
         con.execute("INSTALL httpfs")
         con.execute("LOAD httpfs")
         con.execute(
             "CREATE OR REPLACE SECRET aura_s3 ("
             "TYPE S3, PROVIDER config, "
-            f"KEY_ID '{_sql_lit(self._key_id)}', "
-            f"SECRET '{_sql_lit(self._secret)}', "
-            f"REGION '{_sql_lit(self._region)}', "
-            f"URL_STYLE '{_sql_lit(self._url_style)}', "
+            f"KEY_ID {quote_literal(self._key_id or '')}, "
+            f"SECRET {quote_literal(self._secret or '')}, "
+            f"REGION {quote_literal(self._region)}, "
+            f"URL_STYLE {quote_literal(self._url_style)}, "
             f"USE_SSL {str(use_ssl).lower()}"
             f"{endpoint_clause})"
         )

@@ -28,6 +28,7 @@ regression into any of them as a HIGH-severity bug, not a style nit.
 - **Secure memory lifecycle** — after a decryption/signing operation, drop the
   local variable holding the raw secret (`del`, or let it go out of scope
   immediately) rather than keeping it alive longer than the operation needs.
-- **Explicit cryptographic paths** — use vetted primitives (AES-256-GCM,
-  Argon2id, ED25519 — matching what's already in use, see `S19`/`S34a` in
-  `docs/SPRINTS.md`). Never hand-roll a hash/cipher construction.
+- **Explicit cryptographic paths** — use the vetted primitives already in the code:
+  Ed25519 for signatures (`counterfactual_service/signing.py`), Fernet for stored
+  credentials (`shared/credentials.py`), bcrypt for passwords (`shared/password.py`).
+  Never hand-roll a hash/cipher construction.

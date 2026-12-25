@@ -114,7 +114,9 @@ flowchart LR
    of this batch prove it. The proofs are in `uasr/actuator_agent.py`.
 4. **Three checks** (`uasr/repair_canary.py`): the next three batches must not contradict a new repair, or it is rolled
    back and blocked for that source.
-5. **Everything else is held,** and the service may file a proposal, built from a template, for a person.
+5. **Everything else is held,** and the service may file a proposal, built from a template, for a person. A unit change
+   that fits but that no batch can prove is proposed as well (`uasr/repair_proposals.py`). One approval covers that
+   source's later batches, and each of them must still fit.
 6. **A receipt** (`uasr/receipts.py`) for every answer of `/uasr/heal`, signed and added to the organisation's ledger.
    If that fails, the rows come back all the same and the answer says why it has no receipt.
 

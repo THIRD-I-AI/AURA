@@ -26,7 +26,7 @@ import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, AsyncGenerator, Dict, List, Literal, Optional, Tuple
+from typing import Annotated, Any, AsyncGenerator, Dict, Iterable, List, Literal, Optional, Tuple
 
 from fastapi import Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -37,8 +37,9 @@ from shared.logging_config import get_logger
 from shared.receipt_keys import KeyringError, default_keyring
 from shared.service_factory import create_service
 
+from . import repair_proposals
 from .cross_source_heal import attempt_cross_source_heal
-from .db import get_session, init_uasr_db
+from .db import get_session, get_session_factory, init_uasr_db
 from .drift_detector import DriftDetector
 from .mapek_worker import MAPEKConfig, MAPEKWorker, QueueItem, _numeric_column_samples
 from .metrics import HealingMetricTracker
@@ -54,11 +55,13 @@ from .models import (
     RecoveryMode,
     RecoveryRecord,
     RecoveryStatus,
+    RepairDecision,
+    RepairProposal,
     StandingRepairs,
     shim_effect,
 )
 from .receipts import issue_receipt, rows_sha256_async
-from .recovery_loop import RecoveryLoop, RecoveryLoopConfig
+from .recovery_loop import MEAN_SHIFT_ALERT, RecoveryLoop, RecoveryLoopConfig
 from .recovery_persistence import (
     close_answered,
     end_standing_shims,
@@ -626,8 +629,13 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 # Request / Response models
 # ────────────────────────────────────────────────────────────────────
 
+# The audit ledger files a source's receipts and decisions under what follows its tenant ("acme::orders"), so there must
+# be something: neither blank nor ending in the separator.
+SourceId = Annotated[str, Field(pattern=r"([^\s:]|[^:]:)\s*$")]
+
+
 class IngestRequest(BaseModel):
-    source_id: str
+    source_id: SourceId
     batch_id: str = ""
     columns: List[str] = Field(default_factory=list)
     rows: List[Dict[str, Any]] = Field(default_factory=list)
@@ -640,7 +648,7 @@ class IngestRequest(BaseModel):
 
 
 class BaselineRequest(BaseModel):
-    source_id: str
+    source_id: SourceId
     columns: List[str] = Field(default_factory=list)
     rows: List[Dict[str, Any]] = Field(default_factory=list)
     schema_snapshot: Optional[Dict[str, Any]] = None
@@ -679,6 +687,13 @@ class ApprovalRequest(BaseModel):
     """S41: a human approving a held recovery out of PENDING_APPROVAL."""
     approver: str
     note: Optional[str] = None
+
+
+class ProposalApprovalRequest(ApprovalRequest):
+    """A person approving a proposed repair. The approval lapses: it vouches that the feed is in this unit and this
+    currency, which no batch can check (BUG-622), so the person confirms again after ``expires_in_days``."""
+    expires_in_days: int = Field(
+        default=repair_proposals.DEFAULT_EXPIRY_DAYS, ge=1, le=repair_proposals.MAX_EXPIRY_DAYS)
 
 
 class RejectionRequest(BaseModel):
@@ -772,7 +787,7 @@ async def _attempt_cross_source_heal(
     )
 
 
-async def _prove_or_propose(drift_result, batch: BatchPayload):
+async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession):
     """ADR-002: apply only proven repairs; anything unproven gets a proposal, not a fix.
 
     The recovery loop (diagnosis, templates) runs only when some fault could not
@@ -780,9 +795,15 @@ async def _prove_or_propose(drift_result, batch: BatchPayload):
     the proven rules fully explain needs no proposal, and neither does one whose repair
     is approved already but not applied here: /uasr/ingest returns no rows and
     quarantine_only changes none, so both asked again on every batch (BUG-633).
-    A repair the canary rolled back for this source is not proven again.
+    A repair the canary rolled back for this source is not proven again. A repair no batch can prove
+    (a unit change in integer cents, BUG-622) is applied only when a person approved it for this source
+    and the baseline it has (``repair_proposals``), and then only if this batch still proves it.
     """
-    plan = await _loop.prove_repairs(drift_result, batch, _canary.blocked(batch.source_id))
+    # First, so an approval the ledger could not take when it was made holds from this batch on, not from the next.
+    await repair_proposals.settle(db, RepairDecision.source_id == batch.source_id)
+    approvals = await repair_proposals.approvals(db, batch.source_id)
+    plan = await _loop.prove_repairs(
+        drift_result, batch, _canary.blocked(batch.source_id), *approvals)
     if plan.unproven and not await _has_approved_repair(batch):
         return plan, await _loop.run(drift_result, batch)
     return plan, RecoveryLoopResult(
@@ -798,12 +819,49 @@ def _generation_method(plan: ProvenHealPlan, loop_result) -> str:
     return loop_result.shim.generation_method if loop_result.shim else "template"
 
 
-def _plan_summary(plan: ProvenHealPlan) -> Dict[str, Any]:
+def _plan_summary(plan: ProvenHealPlan, proposed: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     return {
         "repairs": [r.model_dump() for r in plan.repairs],
+        "proposed_repairs": proposed or [],
         "alerts": plan.alerts,
         "degraded": plan.degraded,
     }
+
+
+async def _file_proposals(db: AsyncSession, batch: BatchPayload, plan: ProvenHealPlan, recovery_id: str) -> List[Dict[str, Any]]:
+    """The repairs this batch supports and did not get, as the ``proposed_repairs`` a response carries. One it could not
+    prove is filed, once per source and repair, and comes back with its proposal id, its status (a person may already
+    have rejected it) and how many batches have raised it. One that has its approval, and was not applied because
+    something else holds the batch, comes back as approved, so nobody goes on waiting for a decision on it."""
+    approved = [r.model_dump() for r in plan.proposals if r.proof.get("approval")]
+    unproven = [r for r in plan.proposals if not r.proof.get("approval")]
+    if not unproven:
+        return _approved_as_proposed(approved)
+    filed = await repair_proposals.record(
+        db, batch.source_id, unproven, rows_held=len(plan.quarantined_rows), batch_id=batch.batch_id,
+        recovery_id=recovery_id)
+    return _approved_as_proposed(approved) + [repair_proposals.as_repair(p) for p in filed]
+
+
+def _alert_reason(plan: ProvenHealPlan) -> str:
+    """Why a heal with alerts and nothing held is not ``healed``. The alert may be all there is, or come with a repair
+    that was applied, and the reason must not say it was not."""
+    applied = any(r.type in _VALUE_REPAIRS for r in plan.repairs)
+    return ("repairs applied, with a warning: " if applied else "detection-only fault(s), nothing to repair: ") + "; ".join(
+        a["details"] for a in plan.alerts)
+
+
+def _approved_as_proposed(held: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Repairs that were not applied, those with an approval saying whose it would have run under."""
+    out = []
+    for repair in held:
+        approval = (repair.get("proof") or {}).get("approval")
+        if approval:
+            repair = {**repair, "proposal_id": approval.get("proposal_id"), "status": repair_proposals.APPROVED,
+                      "decided_by": approval.get("decided_by"), "decided_at": approval.get("decided_at"),
+                      "expires_at": approval.get("expires_at")}
+        out.append(repair)
+    return out
 
 
 @app.post("/uasr/ingest")
@@ -865,7 +923,8 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
     # blocked set unsynced, so in shared mode it could differ).
     async with _canary.lock(batch.source_id):
         await _sync_canary(batch.source_id)
-        plan, loop_result = await _prove_or_propose(drift_result, batch)
+        plan, loop_result = await _prove_or_propose(drift_result, batch, db)
+        proposed = await _file_proposals(db, batch, plan, loop_result.recovery_id)
 
     # Persist recovery record
     recovery_rec = RecoveryRecord(
@@ -910,7 +969,7 @@ async def ingest_batch(req: IngestRequest, request: Request, db: AsyncSession = 
         "cross_source_healed": cross_healed,
         # A verdict, not rows: how many rows /uasr/heal would hold aside for this batch.
         "quarantined_row_count": len(plan.quarantined_rows),
-        **_plan_summary(plan),
+        **_plan_summary(plan, proposed),
     }
 
 
@@ -1080,7 +1139,10 @@ def _hold_proven_repairs(plan: ProvenHealPlan, rows: List[Dict[str, Any]]) -> Tu
                    *(QuarantinedRow(index=i, row=row, reason=reason) for i, row in enumerate(rows) if i not in already)],
                   key=lambda q: q.index)
     kept = [r for r in plan.repairs if r.type not in _VALUE_REPAIRS]
-    return plan.model_copy(update={"rows": [], "quarantined_rows": held, "repairs": kept}), [r.model_dump() for r in changing]
+    # That warning is about a repair an approval applied, and here none was (its proof carries the same number).
+    alerts = [a for a in plan.alerts if a["type"] != MEAN_SHIFT_ALERT]
+    return (plan.model_copy(update={"rows": [], "quarantined_rows": held, "repairs": kept, "alerts": alerts}),
+            [r.model_dump() for r in changing])
 
 
 def _page_id(req: IngestRequest) -> str:
@@ -1166,13 +1228,16 @@ async def _heal_locked(
     await db.commit()  # BUG-347: see ingest_batch
 
     rows_as_sent = copy.deepcopy(batch.rows) if mode == "quarantine_only" else []
-    plan, loop_result = await _prove_or_propose(drift_result, batch)
+    plan, loop_result = await _prove_or_propose(drift_result, batch, db)
     proposed: List[Dict[str, Any]] = []
     if mode == "quarantine_only":
         plan, proposed = _hold_proven_repairs(plan, rows_as_sent)
+        proposed = _approved_as_proposed(proposed)
         if proposed and loop_result.status == RecoveryStatus.DEPLOYED:
             # Nothing was deployed: the repairs are only proposed.
             loop_result = loop_result.model_copy(update={"status": RecoveryStatus.DETECTED})
+    # The repairs no batch can prove, in either mode: filed once per source, for a person to decide on.
+    proposed = proposed + await _file_proposals(db, batch, plan, loop_result.recovery_id)
     # The canary judges its watches on this batch's evidence, then watches the
     # repairs it applied that are new to the source. A repair it rolls back here is
     # never in plan.repairs: a regression means the repair's column failed (so the
@@ -1228,8 +1293,7 @@ async def _heal_locked(
             None if healed
             else standing_reason if standing_failed
             else "; ".join(plan.unproven) if plan.unproven
-            else "detection-only fault(s), nothing to repair: "
-            + "; ".join(a["details"] for a in plan.alerts) if plan.alerts
+            else _alert_reason(plan) if plan.alerts
             else "quarantine_only: the proven repairs are proposed, none was applied (see proposed_repairs)"
             if proposed
             else "every row was quarantined"
@@ -1248,7 +1312,8 @@ async def _heal_locked(
 
 @app.post("/uasr/baseline")
 async def register_baseline(req: BaselineRequest, request: Request):
-    """Register a reference baseline for a data source."""
+    """Register a reference baseline for a data source. A repair somebody approved for the source was approved against
+    the baseline it had, so an approval ends with it; ``approvals_ended`` says how many did."""
     req.source_id = scoped_source(caller_tenant(request), req.source_id)
     batch = BatchPayload(
         source_id=req.source_id,
@@ -1275,9 +1340,14 @@ async def register_baseline(req: BaselineRequest, request: Request):
             }
         existing_schema = await asyncio.to_thread(_detector.schema_baseline, batch.source_id)
 
+    async with get_session_factory()() as db:
+        approved = (await repair_proposals.approvals(db, batch.source_id)).in_force
+    columns = {column for _, column, _ in approved}
+    before = await _baseline_names(batch.source_id, columns)
     # register_baseline() may hit a blocking Redis round-trip under the
     # distributed/redis UASR backends -- offload it (backend.md).
     await asyncio.to_thread(_detector.register_baseline, batch.source_id, batch, existing_schema)
+    after = await _baseline_names(batch.source_id, columns)
     version_id = _gateway.register_baseline(batch, desc="manual-baseline")
 
     # DSR-009: this manual one-shot path is the other place a baseline can
@@ -1302,7 +1372,18 @@ async def register_baseline(req: BaselineRequest, request: Request):
         "reference_version": version_id,
         "row_count": len(req.rows),
         "columns": batch.columns,
+        # Nothing is written for them: an approval names the baseline it was given for.
+        "approvals_ended": sum(a["baseline"] == before[column] != after[column] for (_, column, _), a in approved.items()),
     }
+
+
+async def _baseline_names(source_id: str, columns: Iterable[str]) -> Dict[str, Optional[str]]:
+    """The name of the baseline each of ``columns`` has now (``ColumnDistribution.identity``), None for one without.
+    Off the event loop: the state store may be Redis (backend.md)."""
+    if not columns:
+        return {}
+    baseline = await asyncio.to_thread(_detector.baseline_distributions, source_id)
+    return {column: dist.identity() if (dist := baseline.get(column)) else None for column in columns}
 
 
 @app.post("/uasr/schema-intent")
@@ -1571,6 +1652,124 @@ async def reject_recovery(
         "decided_at": datetime.now(timezone.utc),
     }, request)
     return {"status": "escalated", "recovery": _serialize_recovery(rec)}
+
+
+# ── ADR-002 phase 2c: repairs a person decides on ───────────────────────────────────────
+# A repair no batch can prove (a unit change in integer cents, BUG-622) is held and proposed; the proposal is filed once
+# per source (``repair_proposals``). Approving it authorizes that repair for that source and the baseline it has: every
+# heal still proves it on its own batch, the canary watches it, and a revoke ends it. Routes are declared literal first
+# (backend.md).
+
+_LIST_PAGE = 200
+
+@app.get("/uasr/proposals")
+async def list_proposals(
+    request: Request, status: str = "pending", source_id: Optional[str] = None,
+    limit: Annotated[int, Query(ge=1, le=_MAX_LIST_LIMIT)] = 50, db: AsyncSession = Depends(get_db),
+):
+    """The repairs a batch supported but could not prove, filed once per source, newest first."""
+    if status != "all" and status not in repair_proposals.STATUSES:
+        raise HTTPException(
+            status_code=422, detail=f"status must be one of {', '.join(repair_proposals.STATUSES)}, or all")
+    owned = _owned(request, RepairProposal.source_id)
+    scope = [] if owned is None else [owned]
+    if source_id:
+        names = {scoped_source(caller_tenant(request), source_id)}
+        if _is_admin(request):  # who also decides on the sources no tenant owns, whose ids have no prefix to add
+            names.add(source_id)
+        scope.append(RepairProposal.source_id.in_(names))
+    await repair_proposals.settle(db, *scope)
+    # The order is read once, because a proposal that a batch raises in the meantime moves to the front. A status is
+    # derived (``repair_proposals.status_of``), so it is filtered here and not in the query.
+    ids = (await db.execute(select(RepairProposal.id).where(*scope).order_by(
+        RepairProposal.last_seen_at.desc(), RepairProposal.id))).scalars().all()
+    found: List[Dict[str, Any]] = []
+    for start in range(0, len(ids), _LIST_PAGE):
+        at = {id_: i for i, id_ in enumerate(ids[start:start + _LIST_PAGE])}
+        page = sorted((await db.execute(select(RepairProposal).where(RepairProposal.id.in_(at)))).scalars(),
+                      key=lambda p: at[p.id])
+        by_source: Dict[str, List[RepairProposal]] = {}
+        for p in page:
+            by_source.setdefault(p.source_id, []).append(p)
+        names_of = {source: await _baseline_names(source, {p.column_name for p in proposals if p.decisions})
+                    for source, proposals in by_source.items()}
+        entries = [repair_proposals.serialize(p, names_of[p.source_id].get(p.column_name)) for p in page]
+        found += [entry for entry in entries if status in ("all", entry["status"])]
+        if len(found) >= limit:
+            break
+    return {"proposals": found[:limit], "count": len(found[:limit])}
+
+
+async def _own_proposal(db: AsyncSession, request: Request, proposal_id: str) -> RepairProposal:
+    """The proposal, or 404: another tenant's answers exactly like a missing one (BUG-262)."""
+    found = await repair_proposals.get(db, proposal_id)
+    if found is None or not _visible(request, found.source_id):
+        raise HTTPException(status_code=404, detail=f"Proposal '{proposal_id}' not found")
+    return found
+
+
+async def _decide_proposal(
+    db: AsyncSession, request: Request, proposal_id: str, *, claimed_by: str, **decision: Any,
+) -> Dict[str, Any]:
+    """Make the caller's decision on a proposal (``repair_proposals.decide``), or raise 404 / 409 / 422 / 503."""
+    found = await _own_proposal(db, request, proposal_id)
+    who = _decision_maker(request, claimed_by).strip()
+    if not who:
+        raise HTTPException(status_code=422, detail="approver is empty: a decision is recorded under a name")
+    try:
+        await repair_proposals.decide(db, found, who=who, baseline=await _baseline_name(found), **decision)
+    except repair_proposals.DecisionRefused as exc:
+        raise HTTPException(status_code=409, detail=f"Proposal '{proposal_id}' {exc}") from None
+    except repair_proposals.DecisionNotRecorded as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    # Read again: a baseline registered in the meantime ends an approval that was only just made.
+    proposal = repair_proposals.serialize(found, await _baseline_name(found))
+    return {"status": proposal["status"], "proposal": proposal}
+
+
+async def _baseline_name(p: RepairProposal) -> Optional[str]:
+    return (await _baseline_names(p.source_id, [p.column_name]))[p.column_name]
+
+
+@app.get("/uasr/proposals/{proposal_id}")
+async def proposal_detail(proposal_id: str, request: Request, db: AsyncSession = Depends(get_db)):
+    """One proposal. Another tenant's answers exactly like a missing one."""
+    found = await _own_proposal(db, request, proposal_id)
+    await repair_proposals.settle(db, RepairProposal.id == proposal_id)
+    await db.refresh(found)
+    return {"proposal": repair_proposals.serialize(found, await _baseline_name(found))}
+
+
+@app.post("/uasr/proposals/{proposal_id}/approve")
+async def approve_proposal(
+    proposal_id: str, req: ProposalApprovalRequest, request: Request, db: AsyncSession = Depends(get_db),
+):
+    """Approve a proposed repair for its source: from the next batch on, UASR applies it whenever the batch still
+    proves it, until the approval lapses (``expires_in_days``, 90 by default), is revoked, or the source gets another
+    baseline. A proposal whose approval ended, or that was rejected, can be approved again. The approver vouches that the
+    feed is in this unit and this currency."""
+    return await _decide_proposal(
+        db, request, proposal_id, to=repair_proposals.APPROVED, claimed_by=req.approver, note=req.note,
+        expires_in=timedelta(days=req.expires_in_days))
+
+
+@app.post("/uasr/proposals/{proposal_id}/reject")
+async def reject_proposal(
+    proposal_id: str, req: RejectionRequest, request: Request, db: AsyncSession = Depends(get_db),
+):
+    """Reject a pending proposal: its batches keep being held, and it stops showing as pending."""
+    return await _decide_proposal(
+        db, request, proposal_id, to=repair_proposals.REJECTED, claimed_by=req.approver, note=req.reason)
+
+
+@app.post("/uasr/proposals/{proposal_id}/revoke")
+async def revoke_proposal(
+    proposal_id: str, req: RejectionRequest, request: Request, db: AsyncSession = Depends(get_db),
+):
+    """End an approval: the next batch that needs the repair is held. The proposal stays revoked, which is a person's
+    decision, until someone approves it again."""
+    return await _decide_proposal(
+        db, request, proposal_id, to=repair_proposals.REVOKED, claimed_by=req.approver, note=req.reason)
 
 
 @app.get("/uasr/metrics")

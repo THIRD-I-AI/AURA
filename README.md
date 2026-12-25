@@ -281,7 +281,8 @@ If UASR cannot answer, nothing is written.
 |---|---|
 | A column under a new name | Renames it back when only case or separators differ, or when at least 99% of its values fit the missing column and no other column comes close |
 | Numbers sent as text | Casts them back when every value survives the round trip; a cell that cannot (`N/A`) holds its row, and the rest load |
-| A column in another unit | Restores it only when exactly one power of ten fits and every value comes back exact. **Dollars that switch to integer cents are usually held, not repaired** |
+| Text codes sent as numbers | Writes them the way the history did (`1917` becomes `01917` again); holds a number that may have been written in two ways, and one that a float has rounded |
+| A column in another unit | Restores it when exactly one power of ten fits, every value comes back exact, and at least ten values carry the digits a multiplication leaves (`1998.9999999999998`). **Dollars that switch to whole cents carry none: they are held until a person approves the repair** |
 | A new column | Keeps it |
 | A missing column, values far from their history, anything else | Holds the batch |
 | Repeated ids, more empty cells than usual | Raises an alert and loads the rows as sent |
@@ -296,6 +297,11 @@ is rolled back and not applied again for a while.
 **Healing Queue** (`/api/v1/uasr/recovery/pending|approve|reject`). It touches no data until someone approves it;
 then its code runs on that source's later batches until it is rolled back.
 
+A unit change that fits but that no batch can prove, like dollars that switch to whole cents, is proposed once per source: in
+the result of the pipeline run, and under `/api/v1/uasr/proposals`. A price list converted at a rate near 100 looks the
+same, so approve only after the sender has confirmed the unit and the currency. Later batches are then repaired as long as
+they still fit. The approval ends after 90 days, with a new baseline, or when you revoke it.
+
 **The record.** Every answer carries a receipt signed with ED25519 and chained into the tenant's audit ledger, or says
 why it has none. A receipt holds counts, names and digests, never a cell value.
 
@@ -309,9 +315,9 @@ that repairs worse, or misses more, fails the build.
 
 | Lane | Batches with a fault | Came back right on their own | Repaired wrongly | Missed |
 |---|---|---|---|---|
-| Synthetic data | 7,500 | 70.7% | 0 | 0 |
-| Public datasets | 8,950 | 52.4% | 0 | 569 |
-| A stream over time | 977 | 79.0% | 0 | 9 |
+| Synthetic data | 7,500 | 68.3% | 0 | 0 |
+| Public datasets | 8,950 | 50.2% | 0 | 569 |
+| A stream over time | 935 | 78.1% | 0 | 9 |
 
 The rest were held for a person. Most of the 569 are repeated rows on tables with no declared key. One wrong-value
 case is open: in a batch that also holds a proven repair, a single value 100 times too large in a small-count
@@ -489,7 +495,7 @@ Vitest + Testing Library + Playwright. The frontend design system is mandatory â
 **Backend** (from `aurabackend/`):
 
 ```bash
-python -m ruff check --fix . --ignore E501,E402,F401,E701,E712
+python -m ruff check --fix .
 python -m pytest tests/<the_file_you_touched>.py --tb=short
 ```
 

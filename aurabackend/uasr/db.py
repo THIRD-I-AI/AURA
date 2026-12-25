@@ -15,6 +15,8 @@ from .models import (  # noqa: F401
     DriftEvent,
     HealingMetric,
     RecoveryRecord,
+    RepairDecision,
+    RepairProposal,
     RepairWatch,
 )
 

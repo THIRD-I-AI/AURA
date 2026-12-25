@@ -5,8 +5,11 @@ A receipt binds, with an Ed25519 signature and a record in the tenant's hash-cha
 
 - fingerprints of the rows exactly as SENT, the rows RETURNED and the rows QUARANTINED, so anyone
   holding the data can check that the receipt describes it and nothing else;
-- the repairs that were applied (or, in ``quarantine_only`` mode, only proposed), each with the
-  digest of the proof the batch itself supplied;
+- the repairs that were applied, and the ones that were only proposed, each with the digest of the proof
+  the batch itself supplied;
+- for a repair no batch can prove (``repair_proposals``), the id of the proposal whose approval it ran under,
+  or that waits for one: the decision itself, and who made it, is a record of its own in the same ledger,
+  under that id;
 - a digest of why each group of held rows was held, and of each alert (``claims_of``);
 - the canary's decisions: repairs it opened a watch on, kept, or rolled back.
 
@@ -107,6 +110,26 @@ def _repairs(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
              "proof_sha256": _digest(r.get("proof") or {})} for r in items or []]
 
 
+def _proposals(response: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Where a person comes into this heal: the proposal whose approval each applied repair ran under, and the one each
+    repair that was not applied waits on, with the status it had.
+
+    A list of its own, not fields of the repairs: a client from before proposals recomputes the repairs whole, and would
+    reject a receipt that says more about them. It does not look at a key it does not know."""
+    out = []
+    for r in response.get("repairs") or []:
+        proof = r.get("proof")
+        approval = proof.get("approval") if isinstance(proof, dict) else None
+        if isinstance(approval, dict) and approval.get("proposal_id"):
+            out.append({"proposal_id": approval["proposal_id"], "type": r.get("type"), "column": r.get("column"),
+                        "status": "approved", "applied": True})
+    for r in response.get("proposed_repairs") or []:
+        if r.get("proposal_id"):
+            out.append({"proposal_id": r["proposal_id"], "type": r.get("type"), "column": r.get("column"),
+                        "status": r.get("status"), "applied": False})
+    return out
+
+
 def _alerts(items: List[Dict[str, Any]], salt: str) -> List[Dict[str, Any]]:
     return [{"type": a.get("type"), "sha256": _digest(a, salt)} for a in items or []]
 
@@ -150,6 +173,7 @@ def claims_of(response: Dict[str, Any]) -> Dict[str, Any]:
         },
         "repairs": _repairs(applied),
         "proposed_repairs": _repairs(response.get("proposed_repairs")),
+        "proposals": _proposals(response),
         "quarantine_reasons": sorted(({"reason_sha256": _digest(r, salt), "count": n} for r, n in reasons.items()),
                                      key=lambda d: d["reason_sha256"]),
         "alerts": _alerts(response.get("alerts"), salt),
@@ -164,6 +188,7 @@ def claim_problems(body: Dict[str, Any], response: Dict[str, Any], *, source_id:
     ``batch_id`` is the id the caller sent, when it sent one: a receipt (or a whole response) replayed from an
     earlier call names another batch."""
     expected = claims_of(response)
+    body = {"proposals": [], **body}  # a receipt from before proposals names none
     if sent_count is not None:
         expected["counts"] = {"sent": sent_count, **expected["counts"]}
     elif isinstance(body.get("counts"), dict):
@@ -209,11 +234,12 @@ async def issue_receipt(*, tenant_id: str, source_id: str, batch_id: str, mode: 
                       response=response)
     kid, _ = ring.current()
     body_hash = sha256_of(body)
+    approvals = sorted({p["proposal_id"] for p in body["proposals"] if p["applied"]})
     record = await asyncio.wait_for(audit_ledger.append_audit_with_retry(
         tenant_id=tenant_id, kind=KIND, subject_id=source_id, subject_type="uasr_source",
         preparer_id="uasr", cert_hash=body_hash, input_fingerprint=body["input_sha256"],
         payload={"receipt_id": body["receipt_id"], "batch_id": batch_id, "mode": mode,
-                 "counts": body["counts"], "kid": kid},
+                 "counts": body["counts"], "kid": kid, **({"approvals": approvals} if approvals else {})},
     ), LEDGER_TIMEOUT_SECONDS)
     ledger = {"seq": record.seq, "ts": record.ts, "prev_hash": record.prev_hash,
               "record_hash": record.record_hash, "cert_hash": body_hash}
