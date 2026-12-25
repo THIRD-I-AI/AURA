@@ -130,12 +130,14 @@ under (a) and is gated at 0 misses. Duplicates on keyless data stay as they were
 
 **The public claim** is stated per lane, with both numbers named, and never as a bare "99.9%
 accurate": "≥ 99.9% of automatic fixes correct; healed automatically N%, detected M% (by lane)".
-At the floor of 2026-11-30: no wrong fix in 5,332 synthetic, 4,749 real and 776 steady-state
-applied batches; healed automatically 70.7% on synthetic data, 52.4% on real data and 79.0% in
-steady state; detected 100%, 93.9% and 99.1%. A fault not healed was held back (quarantined,
+At the floor of 2026-12-24: no wrong fix in 5,163 synthetic, 4,553 real and 734 steady-state
+applied batches; healed automatically 68.3% on synthetic data, 50.2% on real data and 78.1% in
+steady state; detected 100%, 93.9% and 99.0%. (The floor before it healed 70.7%, 52.4% and 79.0%.
+The owner lowered it for phase 2c below: a unit change no batch can prove is proposed, not
+applied.) A fault not healed was held back (quarantined,
 never written) or missed: no miss on synthetic data; 550 silent misses in 8,950 real trials (448
 duplicates on keyless data, 65 decoy rescales by x2.5 or x7, 25 rescales, 10 null spikes, 2
-combinations) and 19 missed alerts (combinations); 9 silent misses in 977 steady-state fault
+combinations) and 19 missed alerts (combinations); 9 silent misses in 935 steady-state fault
 batches (7 duplicates on keyless data, 2 rescales).
 
 ## Phases
