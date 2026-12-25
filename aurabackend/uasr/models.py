@@ -282,6 +282,10 @@ class ColumnDistribution(BaseModel):
     # BUG-660: the share of the values that are that long, where ``decimals`` is None. Full-digit measurements all are;
     # a computed amount only now and then, and then a batch without one has not lost any digits.
     full_digits: Optional[float] = None
+    # BUG-722: how a text column writes its numbers ("05d" for 01917, ".2f" for 48.00; ``number_text.writing_rules``).
+    # Without it a number that arrives in the column is not turned back into text: the zeros it lost would be missing.
+    # None for a column that is not text, and on a baseline recorded before it existed.
+    written_as: Optional[List[str]] = None
 
     def identity(self) -> str:
         """The name of exactly these statistics: what an approval is given for (``repair_proposals``). The same
