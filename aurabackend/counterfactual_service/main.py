@@ -55,10 +55,15 @@ from shared.exceptions import ForbiddenError
 from shared.service_factory import create_service
 
 from . import cryptography, pdf_renderer, persistence, signing
-from .audit_worker import discard_audit_pool, get_audit_pool, run_audit_subprocess, run_demo_subprocess
+from .audit_worker import (
+    discard_audit_pool,
+    get_audit_pool,
+    run_audit_subprocess,
+    run_demo_subprocess,
+    run_query_subprocess,
+)
 from .demo_scenarios import get_scenario, list_scenarios
 from .engine import dowhy_available, econml_available, run_job
-from .renderers import render
 from .schemas import CounterfactualQuery
 
 logger = logging.getLogger("aura.counterfactual.main")
@@ -248,13 +253,10 @@ async def _resolve_dataset(source_id: str, tenant: Optional[str] = None) -> pd.D
 async def _run_async(job_id: str, query: CounterfactualQuery) -> None:
     _jobs[job_id]["state"] = "running"
     try:
-        df = await _resolve_dataset(query.dataset.source_id, _jobs[job_id].get("tenant"))
-        artifact = await run_job(query, df=df, tenant=_jobs[job_id].get("tenant"))
-        artifact.rendered = render(artifact, query.audience)
-        _jobs[job_id].update(
-            state="succeeded",
-            artifact=artifact.model_dump(mode="json"),
-        )
+        tenant = _jobs[job_id].get("tenant")
+        df = await _resolve_dataset(query.dataset.source_id, tenant)
+        artifact = await _in_audit_process(run_query_subprocess, {"query": query, "df": df, "tenant": tenant})
+        _jobs[job_id].update(state="succeeded", artifact=artifact)
     except HTTPException as exc:
         # exc.detail here is always an author-curated string raised inside this
         # module (see _resolve_dataset) — never raw upstream exception text —
@@ -338,9 +340,9 @@ def _evict_finished_jobs() -> None:
         del _jobs[job_id]
 
 
-# BUG-550: /jobs and /demo?fresh=true each started a live in-process audit with no
-# limit. The engine serialises the compute behind one lock, so jobs past a handful
-# only queue -- holding threads and memory while they wait. Refuse them instead.
+# BUG-550: /jobs and /demo?fresh=true each started a live audit with no limit. The
+# audit processes take them one after the other, so jobs past a handful only queue --
+# holding memory while they wait. Refuse them instead.
 MAX_LIVE_AUDIT_JOBS = 4
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 
 from counterfactual_service.sensitivity import (
@@ -27,6 +28,7 @@ from counterfactual_service.sensitivity import (
     compute_evalue,
     compute_robustness_value,
     compute_sensitivity_report,
+    hidden_confounder_bias,
 )
 
 # ── Tier A: VanderWeele-Ding E-value worked examples ─────────────────
@@ -162,6 +164,69 @@ class TestRobustnessValueClosedForm:
 
 
 # ── Tier A: compute_sensitivity_report end-to-end ────────────────────
+
+class TestHiddenConfounderBias:
+    """Two equally strong confounders, one of them kept from the estimate: its bias is what the bound says."""
+
+    @staticmethod
+    def _data(on_treatment, on_outcome, yes_or_no, n=200_000):
+        rng = np.random.default_rng(7)
+        seen, hidden = rng.standard_normal(n), rng.standard_normal(n)
+        pull = on_treatment * (seen + hidden)
+        treatment = (rng.random(n) < 1 / (1 + np.exp(-pull))).astype(float) if yes_or_no else pull + rng.standard_normal(n)
+        outcome = 0.5 * treatment + on_outcome * (seen + hidden) + rng.standard_normal(n)
+        return seen, treatment, outcome
+
+    @pytest.mark.parametrize("yes_or_no", [False, True])
+    @pytest.mark.parametrize("on_treatment, on_outcome", [(0.5, 1.0), (0.8, -0.4)])
+    def test_the_bias_of_the_one_left_out(self, on_treatment, on_outcome, yes_or_no) -> None:
+        seen, treatment, outcome = self._data(on_treatment, on_outcome, yes_or_no)
+        x = np.column_stack([treatment, seen, np.ones(len(seen))])
+        estimate = np.linalg.lstsq(x, outcome, rcond=None)[0][0]
+        bound = hidden_confounder_bias(outcome, treatment, {"seen": seen})
+        assert bound == pytest.approx(abs(estimate - 0.5), rel=0.05)
+
+    def test_the_strongest_measured_one_counts(self) -> None:
+        seen, treatment, outcome = self._data(0.5, 1.0, True, n=5_000)
+        noise = np.random.default_rng(1).standard_normal((len(seen), 2))
+        alone = hidden_confounder_bias(outcome, treatment, {"seen": seen})
+        assert hidden_confounder_bias(outcome, treatment, {"noise": noise, "seen": seen}) == pytest.approx(alone, rel=0.05)
+        assert hidden_confounder_bias(outcome, treatment, {"noise": noise}) < alone / 10
+
+    def test_the_same_one_twice_counts_as_one(self) -> None:
+        seen, treatment, outcome = self._data(0.5, 1.0, True, n=5_000)
+        alone = hidden_confounder_bias(outcome, treatment, {"seen": seen})
+        assert hidden_confounder_bias(outcome, treatment, {"seen": seen, "code": 3 * seen + 7}) == pytest.approx(alone)
+        region = np.random.default_rng(1).integers(0, 4, 5_000)
+        columns = np.eye(4)[region][:, 1:]
+        south = outcome + (region == 2), treatment + (region == 2)
+        alone = hidden_confounder_bias(*south, {"region": columns})
+        assert alone > 0.05
+        assert hidden_confounder_bias(*south, {"region": columns, "code": region * 1.0}) == pytest.approx(alone)
+
+    def test_the_unit_of_a_column_does_not_matter(self) -> None:
+        seen, treatment, outcome = self._data(0.5, 1.0, False, n=5_000)
+        alone = hidden_confounder_bias(outcome, treatment, {"seen": seen})
+        moved = hidden_confounder_bias(outcome * 1e6 + 1e9, treatment * 1e3, {"seen": seen * 1e12 + 1e12})
+        assert moved == pytest.approx(alone * 1e3)
+
+    def test_no_bound_when_one_that_strong_would_settle_the_treatment(self) -> None:
+        rng = np.random.default_rng(1)
+        seen = rng.standard_normal(500)
+        for spread in (0.5, 0.0):
+            treatment = seen + spread * rng.standard_normal(500)
+            assert hidden_confounder_bias(treatment + rng.standard_normal(500), treatment, {"seen": seen}) == math.inf
+
+    def test_no_bias_when_the_outcome_is_fully_explained(self) -> None:
+        seen, treatment, _ = self._data(0.5, 1.0, False, n=500)
+        assert hidden_confounder_bias(2 * treatment + seen, treatment, {"seen": seen}) == 0.0
+
+    @pytest.mark.parametrize("confounders", [{}, {"always the same": np.full(500, 0.1)}])
+    def test_nothing_to_compare_with(self, confounders) -> None:
+        _, treatment, outcome = self._data(0.5, 1.0, False, n=500)
+        with pytest.raises(ValueError, match="no measured confounder"):
+            hidden_confounder_bias(outcome, treatment, confounders)
+
 
 class TestSensitivityReport:
 

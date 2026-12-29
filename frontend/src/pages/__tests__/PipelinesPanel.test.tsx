@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 
 vi.mock('../../services/api', () => ({
+  APPROVAL_DAYS: 90,
+  healingService: { endApproval: vi.fn() },
   etlService: {
     listSourceFiles: vi.fn().mockResolvedValue([]),
     previewSource: vi.fn().mockResolvedValue(null),
@@ -36,7 +38,7 @@ vi.mock('../../components/PipelineMonitor', async () => {
 });
 
 import PipelinesPanel from '../PipelinesPanel';
-import { etlService, pipelineService, uploadService } from '../../services/api';
+import { etlService, healingService, pipelineService, uploadService } from '../../services/api';
 import { ToastProvider } from '../../contexts/ToastContext';
 
 // PipelinesPanel reads useToast() (BUG-148: unified onto the shared queue),
@@ -252,7 +254,7 @@ describe('PipelinesPanel degraded runs (ADR-002 phase 2b)', () => {
 describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
   const APPROVED = 'Approved for 90 days. Later runs apply it when their data still proves it.';
   const ALL_OF_THEM = 'A source\'s rows stay held until every repair proposed for it is approved.';
-  const VOUCH = 'Confirm that this feed changed only its unit, not its currency. The approval lasts 90 days.';
+  const VOUCH = 'Approve only if whoever sends this data confirmed that the unit changed and the currency did not. The approval lasts 90 days, and AURA may not notice a change of currency in that time.';
 
   const proposal = (id: string, extra: Record<string, unknown> = {}) => ({
     type: 'rescale', column: 'amount', proof: { factor: 100 }, proposal_id: id,
@@ -351,6 +353,80 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
 
     expect(approveMock()).toHaveBeenCalledExactlyOnceWith('ab12cd34', 90);
     expect(await within(notice).findByText(APPROVED)).toBeInTheDocument();
+  });
+
+  // BUG-728: an approval could be given here and ended only with an API call.
+  it('ends an approval given here, in two clicks, and offers to approve again', async () => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    vi.mocked(healingService.endApproval).mockResolvedValue({ status: 'revoked' });
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+    approve('ab12cd34');
+    await within(notice).findByText(APPROVED);
+
+    fireEvent.click(screen.getByRole('button', { name: 'End the approval of the repair for column amount' }));
+    expect(healingService.endApproval).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('confirm-end-approval-ab12cd34'));
+
+    expect(await within(notice).findByText('The approval has ended.')).toBeInTheDocument();
+    expect(healingService.endApproval).toHaveBeenCalledExactlyOnceWith('ab12cd34');
+    expect(within(notice).queryByText(APPROVED)).not.toBeInTheDocument();
+    expect(screen.getByTestId('approve-proposal-ab12cd34')).toBeEnabled();
+  });
+
+  it.each([
+    [409, 'This approval has already ended.'],
+    [503, 'Could not end the approval. Try again.'],
+  ])('keeps an approval it could not end (%i) and says why', async (status, why) => {
+    approveMock().mockResolvedValue({ status: 'approved', proposal: {} });
+    vi.mocked(healingService.endApproval).mockRejectedValue(httpError(status));
+    await showRunWithHeal(onePending());
+    const notice = await screen.findByTestId('heal-notice');
+    approve('ab12cd34');
+    fireEvent.click(await within(notice).findByTestId('end-approval-ab12cd34'));
+    fireEvent.click(screen.getByTestId('confirm-end-approval-ab12cd34'));
+
+    expect(await within(notice).findByRole('alert')).toHaveTextContent(why);
+    expect(within(notice).getByText(APPROVED)).toBeInTheDocument();
+  });
+
+  // BUG-728: a run whose data AURA had changed looked like any other run, and an alert was only a number.
+  it('says what was repaired, on whose word, and lets the person end that approval', async () => {
+    vi.mocked(healingService.endApproval).mockResolvedValue({ status: 'revoked' });
+    const approval = { proposal_id: 'ab12cd34', decided_by: 'sam@acme.test', expires_at: '2027-03-24T12:00:00' };
+    await showRunWithHeal(healFor([{ ...source('orders', []), repairs: [
+      { type: 'rescale', column: 'amount', proof: { factor: 100, approval } },
+      { type: 'rename', column: 'sku', proof: { from: 'article' } },
+      { type: 'retype', column: 'qty', proof: { from: 'str', to: 'int' } },
+      { type: 'new_column', column: 'region', proof: {} },
+    ] }], { repairs: 4 }), 'success');
+
+    const made = await screen.findByTestId('repairs-made');
+    const until = new Date(Date.UTC(2027, 2, 24, 12)).toLocaleString([], { dateStyle: 'medium' });
+    expect(made).toHaveTextContent(`Column 'amount' was divided by 100. sam@acme.test approved this until ${until}.`);
+    expect(made).toHaveTextContent("Column 'article' got its name 'sku' back.");
+    expect(made).toHaveTextContent("Column 'qty' was turned back into whole numbers.");
+    expect(made).toHaveTextContent("Column 'region' is new and was kept.");
+    expect(screen.queryByTestId('heal-notice')).not.toBeInTheDocument();
+
+    expect(within(made).getAllByRole('button')).toHaveLength(1); // only the approved one can be ended
+    fireEvent.click(screen.getByTestId('end-approval-ab12cd34'));
+    fireEvent.click(screen.getByTestId('confirm-end-approval-ab12cd34'));
+    expect(await within(made).findByText('The approval has ended.')).toBeInTheDocument();
+    expect(within(made).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  it('says what each alert is about', async () => {
+    const shift = "the repair of column 'amount' rests on the approval of sam@acme.test: revoke the approval if the feed is no longer in plain units of the same currency";
+    await showRunWithHeal(healFor([
+      { ...source('orders', []), alerts: [{ type: 'approval_mean_shift', details: shift }, { type: 'null_rate', details: 'Null rate rose in column(s): qty 0.0% -> 33.3%' }] },
+      { ...source('refunds', []), alerts: [{ type: 'null_rate', details: 'Null rate rose in column(s): qty 0.0% -> 33.3%' }] },
+    ], { alerts: 3 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('3 data-quality alerts raised on this load');
+    expect(notice).toHaveTextContent(shift);
+    expect(notice.textContent?.match(/Null rate rose/g)).toHaveLength(1);
   });
 
   it('sends nothing when the confirmation is cancelled, and restores the Approve button', async () => {
@@ -548,6 +624,20 @@ describe('PipelinesPanel repair proposals (ADR-002 phase 2c)', () => {
     expect(notice).toHaveTextContent('2 rows could not be verified');
     expect(notice).not.toHaveTextContent('proposed');
     expect(within(notice).queryByRole('button')).not.toBeInTheDocument();
+  });
+
+  // BUG-728: such a load was held without a word about the decision that holds it.
+  it('says whose decision keeps rows held, once per repair', async () => {
+    const ended = proposal('dddd4444', { status: 'revoked', decided_by: 'sam@acme.test' });
+    await showRunWithHeal(healFor([
+      source('orders', [ended, proposal('cccc3333', { column: 'tax', status: 'rejected', decided_by: 'kim@acme.test' })]),
+      source('refunds', [ended]),
+    ], { rows_quarantined: 2 }));
+
+    const notice = await screen.findByTestId('heal-notice');
+    expect(notice).toHaveTextContent('sam@acme.test ended the approval of the repair for column amount, so rows that need it stay held. It can still be approved in the Healing Queue.');
+    expect(notice).toHaveTextContent('kim@acme.test rejected the repair for column tax, so rows that need it stay held.');
+    expect(notice.textContent?.match(/ended the approval/g)).toHaveLength(1);
   });
 
   it.each([

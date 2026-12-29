@@ -11,6 +11,8 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from shared.sqlite_connection import connect_args
+
 from .models import Base, ExecutionLog, JobExecution, JobStatus, ScheduledJob, ScheduleType
 
 
@@ -27,7 +29,8 @@ class SchedulerRepository:
         self.engine: AsyncEngine = create_async_engine(
             database_url,
             echo=False,
-            future=True
+            future=True,
+            connect_args=connect_args(database_url),
         )
 
         self.async_session = sessionmaker(

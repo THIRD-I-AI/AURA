@@ -35,7 +35,7 @@ def test_redeploy_waits_for_the_containers_own_healthcheck():
 def test_the_repository_is_marked_safe_once_however_often_the_script_runs(tmp_path):
     """BUG-638: every run appended the same line, and cron runs it 96 times a day: 10,310 lines on the live server."""
     script = (ROOT / "deploy/aws-free-tier/redeploy.sh").read_text(encoding="utf-8")
-    step = script[script.index("sudo git config --global"):script.index('echo "==> Fetching..."')]
+    step = script[script.index("sudo git config --global"):script.index('cd "$COMPOSE_DIR"')]
     env = {**os.environ, "HOME": _posix(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "MSYS_NO_PATHCONV": "1"}
     run = subprocess.run(
         [BASH, "-c", f'set -euo pipefail; sudo() {{ "$@"; }}; REPO_ROOT=/opt/aura\n{step}\n{step}\n{step}'

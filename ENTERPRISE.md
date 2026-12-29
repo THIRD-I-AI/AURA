@@ -81,8 +81,8 @@ refuses to start that way.
   no longer matches.
 - Not in the trail: health checks, requests refused by the rate limit, and calls to an AI model that failed.
 - **A full disk stops the trail, not AURA.** The next line that can be written says how many are missing.
-- A decision in the Healing Queue is stored with the person's name, but is neither signed nor in the ledger. A decision
-  on a proposed change of unit goes into the ledger, and an approval counts only once it is there.
+- In the Healing Queue, a decision on a proposed change of unit goes into the ledger, and an approval counts only once it
+  is there. A decision on any other repair is stored with the person's name, but is neither signed nor in the ledger.
 
 ## Signatures
 

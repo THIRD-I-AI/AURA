@@ -18,7 +18,9 @@ paths:
 - **Do not drive the ASGI lifespan in tests.** `TestClient` inside a `with` block
   starts it, and the lifespan leaves non-daemon `aiosqlite` threads that block
   `threading._shutdown` — pytest then finishes its tests and hangs forever on
-  exit.
+  exit. A bare `FastAPI()` with one router has no lifespan, and a test with two
+  WebSockets needs the `with`: outside it each socket gets an event loop of its own,
+  and one can wait forever for the other (BUG-732).
 
 ## Async safety
 
@@ -43,8 +45,13 @@ paths:
 
 ## Service topology
 
-- The counterfactual / financial-audit engine is **NOT** a separate service — it
-  runs in-process inside the gateway. Do not add a network hop to reach it.
+- The counterfactual / financial-audit engine is **NOT** a separate service: its
+  routes are the gateway's. Do not add a network hop to reach it.
+- An audit is computed in a process of its own (`counterfactual_service/audit_worker.py`),
+  never in the gateway, which does not import dowhy, econml or sklearn (BUG-733).
+- Start a process with "spawn". A fork copies the running service's locks, files and
+  objects without its threads, and what waits for one of those threads waits for ever:
+  `tests/test_code_rules.py` checks it.
 - FastAPI matches routes in **declaration order**: literal paths must be declared
   before parameterized ones, or `/recovery/pending` is swallowed by
   `/recovery/{id}` and 404s.

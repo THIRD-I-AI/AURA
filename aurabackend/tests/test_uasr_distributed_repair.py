@@ -239,44 +239,41 @@ def test_per_source_cap_off_by_default_matches_bounded_concurrency():
 def test_per_source_cap_prevents_starvation_across_nodes():
     """A single noisy source's fleet-wide backlog (queued across multiple
     nodes) must not occupy every global slot -- a different source's
-    repair, submitted on yet another node, is admitted well before the
-    noisy backlog drains."""
+    repair, submitted on yet another node, is admitted while the noisy
+    repairs still hold theirs."""
     async def run():
         r = _redis()
         noisy_nodes = [_coord(r, f"noisy{i}", cap=4, max_per_source=2) for i in range(2)]
         quiet_node = _coord(r, "quiet", cap=4, max_per_source=2)
-        admitted_order: List[str] = []
+        admitted: List[str] = []
+        quiet_ran = asyncio.Event()
 
-        # Work/pre-sleep durations widened well past the original 0.02s/0.03s
-        # (BUG-021 fix): _try_admit's redis calls now go through
-        # asyncio.to_thread, so 11 concurrently-polling submit() loops
-        # create real thread-pool dispatch contention/jitter instead of the
-        # old instant in-process call -- the original tight margins didn't
-        # leave enough headroom for the per-source-cap skip to reliably win
-        # against that jitter before the noisy backlog drains.
-        async def work(name: str):
-            admitted_order.append(name)
-            await asyncio.sleep(0.25)
-            return name
+        async def noisy(name: str):
+            admitted.append(name)
+            await asyncio.wait_for(quiet_ran.wait(), 20)
 
-        noisy = [
+        async def quiet():
+            admitted.append("quiet")
+            quiet_ran.set()
+
+        backlog = [
             asyncio.create_task(
-                noisy_nodes[i % 2].submit("noisy_source", S.MEDIUM, lambda i=i: work(f"noisy{i}"))
+                noisy_nodes[i % 2].submit("noisy_source", S.MEDIUM, lambda i=i: noisy(f"noisy{i}"))
             )
             for i in range(10)
         ]
-        await asyncio.sleep(0.15)  # let the noisy backlog queue up fleet-wide first
-        other = asyncio.create_task(
-            quiet_node.submit("quiet_source", S.MEDIUM, lambda: work("quiet"))
-        )
-        await asyncio.gather(*noisy, other)
-        return admitted_order
+        async with asyncio.timeout(60):
+            while len(admitted) < 2:
+                await asyncio.sleep(0.01)
+            await quiet_node.submit("quiet_source", S.MEDIUM, quiet)
+            await asyncio.gather(*backlog)
+        return admitted
 
     order = asyncio.run(run())
-    # Under a source-blind priority queue, "quiet" (arriving after the
-    # 10-item noisy backlog) would be admitted 9th/10th. With the fleet-
-    # wide per-source cap it must jump the backlog well before that.
-    assert order.index("quiet") < 8, order
+    # A queue that ignores the source gives the noisy one all four slots, and
+    # none of them ends before "quiet" has run.
+    assert order.index("quiet") == 2, order
+    assert len(order) == 11
 
 
 def test_per_source_cap_never_drops_a_skipped_item_across_nodes():

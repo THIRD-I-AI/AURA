@@ -79,6 +79,34 @@ def test_a_cents_batch_files_one_proposal_and_each_later_batch_counts_it(svc):
     assert listed[0]["repair"] == {"type": "rescale", "column": "amount", "factor": 100.0}
 
 
+def waiting(client, source):
+    return [r for r in client.pending_approvals()["pending"] if r["source_id"] == source]
+
+
+def test_the_queue_holds_no_guess_beside_a_proposal(svc):
+    """BUG-727: the same batch also asked for "Divides 'amount' by 100. The factor is a guess". Approved, that ran on every
+    later batch without the proof, without an end and without a record, and it was asked for even after a person had
+    turned the repair down."""
+    client, source = seeded(svc)
+    pid = only(client.heal(source, cents(5000, 11)[0]).proposals)["proposal_id"]
+    assert waiting(client, source) == []
+    assert only(client.proposals(source_id=source))["effect"] == (
+        "Divides 'amount' by 100 in every load that fits the history afterwards.")
+
+    client.reject_proposal(pid, approver="ops@acme.test", reason="that is a euro feed")
+    held = client.heal(source, cents(7000, 12)[0])
+    assert held.clean_rows == [] and only(held.proposals)["status"] == "rejected"
+    assert waiting(client, source) == []
+
+
+def test_the_queue_still_asks_about_what_no_proposal_covers(svc):
+    client, source = seeded(svc)
+    sent = [{**row, "qty": row["qty"] * 60} for row in cents(5000, 11)[0]]
+    assert [p["column"] for p in client.heal(source, sent).proposals] == ["amount"]
+    guess = only(waiting(client, source))
+    assert guess["effect"].startswith("Divides 'qty' by 60."), guess["effect"]
+
+
 def test_each_source_files_its_own_proposal(svc):
     one, source_one = seeded(svc)
     two, source_two = seeded(svc)

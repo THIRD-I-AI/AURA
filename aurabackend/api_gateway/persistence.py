@@ -68,6 +68,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 
+from shared.sqlite_connection import connect_args
+
 logger = logging.getLogger("aura.api_gateway.persistence")
 
 
@@ -459,11 +461,8 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         url = database_url()
-        connect_args: Dict[str, Any] = {}
         engine_kwargs: Dict[str, Any] = {}
-        if url.startswith("sqlite"):
-            connect_args["check_same_thread"] = False
-        else:
+        if not url.startswith("sqlite"):
             # aiosqlite doesn't accept pool sizing/health-check kwargs —
             # only apply them to real connection-pooled backends (Postgres).
             engine_kwargs.update(
@@ -473,7 +472,7 @@ def get_engine() -> AsyncEngine:
                 pool_recycle=1800,
             )
         _engine = create_async_engine(
-            url, echo=False, future=True, connect_args=connect_args, **engine_kwargs,
+            url, echo=False, future=True, connect_args=connect_args(url), **engine_kwargs,
         )
         if url.startswith("sqlite"):
             # SQLite disables FK enforcement by default; enable it per
@@ -519,6 +518,9 @@ async def init_database() -> None:
     global _schema_initialized
     engine = get_engine()
     async with engine.begin() as conn:
+        if engine.dialect.name == "sqlite":
+            # Without the write lock, two requests that come first together both find no tables, and one fails (BUG-726).
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
         await conn.run_sync(Base.metadata.create_all)
     _schema_initialized = True
     logger.info("api_gateway persistence ready (url=%s)", database_url())

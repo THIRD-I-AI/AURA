@@ -18,7 +18,7 @@
 ## LLM providers (`shared/llm_provider`)
 
 Auto-detected fallback chain: **Groq** (default, `GROQ_API_KEY`,
-`llama-3.3-70b-versatile`) → **Gemini** (`GEMINI_API_KEY`,
+`openai/gpt-oss-120b`) → **Gemini** (`GEMINI_API_KEY`,
 `gemini-2.5-flash`) → **Ollama** (local, `OLLAMA_HOST`, offline-capable) →
 **OpenAI** (`OPENAI_API_KEY`, `gpt-4o-mini`). `AURA_DEPLOYMENT_PROFILE=onprem`
 hard-fails at boot if any external key (Groq/Gemini/OpenAI) is set — air-gapped

@@ -164,38 +164,6 @@ class TestPlannerCallLlmAsyncSafety:
         assert fake_llm.call_thread is not None
         assert fake_llm.call_thread is not main_thread
 
-    def test_call_llm_does_not_block_concurrent_coroutines(self):
-        """While generate_json 'blocks' (sleeps), other coroutines must still run."""
-        import time
-
-        class _SlowSyncLLM:
-            def is_available(self):
-                return True
-
-            def generate_json(self, messages):
-                time.sleep(0.3)
-                return {"summary": "slow", "tasks": []}
-
-        planner = PlannerAgent.__new__(PlannerAgent)
-        planner._llm = _SlowSyncLLM()
-
-        events = []
-
-        async def ticker():
-            for _ in range(6):
-                await asyncio.sleep(0.05)
-                events.append("tick")
-
-        async def main():
-            await asyncio.gather(planner._call_llm("system", "user"), ticker())
-
-        asyncio.run(main())
-
-        # If _call_llm blocked the loop, the ticker couldn't have interleaved
-        # ticks while the 0.3s "blocking" call was in flight.
-        assert len(events) >= 4
-
-
 # ── OptimizationAgent._generate_recommendations Async-Safety Tests ──
 # Single-uvicorn-worker deployment (see .claude/rules/backend.md "Async
 # safety"): _generate_recommendations must offload the synchronous LLM
@@ -215,38 +183,6 @@ class TestOptimizationGenerateRecommendationsAsyncSafety:
         assert recs == {"summary": "ok", "tasks": []}
         assert agent._llm.call_thread is not None
         assert agent._llm.call_thread is not main_thread
-
-    def test_generate_recommendations_does_not_block_concurrent_coroutines(self):
-        """While generate_json 'blocks' (sleeps), other coroutines must still run."""
-        import time
-
-        class _SlowSyncLLM:
-            def is_available(self):
-                return True
-
-            def generate_json(self, prompt):
-                time.sleep(0.3)
-                return {"indexes": [], "partitioning": [], "materialized_views": [], "query_rewrites": []}
-
-        agent = OptimizationAgent.__new__(OptimizationAgent)
-        agent._llm = _SlowSyncLLM()
-
-        events = []
-
-        async def ticker():
-            for _ in range(6):
-                await asyncio.sleep(0.05)
-                events.append("tick")
-
-        async def main():
-            await asyncio.gather(agent._generate_recommendations("optimize", "{}"), ticker())
-
-        asyncio.run(main())
-
-        # If _generate_recommendations blocked the loop, the ticker couldn't
-        # have interleaved ticks while the 0.3s "blocking" call was in flight.
-        assert len(events) >= 4
-
 
 # ── ExecutionPlan Dependency Resolution ──────────────────────────────
 

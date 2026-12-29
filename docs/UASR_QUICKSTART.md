@@ -65,6 +65,7 @@ change. From another language, or with plain `requests`, send `"mode": "quaranti
 **Alerts.** Repeated ids are reported most reliably when you name the key
 (`metadata={"key_columns": ["order_id"]}` on the baseline): with a declared key every keyed
 duplicate in the benchmark was caught, and without one a few repeated rows on a small table can pass unreported.
+A name that is no column of the baseline's rows is refused.
 A volume change is reported only for complete runs: put `metadata={"complete_run": True}` on the baseline and on the
 batch, and the run sizes must differ a lot (a hundredfold).
 
@@ -180,8 +181,8 @@ has it. If the ledger does not answer, the approval is saved and answered with a
 the next drifted batch, list or decision finds the ledger back. A rejection or a revoke holds at once and its record follows in
 the same way; `ledger_hash` is null until then.
 
-Where it shows: heal responses and receipts (`proposed_repairs`), pipeline and ETL runs (`heal.proposals`, and
-`proposed_repairs` per source), the gateway (`/api/v1/uasr/proposals`) and the CLI (`uasr proposals`,
+Where it shows: the app (the Healing Queue, and the result of a pipeline run; both can end an approval), heal responses
+and receipts (`proposed_repairs`), pipeline and ETL runs (`heal.proposals`, and `proposed_repairs` per source), the gateway (`/api/v1/uasr/proposals`) and the CLI (`uasr proposals`,
 `uasr approve-proposal`). An approved repair comes back in `proposed_repairs`, marked `approved`, when it was not applied:
 in `quarantine_only`, which never applies one, and in a batch that another column holds (every repair proposed for a
 source has to be approved before its rows come through). Rows already held are not released by an approval; the next run,

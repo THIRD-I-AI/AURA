@@ -18,6 +18,7 @@ import asyncio
 import concurrent.futures
 import functools
 import hashlib
+import importlib.util
 import logging
 import math
 import os
@@ -29,6 +30,8 @@ from itertools import combinations
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import pandas as pd
+
+from shared.audit_log import audit_event
 
 from . import critic_cache, cryptography, persistence, signing
 from .canonical import canonical_dumps, sha256_canonical
@@ -47,19 +50,17 @@ from .schemas import (
     SensitivityReport,
     Severity,
 )
-from .sensitivity import compute_sensitivity_report
+from .sensitivity import compute_sensitivity_report, hidden_confounder_bias
 
 logger = logging.getLogger("aura.counterfactual.engine")
 
 
-# ── Optional dep ──────────────────────────────────────────────────────
+# ── Optional deps ─────────────────────────────────────────────────────
+#
+# BUG-733: only looked for here, and imported where they are used. The gateway imports this module
+# but computes nothing with it, and the two doubled its memory and tripled the time of its start.
 
-try:
-    from dowhy import CausalModel  # type: ignore
-    _DOWHY_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    CausalModel = None  # type: ignore[assignment]
-    _DOWHY_AVAILABLE = False
+_DOWHY_AVAILABLE = importlib.util.find_spec("dowhy") is not None
 
 
 def dowhy_available() -> bool:
@@ -72,17 +73,19 @@ def dowhy_available() -> bool:
 # model is correctly specified, the ATE estimate is consistent. Cross-
 # fitted nuisance models keep the asymptotic guarantees while shrinking
 # the finite-sample bias the linear-regression stub had on small n.
-try:
-    from econml.dr import ForestDRLearner, LinearDRLearner  # type: ignore
-    _ECONML_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    LinearDRLearner = None  # type: ignore[assignment]
-    ForestDRLearner = None  # type: ignore[assignment]
-    _ECONML_AVAILABLE = False
+_ECONML_AVAILABLE = importlib.util.find_spec("econml") is not None
 
 
 def econml_available() -> bool:
     return _ECONML_AVAILABLE
+
+
+def _load_libraries() -> None:
+    """Importing them takes seconds, which must not come out of the first method's time limit."""
+    if _DOWHY_AVAILABLE:
+        import dowhy  # noqa: F401
+    if _ECONML_AVAILABLE:
+        import econml.dr  # noqa: F401
 
 
 # ── Confidence scoring (deterministic, no LLM) ────────────────────────
@@ -140,7 +143,6 @@ _DOWHY_REFUTER_METHODS: Dict[RefuterName, str] = {
     "random_common_cause": "random_common_cause",
     "placebo": "placebo_treatment_refuter",
     "data_subset": "data_subset_refuter",
-    "sensitivity": "add_unobserved_common_cause",
 }
 
 
@@ -408,6 +410,7 @@ def _run_one_econml_dr_learner(
         # linear DGPs but are unstable on the eval-gate's n=1000 with
         # only one or two control columns.
         import numpy as np
+        from econml.dr import LinearDRLearner
         from sklearn.linear_model import LinearRegression, LogisticRegression
 
         _seed_numpy(seed)
@@ -610,6 +613,7 @@ def _run_one_econml_forest_dr_learner(
     t0 = time.perf_counter()
     try:
         import numpy as np
+        from econml.dr import ForestDRLearner
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
 
@@ -886,6 +890,8 @@ def _build_causal_model(
 ) -> Any:
     if not _DOWHY_AVAILABLE:
         raise RuntimeError("dowhy is not installed in this environment")
+    from dowhy import CausalModel
+
     edges = dag.get("edges", [])
     edge_lines = "\n".join(f'  "{src}" -> "{dst}";' for src, dst in edges)
     graph = f'digraph {{\n{edge_lines}\n}}'
@@ -1236,6 +1242,7 @@ async def run_estimators(
         timeout_s = _default_estimator_timeout_s()
     chosen: List[EstimatorMethod] = methods or list(_DOWHY_ESTIMATOR_METHODS.keys())
     loop = asyncio.get_event_loop()
+    await loop.run_in_executor(_ENGINE_EXECUTOR, _load_libraries)
 
     async def _one(m: EstimatorMethod) -> CounterfactualEstimate:
         seed = _seed_for(request_hash, m)
@@ -1357,6 +1364,39 @@ def _refuter_passed(refuter: RefuterName, baseline: float, refuted: float) -> bo
     return abs(refuted - baseline) < threshold and refuted * baseline >= 0
 
 
+def _check_hidden_confounder(
+    df: pd.DataFrame, treatment: InterventionSpec, outcome: OutcomeSpec, adjusted_for: List[str], effect: float,
+) -> RefutationResult:
+    """What is left of the effect if a hidden confounder is as strong as the strongest measured one.
+
+    BUG-708: this was DoWhy's ``add_unobserved_common_cause``. It answers with a range, which was read as no answer,
+    and it fails with pandas 3. The range would not have helped: each of its 100 steps adds noise to the data of the
+    step before.
+    """
+    t0 = time.perf_counter()
+    try:
+        if not math.isfinite(effect):
+            raise ValueError("the estimate is not a number; the outcome may have empty cells")
+        confounders = {
+            name: (df[[name]] if pd.api.types.is_numeric_dtype(df[name]) else pd.get_dummies(df[[name]], drop_first=True))
+            .to_numpy(dtype=float)
+            for name in adjusted_for
+        }
+        bias = hidden_confounder_bias(
+            df[outcome.column].to_numpy(dtype=float), df[treatment.column].to_numpy(dtype=float), confounders)
+        left = abs(effect) - bias * abs(float(treatment.actual) - float(treatment.counterfactual))
+        return RefutationResult(
+            refuter="sensitivity",
+            estimate_after=math.copysign(left, effect) if left > 0 else 0.0,
+            passed=left > 0,
+            elapsed_ms=(time.perf_counter() - t0) * 1000,
+        )
+    except Exception as exc:
+        logger.warning("Refuter sensitivity failed: %s", exc)
+        return RefutationResult(refuter="sensitivity", passed=False,
+                                elapsed_ms=(time.perf_counter() - t0) * 1000, error=_estimator_error(exc))
+
+
 @_rng_serialized
 def _run_one_refuter(
     refuter_key: RefuterName,
@@ -1451,7 +1491,7 @@ async def run_refuters(
     """
     if timeout_s is None:
         timeout_s = _default_estimator_timeout_s()
-    chosen: List[RefuterName] = refuters or list(_DOWHY_REFUTER_METHODS.keys())
+    chosen: List[RefuterName] = refuters or [*_DOWHY_REFUTER_METHODS, "sensitivity"]
     if not _DOWHY_AVAILABLE:
         # Sorted to match the happy-path return so callers can rely on
         # a single ordering invariant — alphabetical by refuter name.
@@ -1506,16 +1546,17 @@ async def run_refuters(
             key=lambda r: r.refuter,
         )
 
+    contrast = float(treatment.actual) - float(treatment.counterfactual)
+
     async def _one(r: RefuterName) -> RefutationResult:
-        seed = _seed_for(request_hash, r)
+        if r == "sensitivity":
+            check = functools.partial(_check_hidden_confounder, df, treatment, outcome,
+                                      identified.get_adjustment_set(), float(baseline.value) * contrast)
+        else:
+            check = functools.partial(_run_one_refuter, r, model, identified, baseline,
+                                      _seed_for(request_hash, r), contrast)
         try:
-            return await asyncio.wait_for(
-                loop.run_in_executor(
-                    _ENGINE_EXECUTOR, _run_one_refuter, r, model, identified, baseline, seed,
-                    float(treatment.actual) - float(treatment.counterfactual),
-                ),
-                timeout_s,
-            )
+            return await asyncio.wait_for(loop.run_in_executor(_ENGINE_EXECUTOR, check), timeout_s)
         except asyncio.TimeoutError:
             return RefutationResult(
                 refuter=r, passed=False,
@@ -2100,25 +2141,12 @@ async def run_job(
     except Exception as exc:  # pragma: no cover
         logger.warning("Artifact persistence failed (non-fatal): %s", exc)
 
-    # Seal in TRAIGA audit log (best-effort; engine never blocks on audit).
-    try:
-        from shared.audit_log import AUDIT_ENABLED  # type: ignore
-        if AUDIT_ENABLED:
-            from shared.audit_log import audit_request  # type: ignore
-            audit_request(
-                user="counterfactual_service",
-                method="POST",
-                path="/counterfactual/jobs",
-                meta={
-                    "record_id": record_id,
-                    "artifact_hash": artifact_hash,
-                    "schema_version": schema_version,
-                    "dataset_fingerprint": fingerprint,
-                    "signature_status": artifact.signature_status,
-                    "regenerated_critic": regenerated,
-                },
-            )
-    except Exception as exc:  # pragma: no cover
-        logger.warning("Audit seal failed (non-fatal): %s", exc)
-
+    await asyncio.to_thread(audit_event, "counterfactual_audit", {
+        "record_id": record_id,
+        "artifact_hash": artifact_hash,
+        "schema_version": schema_version,
+        "dataset_fingerprint": fingerprint,
+        "signature_status": artifact.signature_status,
+        "regenerated_critic": regenerated,
+    })
     return artifact

@@ -22,14 +22,15 @@ import copy
 import hashlib
 import json
 import os
+import re
 import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, AsyncGenerator, Dict, Iterable, List, Literal, Optional, Tuple
+from typing import Annotated, Any, AsyncGenerator, Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 from fastapi import Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +49,7 @@ from .models import (
     BatchPayload,
     DriftDetectionResult,
     DriftEvent,
+    DriftType,
     HealingMetric,
     ProvenHealPlan,
     QuarantinedRow,
@@ -632,9 +634,33 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 # The audit ledger files a source's receipts and decisions under what follows its tenant ("acme::orders"), so there must
 # be something: neither blank nor ending in the separator.
 SourceId = Annotated[str, Field(pattern=r"([^\s:]|[^:]:)\s*$")]
+_HALF_CHARACTER = re.compile("[\ud800-\udfff]")
 
 
-class IngestRequest(BaseModel):
+class UASRRequest(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _whole_characters(cls, body: Any) -> Any:
+        """BUG-731: JSON can hold half of an emoji ("\\ud83d"), as a text has that was cut by its length. UTF-8 cannot,
+        and so no answer, receipt or database. One in a column's name used to be accepted from a new source, and then
+        every later load of that source failed."""
+        rest = [body]
+        while rest:
+            value = rest.pop()
+            if isinstance(value, str):
+                if not value.isascii() and (half := _HALF_CHARACTER.search(value)):
+                    around = json.dumps(value[max(0, half.start() - 40):half.end()])
+                    raise ValueError(f"{around} ends in half of a character, which UTF-8 cannot write. "
+                                     "Send the whole character, or leave it out")
+            elif isinstance(value, dict):
+                rest += value
+                rest += value.values()
+            elif isinstance(value, list):
+                rest += value
+        return body
+
+
+class IngestRequest(UASRRequest):
     source_id: SourceId
     batch_id: str = ""
     columns: List[str] = Field(default_factory=list)
@@ -647,7 +673,7 @@ class IngestRequest(BaseModel):
     mode: Literal["auto_heal_proven", "quarantine_only"] = "auto_heal_proven"
 
 
-class BaselineRequest(BaseModel):
+class BaselineRequest(UASRRequest):
     source_id: SourceId
     columns: List[str] = Field(default_factory=list)
     rows: List[Dict[str, Any]] = Field(default_factory=list)
@@ -661,12 +687,26 @@ class BaselineRequest(BaseModel):
     # volume check of later runs compares runs, not pages.
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("metadata")
+    @classmethod
+    def _key_names_columns(cls, metadata: Dict[str, Any], info: ValidationInfo) -> Dict[str, Any]:
+        """BUG-731: a key that is ignored switches the duplicate check off that the caller asked for."""
+        key = metadata.get("key_columns")
+        if key is None:
+            return metadata
+        if not isinstance(key, list) or not all(isinstance(name, str) for name in key):
+            raise ValueError('key_columns must be a list of column names, such as ["order_id"]')
+        columns = info.data.get("columns") or list((info.data.get("rows") or [{}])[0])
+        if columns and (unknown := [name for name in key if name not in columns]):
+            raise ValueError(f"key_columns names what is no column of these rows: {', '.join(unknown)}")
+        return metadata
 
-class RollbackRequest(BaseModel):
+
+class RollbackRequest(UASRRequest):
     source_id: str
 
 
-class SchemaIntentRequest(BaseModel):
+class SchemaIntentRequest(UASRRequest):
     """A sanctioned upcoming schema change, declared before it lands.
 
     e.g. before a CI migration step runs an ``ALTER TABLE ADD COLUMN`` --
@@ -683,7 +723,7 @@ class SchemaIntentRequest(BaseModel):
     actor: Optional[str] = None
 
 
-class ApprovalRequest(BaseModel):
+class ApprovalRequest(UASRRequest):
     """S41: a human approving a held recovery out of PENDING_APPROVAL."""
     approver: str
     note: Optional[str] = None
@@ -696,13 +736,13 @@ class ProposalApprovalRequest(ApprovalRequest):
         default=repair_proposals.DEFAULT_EXPIRY_DAYS, ge=1, le=repair_proposals.MAX_EXPIRY_DAYS)
 
 
-class RejectionRequest(BaseModel):
+class RejectionRequest(UASRRequest):
     """S41: a human rejecting a held recovery (escalates it)."""
     approver: str
     reason: str
 
 
-class CanaryClearRequest(BaseModel):
+class CanaryClearRequest(UASRRequest):
     """An operator lifting a post-heal canary rollback: the repair it names (as
     /uasr/mapek/status lists it) may be proven and watched again for the source."""
     type: str
@@ -712,7 +752,7 @@ class CanaryClearRequest(BaseModel):
     note: Optional[str] = None
 
 
-class GateCheckRequest(BaseModel):
+class GateCheckRequest(UASRRequest):
     source_id: str
     batch_id: str = ""
     columns: List[str] = Field(default_factory=list)
@@ -794,7 +834,9 @@ async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession)
     be proven, and what it produces is held for review -- it is never applied. A batch
     the proven rules fully explain needs no proposal, and neither does one whose repair
     is approved already but not applied here: /uasr/ingest returns no rows and
-    quarantine_only changes none, so both asked again on every batch (BUG-633).
+    quarantine_only changes none, so both asked again on every batch (BUG-633). Nor is a guess made for a column
+    whose repair is proposed: it stood in the queue in place of the proposal, and once approved it ran on every batch
+    without the proof, without an end and without a record in the ledger (BUG-727).
     A repair the canary rolled back for this source is not proven again. A repair no batch can prove
     (a unit change in integer cents, BUG-622) is applied only when a person approved it for this source
     and the baseline it has (``repair_proposals``), and then only if this batch still proves it.
@@ -804,13 +846,22 @@ async def _prove_or_propose(drift_result, batch: BatchPayload, db: AsyncSession)
     approvals = await repair_proposals.approvals(db, batch.source_id)
     plan = await _loop.prove_repairs(
         drift_result, batch, _canary.blocked(batch.source_id), *approvals)
-    if plan.unproven and not await _has_approved_repair(batch):
-        return plan, await _loop.run(drift_result, batch)
+    if plan.unproven and not plan.all_proposed and not await _has_approved_repair(batch):
+        return plan, await _loop.run(_without_columns(drift_result, {r.column for r in plan.proposals}), batch)
     return plan, RecoveryLoopResult(
         drift_event_id=batch.batch_id,
         recovery_id=uuid.uuid4().hex[:16],
         status=RecoveryStatus.DEPLOYED if plan.repairs and not plan.unproven else RecoveryStatus.DETECTED,
     )
+
+
+def _without_columns(drift_result: DriftDetectionResult, columns: Set[str]) -> DriftDetectionResult:
+    """``drift_result`` as far as it is about other columns than ``columns``."""
+    rest = [c for c in drift_result.affected_columns if c not in columns]
+    if not columns or drift_result.drift_type != DriftType.STATISTICAL or not rest:
+        return drift_result
+    return drift_result.model_copy(update={
+        "affected_columns": rest, "drift_vector": {**drift_result.drift_vector, "affected_columns": rest}})
 
 
 def _generation_method(plan: ProvenHealPlan, loop_result) -> str:

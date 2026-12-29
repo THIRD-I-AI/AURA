@@ -24,9 +24,10 @@
 | Repair | Applied only when | Otherwise |
 |---|---|---|
 | Column rename | The new name matches exactly one removed column, by normalised name or by value fingerprint (≥ 99% of values identical in type and distribution to the baseline column), and no other candidate comes close | Quarantine the batch |
-| Retype (cast back) | Each value casts losslessly (round-trip equal), **and** the cast-back values pass the same distribution proof against the baseline as a unit repair (range, moments and the aligned-histogram test; the label test for a categorical column). A lossless cast proves the representation, not the values: an int column ×2.5 sent as floats casts its whole values back exactly (BUG-577). An identifier or date has no distribution to compare (BUG-573) | Rows that fail the cast are quarantined, never nulled. If the cast-back values fail the distribution proof, or a value carries a fraction where the column records whole numbers (an int count ×2.5 sends an odd count as 7.5), the change is unproven and every row carrying the column is quarantined |
+| Retype (cast back) | Each value casts losslessly (round-trip equal), **and** the cast-back values pass the same distribution proof against the baseline as a unit repair (range, moments and the aligned-histogram test; the label test for a categorical column). A lossless cast proves the representation, not the values: an int column ×2.5 sent as floats casts its whole values back exactly (BUG-577). An identifier or date has no distribution to compare (BUG-573). A number becomes text again only if the baseline's texts leave one way to write it (`01917`, `48.00`; BUG-722), and a float becomes a whole number only below 2^53, where it still says which one (BUG-723) | Rows that fail the cast are quarantined, never nulled. If 32-bit floats may have rounded the numbers, the change is unproven. If the cast-back values fail the distribution proof, or a value carries a fraction where the column records whole numbers (an int count ×2.5 sends an odd count as 7.5), the change is unproven and every row carrying the column is quarantined |
 | New column | Kept: the schema evolves, nothing is dropped. The destination gains the column, or it is held in an overflow field | — |
 | Unit or scale (×10ⁿ) | One factor brings ≥ 99.9% of values back inside the baseline's range and moments, and no other factor does. The values carry the digits only the multiplication leaves, or a person approved the repair (phase 2c) | Quarantine; if only the digits are missing, the repair is proposed |
+| Lost digits: rounded or cut off at the source, the type unchanged (12.99 as 13, a 19-digit id through a float, `01917` as `1917`; BUG-724, BUG-725) | Never. What is missing is not in the data | Quarantine |
 | Duplicates | The rows are exact duplicates on the declared key, or on the full row when no key is declared. A declared key (the baseline's `metadata.key_columns`) is unique by declaration: a key value repeated in a batch, or already delivered by an earlier page of the same run (`metadata.run_id`), is a duplicate every time | Report and alert only |
 | Null spike, volume drop, missing or late run | Detection only. There is nothing to repair in the data | Alert and mark the run DEGRADED. A late run is re-run once |
 
@@ -241,7 +242,9 @@ adds what to do next, because a held batch that nobody is told about heals nothi
 
 - **Filed, once.** The repair is returned in `proposed_repairs` and filed per source and repair
   (`uasr_repair_proposals`, unique on source, type, column and factor). A feed that sends cents every day files one
-  proposal and counts the batches (`times_seen`), not one per batch.
+  proposal and counts the batches (`times_seen`), not one per batch. The template loop makes no guess for such a column:
+  the guess stood in the queue in place of the proposal, and once approved it ran on every batch without the proof, the
+  end and the record described below (BUG-727).
 - **A person answers the one question the data cannot.** `POST /uasr/proposals/{id}/approve` authorizes exactly that
   repair for exactly that source. `reject` keeps it held and stops it showing as pending; `revoke` ends an approval. What
   a person rejected or revoked is not applied to any batch, not even to one whose own digits prove it. A
@@ -295,8 +298,9 @@ adds what to do next, because a held batch that nobody is told about heals nothi
 - **Propagated.** The proposal rides in heal responses and receipts, in pipeline and ETL run summaries
   (`heal.proposals`, and `proposed_repairs` per source, at most 50 of them), in the stream's metrics (a count: the
   proposals that were pending when a micro-batch last needed them), through the gateway (`/api/v1/uasr/proposals`), the
-  SDK and its CLI. The Pipelines page shows a run's pending proposals and can approve one; rejecting, revoking and the
-  full list are in the API, the SDK and the CLI. An approved repair that was not applied comes back in
+  SDK and its CLI. The Healing Queue lists the proposals that wait and the decided ones, with approve, reject and end
+  (revoke). A run's result on the Pipelines page shows its pending proposals, what was changed under which approval, and
+  whose decision keeps rows held (BUG-728). An approved repair that was not applied comes back in
   `proposed_repairs` marked approved: `quarantine_only` never applies one, and a batch another column holds returns
   nothing. Rows already held are not released by an approval; the next run, or a re-send, is healed.
 - **Measured.** The fixed-point lane's approval part (`tests/accuracy/test_heal_accuracy_fixed_point.py`) approves
@@ -344,6 +348,21 @@ detect() firing in 5/5 trials. The analytic past-range bound is in brackets.
 
 At 266aefd one row fired in every cell: the >2σ mean rule fired by itself. That same rule
 quarantined ~40% of clean 5-row batches.
+
+**Lost digits (BUG-724, BUG-725).** Rounding moves neither the range nor the mean, so the baseline also counts which digits
+a column uses: values that are not whole, that have more than k decimal places (up to six), that are no multiple of 10^k,
+whole numbers that no float holds. Digits are missing when
+
+- at least half of the baseline's rows had them, and the batch's share is below a tenth of that. In a column that is
+  mostly whole, the share of whole values moves with what a batch is about;
+- so few would come by chance less than once in 17 million batches (exact hypergeometric tail; 1e-6 a column, over 17
+  counts), in the rows **and** in the different values. Ten rows with one price are one observation, and in a large
+  baseline the few whole amounts repeat while the others don't;
+- the loss matters. What a measurement (full-digit floats) is rounded to, and any cut to five decimal places or more, must
+  be at least a tenth of the column's spread.
+
+A column that the shift tests flag as well is left to them: dollars that arrive as whole cents are a change of unit. For
+text codes that all have leading zeros up to one width, the same tail judges the codes that are shorter now.
 
 **What small batches cannot prove**
 

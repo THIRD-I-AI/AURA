@@ -96,6 +96,6 @@ def test_the_compas_figures_are_what_the_engine_finds():
     said = dict(re.findall(r"name: '([^']+)', result: '([^']+)'", page))
     assert {name: result == "passed" for name, result in said.items()} == {
         "Placebo treatment": passed["placebo"], "Random common cause": passed["random_common_cause"],
-        "Data subset": passed["data_subset"], "E-value sensitivity": passed["sensitivity"],
+        "Data subset": passed["data_subset"], "Hidden confounder": passed["sensitivity"],
     }
     assert re.search(r"verdict: '([^']+)'", page).group(1) == significance_verdict(estimates)["label"]

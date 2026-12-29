@@ -39,6 +39,8 @@ def _what_changed(drift: DriftDetectionResult) -> str:
             [f"'{c}' from {dv['old_types'][c]} to {dv['new_types'][c]}" for c in sorted(dv["old_types"])]) + "."
     if kind == "format_change":
         return f"The values of {columns} are written in another format than in the baseline."
+    if kind == "lost_digits":
+        return f"The values of {columns} have fewer digits than in the baseline. {drift.details}"
     if drift.drift_type == DriftType.STATISTICAL and "max_kl" in dv:
         return (f"The values of {columns} are spread differently than in the baseline "
                 f"(shift score {dv['max_kl']:.2f}, limit {dv.get('threshold_zeta', 0.15):.2f}).")
@@ -134,6 +136,10 @@ class DiagnosticReflectorAgent(BaseAgent):
         if change_type == "format_change":
             diagnosis.root_cause = "Values written in another format"
             diagnosis.suggested_action = "Agree on the format with whoever sends the data."
+            diagnosis.confidence = 0.85
+        elif change_type == "lost_digits":
+            diagnosis.root_cause = "Values rounded or cut off before they arrived"
+            diagnosis.suggested_action = "Ask whoever sends the data for the full values: missing digits cannot be calculated."
             diagnosis.confidence = 0.85
         elif change_type == "type_change":
             diagnosis.root_cause = "Column type change detected in upstream source"

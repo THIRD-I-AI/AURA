@@ -108,7 +108,7 @@ describe('UasrRecoveries decisions need a confirming click (BUG-253)', () => {
     expect(screen.queryByRole('button', { name: 'approve' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'dismiss' }));
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'confirm dismiss' })); });
-    expect(healingService.reject).toHaveBeenCalledWith('rec-1', 'operator', 'rejected from cockpit');
+    expect(healingService.reject).toHaveBeenCalledWith(expect.objectContaining({ id: 'rec-1' }), 'operator', 'rejected from cockpit');
   });
 
   it('the first click arms, the second commits', async () => {
@@ -117,7 +117,7 @@ describe('UasrRecoveries decisions need a confirming click (BUG-253)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'approve' }));
     expect(healingService.approve).not.toHaveBeenCalled();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'confirm approve' })); });
-    expect(healingService.approve).toHaveBeenCalledWith('rec-1', 'operator', undefined);
+    expect(healingService.approve).toHaveBeenCalledWith(expect.objectContaining({ id: 'rec-1' }), 'operator', undefined);
   });
 
   it('cancel disarms, and a failed decision is shown', async () => {

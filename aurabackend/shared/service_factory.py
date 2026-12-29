@@ -55,6 +55,9 @@ OpsCheck = Callable[[], Awaitable[str]]
 """An operational probe — its one-word answer is reported under ``ops``, beside
 ``checks``, and never changes ``status`` or the HTTP code."""
 
+# The limit counts per address, and the gateway's one address stands for every user and every pipeline (BUG-704).
+_INTERNAL_RATE_LIMIT = 6000
+
 
 def create_service(
     *,
@@ -66,6 +69,7 @@ def create_service(
     health_checks: Optional[Mapping[str, HealthCheck]] = None,
     ops_checks: Optional[Mapping[str, OpsCheck]] = None,
     health_check_timeout: float = 2.0,
+    public: bool = False,
 ) -> FastAPI:
     """
     Build a fully-configured FastAPI application.
@@ -84,6 +88,9 @@ def create_service(
     lifespan : callable | None
         Optional async context-manager for startup/shutdown logic.
         Signature must match ``async def lifespan(app: FastAPI)``.
+    public : bool
+        Browsers reach the service directly, so one address is one visitor and
+        ``AURA_RATE_LIMIT_REQUESTS`` applies as it is. Only the gateway is.
 
     Returns
     -------
@@ -151,15 +158,16 @@ def create_service(
     if settings.rate_limit_enabled:
         from shared.rate_limit import get_rate_limit_backend
         rl_backend = get_rate_limit_backend()
+        rate_limit = settings.rate_limit_requests if public else max(settings.rate_limit_requests, _INTERNAL_RATE_LIMIT)
         app.add_middleware(
             RateLimitMiddleware,
-            requests_per_window=settings.rate_limit_requests,
+            requests_per_window=rate_limit,
             window_seconds=settings.rate_limit_window_seconds,
             backend=rl_backend,
         )
         logger.info(
             "Rate limiting ENABLED for %s (%d req / %ds per IP)",
-            name, settings.rate_limit_requests, settings.rate_limit_window_seconds,
+            name, rate_limit, settings.rate_limit_window_seconds,
         )
     else:
         logger.warning("Rate limiting DISABLED for %s (AURA_RATE_LIMIT_ENABLED=false)", name)

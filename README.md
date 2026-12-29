@@ -38,7 +38,7 @@ gateway, with a React app in front.
 | Drift **detection** (UASR) | ✅ Working | Schema, statistical and semantic drift, on every batch that a pipeline, an ETL job or a stream loads. |
 | Drift **repair** (UASR) | ✅ Working, for what a batch proves | Four repairs, each applied only when the batch's own values prove it. Rows no proof covers are held back with the reason and never written; repeated ids and extra empty cells are reported. In the seeded benchmark: no wrong repair in 10,857 repaired batches, and about half the faults on public datasets come back right on their own. See [Self-healing](#self-healing-what-is-and-is-not-automatic). |
 | Multi-tenant isolation | 🟡 Partial | Enforced on uploads, files, query history, workspaces, semantic models, synthetic jobs, collab rooms, streaming topics, HITL decisions. **Not** on several metadata tables, and JWT/tenant enforcement itself is off by default outside a recognized production environment — see [Tenancy](#tenancy-exactly-what-is-scoped). |
-| Human-in-the-loop approval queues | ✅ Working | Exception queue: decisions are signed and kept. Healing Queue: proposals no batch can prove wait for a person; those decisions are stored with who made them, but **not signed**. A separate, older job-approval REST pair (`/jobs/{id}/approve|cancel`) always 404s — kept only so the published OpenAPI contract stays valid, and approves nothing. |
+| Human-in-the-loop approval queues | ✅ Working | Exception queue: decisions are signed and kept. Healing Queue: repairs no batch can prove wait for a person. A decision on a change of unit goes into the audit ledger; one on a repair AURA only guesses is stored with who made it, but **not signed**. A separate, older job-approval REST pair (`/jobs/{id}/approve|cancel`) always 404s — kept only so the published OpenAPI contract stays valid, and approves nothing. |
 | Deployment | 🟡 Single-node | Runs live on one small EC2 instance via `deploy/aws-free-tier/`: the gateway, UASR, the frontend and Caddy. The gateway opens database connections and runs the schedules of saved queries itself; the other services are not there, and no screen needs them. No HA, no autoscaling, single uvicorn worker. |
 | Backups | ✅ Nightly on the live server | `deploy/aws-free-tier/backup.sh` runs from cron, copies the backup off the box to S3, and `/health` reports when the last good one is too old. A new server needs the cron line added by hand: see that folder's README. |
 
@@ -53,8 +53,8 @@ gateway, with a React app in front.
 - **One uvicorn worker.** Any blocking call inside an async handler stalls every concurrent request.
   Blocking work is offloaded with `asyncio.to_thread`, but that is a discipline, not an enforced
   boundary.
-- **A decision in the Healing Queue leaves no signed record.** It is stored with who made it, but is
-  neither signed nor in the audit ledger.
+- **A decision on a guessed repair in the Healing Queue leaves no signed record.** It is stored with who made it,
+  but is neither signed nor in the audit ledger. A decision on a change of unit is in the ledger.
 - **The Helm chart does not start with its default values** (BUG-673), and it keeps no volume for UASR's
   receipt keys, certificates, or what streams and pipelines write. The live single-node stack and
   `docker-compose.prod.yml` keep all of these.
@@ -281,6 +281,8 @@ If UASR cannot answer, nothing is written.
 |---|---|
 | A column under a new name | Renames it back when only case or separators differ, or when at least 99% of its values fit the missing column and no other column comes close |
 | Numbers sent as text | Casts them back when every value survives the round trip; a cell that cannot (`N/A`) holds its row, and the rest load |
+| Text codes sent as numbers | Writes them the way the history did (`1917` becomes `01917` again); holds a number that may have been written in two ways, and one that a float has rounded |
+| Numbers that lost digits before they arrived (`12.99` as `13`, a long id rounded by a float, `01917` as `1917`) | Holds the batch and says which digits are missing: no repair can bring them back |
 | A column in another unit | Restores it when exactly one power of ten fits, every value comes back exact, and at least ten values carry the digits a multiplication leaves (`1998.9999999999998`). **Dollars that switch to whole cents carry none: they are held until a person approves the repair** |
 | A new column | Keeps it |
 | A missing column, values far from their history, anything else | Holds the batch |
@@ -292,14 +294,15 @@ table with the reason and the original row, and the run is marked `degraded`.
 **After a repair**, the next three batches are checked against the baseline. If they contradict the repair it
 is rolled back and not applied again for a while.
 
-**What a person decides.** For a fault nothing proves, UASR writes a proposal from a template and puts it in the
-**Healing Queue** (`/api/v1/uasr/recovery/pending|approve|reject`). It touches no data until someone approves it;
-then its code runs on that source's later batches until it is rolled back.
+**What a person decides.** A unit change that fits but that no batch can prove, like dollars that switch to whole cents,
+is proposed once per source: in the **Healing Queue**, in the result of the pipeline run, and under
+`/api/v1/uasr/proposals`. A price list converted at a rate near 100 looks the same, so approve only after the sender has
+confirmed the unit and the currency. Later batches are then repaired as long as they still fit. The approval ends after 90
+days, with a new baseline, or when you end it, in the Healing Queue or on the result of a run.
 
-A unit change that fits but that no batch can prove, like dollars that switch to whole cents, is proposed once per source: in
-the result of the pipeline run, and under `/api/v1/uasr/proposals`. A price list converted at a rate near 100 looks the
-same, so approve only after the sender has confirmed the unit and the currency. Later batches are then repaired as long as
-they still fit. The approval ends after 90 days, with a new baseline, or when you revoke it.
+For any other fault nothing proves, UASR writes a guess from a template and puts it in the same queue
+(`/api/v1/uasr/recovery/pending|approve|reject`). It touches no data until someone approves it; then its code runs on that
+source's later batches until it is rolled back.
 
 **The record.** Every answer carries a receipt signed with ED25519 and chained into the tenant's audit ledger, or says
 why it has none. A receipt holds counts, names and digests, never a cell value.

@@ -6370,6 +6370,104 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
 
+## BUG-710: "Fill all gaps" does nothing after another step, and turns whole numbers into decimals
+- **Status:** fixed
+- **Found by:** reading the two step builders side by side, 2026-12-24. `aurabackend/pipeline/engine.py`, `aurabackend/api_gateway/routers/etl.py`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** to find the columns with gaps, the engine asked DuckDB to describe the previous step as if it were a table. It is one only for the first step; after that it exists nowhere but inside the query being built, so the question failed and the failure meant "nothing to fill". `/etl/execute` had its own copy of the code, which fell back to the source file's columns. Both wrote the value 0 as `0.0`.
+- **Failure scenario:** a pipeline pivots sales by region and fills the gaps with 0. The gaps stay, and the run is a success. From the Visual Builder, the same step after a rename fails with an internal error. An `id` column with a gap comes out as `1.0, 2.0`. One column with "Mean" got the fallback value instead of the mean, or nothing. A word as the value failed the run when a date column had a gap.
+- **Fix:** the step looks at the chain built so far, and an error there is an error. The value is written as the number or the text that was given, and only into columns it fits; a named column that it does not fit is an error that says so (`pipeline/fill_missing.py`). The scan runs in the worker thread and no longer holds up every other request. Tests in `test_pipeline_step_semantics.py`.
+
+## BUG-713: The Visual Builder's run skips a step it cannot read and reports success
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/etl.py`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** BUG-281 made the pipeline engine refuse a step without usable settings. `/etl/execute` had a step builder of its own that still counted such a step as skipped, in the server log only. A setting under another name was ignored by both: a limit of `{"rows": 10}` kept 100 rows.
+- **Failure scenario:** `/etl/natural-language` told the AI the names of the steps but not of their settings. The AI guessed, `/etl/execute` skipped the steps, and the caller got the untouched file as a success. "Deduplicate by columns" also left a column `_rn` in the output, and `COUNT(*)`, the form's own example, failed.
+- **Fix:** one step builder, the engine's, for both. A step has a list of the settings it reads (`STEP_SETTINGS`); any other name, a missing one or an unknown step type is an error that names the step, and the caller sees it instead of "an internal error". The AI is given the names. Tests in `test_pipeline_step_semantics.py`, among them one that runs every step type through both endpoints, first in the chain and later.
+
+## BUG-715: A pipeline saved from the Visual Builder does something else when it is run from "Saved"
+- **Status:** fixed for running; the screen itself still opens an AI pipeline's steps in forms that read other names (next change)
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/models.py`, `frontend/src/pages/PipelinesPanel.tsx`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** the two builders called the same settings by different names (`order` and `direction`, `func` and `function`, `to_type` and `new_type`, ...). Saving stored the one, running read the other.
+- **Failure scenario:** sort by amount, descending, save, run from "Saved": the smallest amounts come first. A sum comes out as a count. Filters, casts, fills and custom SQL fail, and a pipeline with a rename cannot be saved at all.
+- **Fix:** `ProcessingStep` reads both names and keeps one, so pipelines that were saved before work too. Test `test_the_etl_names_of_the_settings_work_in_both`.
+
+## BUG-716: Steps after a cast or a fill still read the old column
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/engine.py`.
+- **Severity:** high (a wrong result, and the run reports success)
+- **Root cause:** a cast wrote a new column `price_cast` and a fill of one column wrote `price_filled`. Nothing told the user, the AI or the next step. Names given to new columns were changed too: "Total sales" became `Total_sales`. A column added under an existing name became `amount_1`.
+- **Failure scenario:** "fill empty prices with 0, then average the price per shop" averages without the filled prices. "Make price a number, then sum it" fails, because the sum still reads text. "Add up the sales as Total sales and sort by it" fails, because there is no such column.
+- **Fix:** each step changes the column it names, and a new column gets the name it was given. **Changed on purpose:** a saved pipeline that refers to `..._cast` or `..._filled` now fails and says that there is no such column. Tests in `test_pipeline_step_semantics.py`.
+
+## BUG-717: 7 of the 11 window functions can never run
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/engine.py`, `aurabackend/pipeline/generator.py`.
+- **Severity:** medium
+- **Root cause:** the step had no setting for the column to work on, so `SUM`, `AVG`, `MIN`, `MAX`, `LAG`, `LEAD` and `NTILE` were called without one. A `CROSS` join was offered as well and got an `ON` that it cannot have.
+- **Failure scenario:** "add a running total of sales by date" always fails.
+- **Fix:** the step takes a `column`, and the AI is told about it. `NTILE` and `CROSS`, which never worked, are no longer on the lists. Test `test_every_window_function_runs`.
+
+## BUG-719: A run of the Visual Builder has no time limit
+- **Status:** fixed
+- **Found by:** the same work, 2026-12-24. `aurabackend/api_gateway/routers/etl.py`.
+- **Severity:** medium
+- **Root cause:** BUG-288 stopped a pipeline's steps after 300 seconds; `/etl/execute` was not part of it.
+- **Failure scenario:** a custom SQL step that multiplies a table by itself keeps the server's processors busy until the gateway restarts, and anyone may register.
+- **Fix:** both run their steps through `run_steps`. Test `test_steps_that_run_too_long_are_stopped`.
+
+## BUG-721: The gateway's Python client covers half of its API
+- **Status:** open
+- **Found by:** checking which API descriptions BUG-713 changes, 2026-12-24. `aurabackend/openapi.json`, `.github/workflows/ci.yml`.
+- **Severity:** low
+- **Root cause:** the other services' descriptions are written anew from the running code in CI ("SDK Codegen Sync"). The gateway's is a file from an early version: 85 paths, while the gateway has 173. The check compares the client with that file, so it is always green.
+- **Failure scenario:** someone installs `aura_gateway_client` and finds nothing for audits, self-healing or saved questions.
+- **Fix:** not yet. Write the gateway's description in `scripts/regen_all_sdks.py` like the others'.
+## BUG-705: The live server ran new images with an old compose file, again
+- **Status:** fixed
+- **Found by:** comparing the server's containers with the repository after a deployment, 2026-12-24. `deploy/aws-free-tier/redeploy.sh`.
+- **Severity:** high (settings that a fix needs never arrive, and every sign says that it is live)
+- **Root cause:** the script looked for "the newest" twice, once for the images and once for the deploy files. For the files it ran `git fetch origin` and checked out `origin/main`. The server's clone was made from a feature branch, so it only ever fetched that branch, and its `origin/main` never moved. The script said "Redeployed" and `/health` showed the new build. The same happened in August for another reason (BUG-015).
+- **Failure scenario:** a fix changes `docker-compose.yml` and code. The server gets the code without the setting it needs.
+- **Fix:** the images decide. Each carries the commit it was built from (`AURA_GIT_SHA`), and the script checks out that commit by its id, whatever branch the clone follows. Images that do not name their commit change nothing. The script no longer takes a branch or tag: that only ever chose the files. Tests `aurabackend/tests/test_redeploy_bug705.py` run the whole script against a small repository.
+
+## BUG-711: A bad deployment cannot be rolled back
+- **Status:** fixed
+- **Found by:** reading the rollback guide while fixing BUG-705, 2026-12-24. `.github/workflows/cd.yml`, `deploy/aws-free-tier/README.md`.
+- **Severity:** high
+- **Root cause:** a build of `main` was only published as `latest`, so nothing could name the build before it. The guide named a release tag instead, with a `v` that the images' tags do not have. The last release is from August and does not run on the ARM server. A rollback by hand would also have lasted 15 minutes at most: cron's next run put the newest files back.
+- **Failure scenario:** a merge breaks the live site. The only way back is another merge: about 35 minutes for its tests and images.
+- **Fix:** each build of `main` keeps its images under the id of its commit too. `AURA_TAG=<commit id>` in the server's `.env` brings back that build with its deploy files, and cron leaves it there until `AURA_TAG=latest` is back.
+## BUG-707: Finished audits were never recorded in the tamper-evident log
+- **Status:** fixed
+- **Found by:** reading the live site's log after a deployment, 2026-12-24. `aurabackend/counterfactual_service/engine.py`.
+- **Severity:** medium (the certificate, its signature and the tenant's ledger were right; the day's log had no trace of the audit itself)
+- **Root cause:** the engine called `audit_request(..., meta=...)`, and `audit_request` in `aurabackend/shared/audit_log.py` has no `meta` and needs a `status`. Every call raised a TypeError. An `except Exception` around it turned that into the warning "Audit seal failed (non-fatal)".
+- **Failure scenario:** an auditor asks the log of a day which audits were sealed on it. There is none, on any day.
+- **Fix:** the engine writes a `counterfactual_audit` event with the certificate's hash, off the event loop. The `except` is gone: the log handles a full or missing disk itself, and a wrong call now fails a test. A scan of all 3,571 calls in the backend whose target could be found showed no other call with arguments that the function does not take. Test `test_run_job_is_recorded_in_the_audit_log`.
+## BUG-708: The audit's "sensitivity" check has never worked
+- **Status:** fixed
+- **Found by:** reading the certificates of the five examples on the live site after a deployment, 2026-12-24. `aurabackend/counterfactual_service/engine.py`.
+- **Severity:** high (every certificate counted it as a failed check, and the landing page showed it as a finding)
+- **Root cause:** the check was DoWhy's `add_unobserved_common_cause` without a strength. DoWhy then tries 100 strengths and answers with a range. The engine reads one number, so the answer was "no value, not passed". With pandas 3, which the images have, DoWhy fails before that (`IndexError: invalid index to scalar variable.`). Its range would not have helped: every step adds noise to the data of the step before. The test of the four checks accepted an error as a result. The landing page called the check "E-value sensitivity", which it is not.
+- **Failure scenario:** an audit of an effect that nothing measured or hidden can explain away. Its certificate says that one of four checks failed, and its confidence is lower than it should be.
+- **Fix:** the check is computed in closed form (Cinelli and Hazlett 2020, section 4.4, `aurabackend/counterfactual_service/sensitivity.py`): what is left of the effect if a hidden confounder is as strong as the strongest measured one. It passes when something is left. A text column of an uploaded file is split into one column for each value, and each of them counts as one confounder. Of the five examples, four pass and COMPAS does not, so the landing page still says "fragile to hidden confounding", now because it was computed. An audit from before the fix gets another hash when it is run again. Tests in `test_counterfactual_sensitivity.py` hide one of two equally strong confounders and compare the real bias with the computed one, and cover the same column given twice, constant columns, empty cells and a treatment that the confounders settle.
+## BUG-704: Every load above about 200,000 rows fails, from its second run on
+- **Status:** fixed
+- **Found by:** loading a large made-up table twice through a real UASR, 2026-12-24. `aurabackend/shared/service_factory.py`.
+- **Severity:** high
+- **Root cause:** every service allows 100 requests a minute for each address. That is right for the gateway, where an address is a visitor. The services behind it only ever see the gateway's address, so the 100 were for all users and pipelines together. A pipeline asks UASR once for each 2,000 rows (less for wide tables), and a copy of a database table once for each 500.
+- **Failure scenario:** a pipeline loads 260,000 rows. The first run only stores what normal looks like and succeeds. The second run fails after 98 of 130 pages: "UASR answered HTTP 429 for source 'orders'; no rows were written". Several smaller loads in the same minute do the same to each other.
+- **Fix:** only the gateway is created with `public=True` and keeps the limit for each visitor. A service behind it takes 6,000 requests a minute from one address, or `AURA_RATE_LIMIT_REQUESTS` if that is more. The same 260,000 rows now go through, at about 180 requests a minute. Tests `aurabackend/tests/test_internal_rate_limit_bug704.py`.
+## BUG-706: Groq withdrew AURA's default model, and nothing said so
+- **Status:** fixed
+- **Found by:** looking for the reason of slow chat answers on the live site, 2026-12-24. `aurabackend/shared/llm_provider.py`.
+- **Severity:** medium (Gemini answered; an install with only a Groq key had no AI at all)
+- **Root cause:** `llama-3.3-70b-versatile` was the default. Groq shut it down on 16 August 2026 for free and developer keys, and every request got "model does not exist". The provider then sent the same request again without the library, and only then asked Gemini. The log had a warning like any other. The CI job that asks a real AI has no key in this repository: its test is skipped and the job is green.
+- **Failure scenario:** somebody sets up AURA with a free Groq key, as the guide recommends. Every question fails.
+- **Fix:** the default is `openai/gpt-oss-120b`, Groq's own replacement, kept in one place (`shared/config.py`), and `.env.example` no longer fixes a model in every copy. A model that Groq does not know costs one request and an error in the log that names `GROQ_MODEL`. The free key allows 8,000 tokens a minute, about two questions; the Groq library then waits up to a minute, twice, so a provider that has another one behind it no longer waits. An answer without text goes to the next provider. The CI job says when it has no key, and with one it asks each provider by itself. Tests `aurabackend/tests/test_groq_provider_bug706.py`.
 ## BUG-709: Four requests still wait for an AI provider's availability check on the event loop
 - **Status:** fixed
 - **Found by:** the first run of `aurabackend/tests/test_code_rules.py`, 2026-12-24. `aurabackend/api_gateway/routers/etl.py` (`etl_from_natural_language`), `aurabackend/agents/langgraph_orchestrator.py` (`verify_node`), `aurabackend/pipeline/generator.py` (`generate`), `aurabackend/evolution/engine.py`.
@@ -6387,3 +6485,157 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** somebody saves "revenue by month" for their manager, who gets twelve numbers in small print and has to find the trend by reading them.
 - **Fix:** `frontend/src/components/charts/chartData.ts` works out from the columns what a result can be drawn as: figures for a single row, lines over time (one per name where the rows have one), bars per name, a distribution for one column of numbers, points for two. A form that would mislead is not offered: no line through repeated dates, no two units on one axis. A tile shows the form that fits, offers the others that fit, and saves the one picked. The chat draws with the same parts. The six colours are checked against both themes for contrast and for the common kinds of colour blindness.
 - **What stays:** dashboards saved before keep their tables until somebody presses "Draw charts". Bars show the first 12 rows, and more than six lines are left to the table. Tests `chartData.test.ts`, `ChartView.test.tsx`, `DashboardsPanel.manage.test.tsx`, `RechartsVisualization.test.tsx`.
+## BUG-722: Codes that arrive as numbers come back "repaired" without their leading zeros
+- **Status:** fixed
+- **Found by:** the review of PR #864, 2026-12-24, by comparing healed loads with the truth text for text. `aurabackend/uasr/actuator_agent.py` (`cast_losslessly`).
+- **Severity:** high (wrong values in the target table, reported as repaired)
+- **Root cause:** a number was turned back into text with `str()`, and the round trip was checked on the number: 1917 and "1917" agree, and that the column had held "01917" was not looked at. Our tests compared such values as numbers too, and the accuracy benchmark turns numbers into text, never text into numbers.
+- **Failure scenario:** a source changes its column `zip` from VARCHAR to INTEGER. In a load of 300 rows, 27 ZIP codes reach the target without their zero; of department codes 001 to 040 all 300 do; `48.00` becomes `48.0`. The run says "repaired".
+- **Fix:** the baseline keeps how a text column writes its numbers (`05d`, `.2f`; `aurabackend/uasr/number_text.py`). A number is written back only if every way that fits the baseline's texts gives the same one. Otherwise its row is held, and the reason names the possible texts. A fraction in a column of whole numbers holds the column, as it does for a column of integers. The conversion that a person can approve in the Healing Queue writes numbers as they arrive, and its description says now that lost zeros stay lost. A load whose values are all held no longer lists a repair.
+- **Limit:** a baseline from before this change does not hold how its texts are written: numbers in its text columns are held until a new baseline is recorded.
+- **Tests:** `aurabackend/tests/test_digits_lost_bug722_723.py`, and `test_a_column_whose_type_changed_reaches_the_sink_with_every_digit_or_not_at_all` in `test_heal_phase2b_batch.py`, through a real pipeline.
+
+## BUG-723: Whole numbers that a float has rounded come back "repaired" as another number
+- **Status:** fixed
+- **Found by:** the same comparison, 2026-12-24. `aurabackend/uasr/actuator_agent.py` (`cast_losslessly`).
+- **Severity:** high (an id that belongs to another record, reported as repaired)
+- **Root cause:** every float with a whole value was cast to an integer. A double has a value of its own for every whole number up to 2^53, a 32-bit float up to 2^24; above that several numbers share one.
+- **Failure scenario:** a column of 64-bit ids arrives as DOUBLE, which is what pandas makes of it as soon as one id is missing. 297 of 300 ids reach the target as another id. Nine-digit order numbers that arrive as REAL: 263 of 300.
+- **Fix:** a float of 2^53 or more is not cast, and its row is held with that reason; the same in the conversion that a person can approve. If every number of the column fits a 32-bit float and they are too large for one, the column is held, unless their digits show that nothing was rounded (round amounts such as 25,000,000).
+- **Limit:** a number that was rounded before it arrived with its old type (a 64-bit id that went through JavaScript) is not seen here: BUG-725.
+- **Tests:** as for BUG-722.
+
+## BUG-724: Amounts that lose their decimal places pass as clean
+- **Status:** fixed
+- **Found by:** a check beside BUG-722, 2026-12-24, on real loads through the pipeline's heal step. `aurabackend/uasr/drift_detector.py`.
+- **Severity:** high (wrong values in the target table without a message)
+- **Root cause:** the detector compares range, mean, spread, order and histogram. Rounding 12.99 to 13 moves none of them by more than chance does, and nothing compared how many decimal places the values have.
+- **Failure scenario:** a source changes `price` from NUMERIC(10,2) to NUMERIC(10,0) or INTEGER. A load of 300 rows after a baseline of 300 is "clean". The same for prices cut off to 12, rounded to one decimal place, to whole hundreds or in a text column, and for coordinates cut from six places to two.
+- **Fix:** the baseline counts how many values of a column are not whole, have more than one decimal place, are no multiple of 100, and so on (`aurabackend/uasr/lost_digits.py`). If most of its rows have such digits and nearly none of a load's do, the load is held and the reason says so: "Digits are missing that no repair can bring back: price: 300 of 300 values are whole numbers, in the baseline 4 of 300". The proof is an exact test at 1e-6, once over the rows and once over the different values. No repair is proposed. Dollars that arrive as whole cents have no decimal places either; they stay a change of unit, with its proposal.
+- **Measured:** 33,720 clean loads of 158 made-up kinds of columns: held only where the currency changes from load to load (EUR, then JPY). 7,750 loads cut from 326 columns of 32 public datasets: 10 held, in two columns that are published with fewer digits in some years.
+- **Limits:** not compared are a column in which more than half of the baseline's values are whole, a load in which only a part of the rows lost digits, and a baseline from before this change, until it is recorded again. A load needs at least seven different values, more after a small baseline.
+- **Tests:** `aurabackend/tests/test_lost_digits_bug724_725.py`, and `test_prices_without_their_cents_never_reach_the_sink` in `test_heal_phase2b_batch.py`, through a real pipeline.
+
+## BUG-725: Ids and codes that lose digits pass as clean while their type stays
+- **Status:** fixed
+- **Found by:** the check for BUG-724, 2026-12-24. `aurabackend/uasr/drift_detector.py`.
+- **Severity:** high (ids that belong to other records, or to none, reach the target table without a message)
+- **Root cause:** the values of an id column are compared only by their format and size. An id that a float has rounded, or that a spreadsheet has cut to fifteen digits, has both. Of '1917' among ZIP codes nothing said that these have five digits.
+- **Failure scenario:** 64-bit ids go through JavaScript or a spreadsheet and arrive as integers again: 2004886124585450602 is ...496 or ...000 now. Text codes go through a table that takes them for numbers and arrive as text again: '01917' is '1917'. Both loads are "clean".
+- **Fix:** as for BUG-724, with two more counts: whole numbers that no float can hold, and codes shorter than every code of the baseline. The reason reads "300 of 300 values are whole numbers that a float holds exactly, in the baseline 1 of 300: their last digits may be rounded" or "28 of 300 different codes have fewer than 5 digits (e.g. '1604'), in the baseline 0 of 300".
+- **Limits:** as for BUG-724. Text codes prove it only with many different values in the baseline and enough short ones in the load: 300 ZIP codes do, 40 don't.
+- **Tests:** as for BUG-724.
+
+## BUG-727: The Healing Queue asks about a guess where UASR has a proposal
+- **Status:** fixed
+- **Found by:** a look at what the screens show for a held load, once PR #842's approvals were live, 2026-12-24. `aurabackend/uasr/service.py` (`_prove_or_propose`), `frontend/src/services/api.ts`.
+- **Severity:** high (an approval there changes every later load, unchecked)
+- **Root cause:** for a load whose change of unit no batch can prove, UASR filed the proposal and then ran the template loop for the same column too. Only the loop's guess was listed under `/uasr/recovery/pending`, and that list was all that the Healing Queue, the cockpit and the terminal read.
+- **Failure scenario:** dollars arrive as whole cents. The queue asks about "Divides 'amount' by 100. The factor is a guess from the average of one batch". Approved there, it runs on every later load without the proof, also on one in another currency. It has no end and no record in the ledger, and the queue asked again after the proposal had been rejected or its approval ended. The live site drops a guess after 30 minutes; then the queue was empty, and the proposal still waited.
+- **Fix:** no guess is made for a column whose repair is proposed. If the same load has another fault that nothing explains, the guess is about that column alone. The three screens list the proposals first, with what they do and what the person vouches for, and send the decision to the proposal.
+- **Limits:** a guess filed before this change stays in the queue until somebody decides on it or it is dropped. In the answer of `/uasr/heal` such a load has the status `detected` instead of `pending_approval`; `proposed_repairs` names the proposal as before.
+- **Tests:** `test_the_queue_holds_no_guess_beside_a_proposal` and `test_the_queue_still_asks_about_what_no_proposal_covers` in `aurabackend/tests/test_uasr_repair_proposals.py`; `frontend/src/services/__tests__/healingService.test.ts`.
+
+## BUG-728: No screen can end an approval, and a run does not say what AURA changed
+- **Status:** fixed
+- **Found by:** the same look, 2026-12-24. `frontend/src/pages/PipelinesPanel.tsx`, `frontend/src/workbench/`.
+- **Severity:** medium
+- **Root cause:** PR #842 gave the result of a run an Approve button and left the rest to the API and the command line.
+- **Failure scenario:** a feed changes its currency while an approval holds. No screen lists the approval, and none can end it. A run whose data AURA changed says only that it succeeded; one with an alert shows the number of alerts, not what they say; one held because somebody rejected the repair does not say so. The cockpit called the queue empty before it had read it, and when it could not.
+- **Fix:** the Healing Queue lists the decided proposals, each with "End approval" or "Approve". The result of a run says what AURA did to the data, on whose approval and until when, with the same button; it shows the text of each alert, and whose decision keeps rows held. Ending takes two clicks, like every decision. The cockpit says that it is loading, or that the queue could not be read.
+- **Tests:** `HealingQueuePanel.test.tsx`, `HealingQueueApprovals.test.tsx`, `PipelinesPanel.test.tsx`, `Workbench.test.tsx`. Tried in a browser against a real gateway and UASR: a load held, approved in the queue, the next one repaired, the approval ended, the next one held again.
+
+## BUG-686: The backend's test jobs run into their time limits
+- **Status:** fixed
+- **Found by:** the durations of the CI runs, 2026-12-24. The next day the limit ended "Backend Tests (Python 3.12)" of PR #874 at 92 %, with no test failed. `.github/workflows/ci.yml`, `aurabackend/tests/conftest.py`.
+- **Severity:** medium (a required check that the limit ends blocks the merge, and a slow runner is enough)
+- **Root cause:** each job ran its tests in one process, on a machine with four processors, and measured coverage with a trace function, with which the same tests take 2.6 times as long. Backend Tests took up to 35 minutes (limit 35), Causal Tests up to 28 (30) and Heal Accuracy up to 19 (20), and every pull request adds tests. Several processes would have disturbed each other: they shared the gateway's test database in the temporary folder, `data/audit_ledger.db`, `data/metadata.db` and the folder of the signing keys.
+- **Failure scenario:** as on PR #874: nothing is wrong, and the required check is "cancelled" after 35 minutes.
+- **Fix:** four processes a job. Each test process keeps its databases and keys in a folder of its own and removes it at the end. The accuracy benchmark deals its seeded trials over the processes; its report is the same as from one. The backend job no longer stops at the first failure, so one run shows them all, and it lists what it skipped and why. Coverage goes through the monitoring that Python has from 3.12 on (`COVERAGE_CORE: sysmon`) and costs 2 % of the time; it reads the same, 90.4 %. On Python 3.11, which has no such monitoring, it is no longer measured a second time.
+- **Tests:** the suite itself, run in four processes in a fresh checkout. `test_per_source_cap_prevents_starvation_across_nodes` measured time, and failed beside other processes; it now waits for the events themselves.
+
+## BUG-712: Tests in seven files run in no CI job
+- **Status:** fixed
+- **Found by:** a comparison of the causal job's list with the test files that need the causal packages, 2026-12-24. `.github/workflows/ci.yml`.
+- **Severity:** medium (what they guard could break without a sign; two of them guard access to audit files and the withdrawal of a signing key, BUG-208 and BUG-209)
+- **Root cause:** Causal Tests is the only job that runs the suite with dowhy and econml installed, and it ran a list of files kept by hand. A test that needs them and is not on the list is skipped everywhere, and a skipped test is green. BUG-303 was the same gap; its fix was a comment that asks to keep the list complete.
+- **Failure scenario:** a change to `counterfactual_service` lets one customer open another one's audit file. `test_artifact_tenant_scope.py` fails on a developer's machine only.
+- **Fix:** the job looks for its files itself: the audit engine's own tests, and every file that names dowhy, econml or sklearn. That is 46 files instead of 32.
+- **Tests:** the seven files pass: `test_artifact_tenant_scope.py`, `test_audit_round_7_cf_signing.py`, `test_audit_round_7_cf_stats.py`, `test_audit_round_11_counterfactual.py`, `test_engine_rng_concurrent_jobs.py`, `test_key_revocation_fail_closed.py`, `test_no_process_pool_fanout.py`.
+
+## BUG-726: Of the first requests on a new SQLite database, all but one can fail
+- **Status:** fixed
+- **Found by:** `test_lineage_route_executes`, which failed in a run of the whole suite, 2026-12-25. `init_database` in `aurabackend/api_gateway/persistence.py` and `aurabackend/shared/audit_ledger.py`.
+- **Severity:** low (the gateway creates its tables when it starts, and a write to the audit ledger is tried three times)
+- **Root cause:** SQLAlchemy asks which tables exist and then creates the missing ones. Nothing keeps a second request out in between: both find none, and the second gets "table audit_ledger already exists".
+- **Failure scenario:** UASR runs on an empty volume, and two loads arrive at once. One entry of the audit ledger is written at the second try, with a warning in the log. Code that uses the gateway's database without the gateway's start, like tests and scripts, has no second try.
+- **Fix:** the transaction takes SQLite's write lock before it looks (`BEGIN IMMEDIATE`). The second request waits and finds the tables, also when it comes from another process.
+- **Limits:** on PostgreSQL nothing changes; there the migrations create the tables before the services start.
+- **Tests:** `aurabackend/tests/test_first_requests_bug726.py`: eight requests at once on a new file, for both databases.
+
+## BUG-729: Nine tests that say "does not block the event loop" pass when it is blocked
+- **Status:** fixed
+- **Found by:** a test run in which everything that is handed to a thread ran on the event loop instead, 2026-12-25.
+- **Severity:** low (tests only: the code that they watch was right)
+- **Root cause:** they ran a second task beside the call and counted its ticks, or compared the total time or the longest pause between two ticks with a bound. `asyncio.gather` waits for the second task in any case, so the count is always complete; a blocked loop delays the first tick, not the pauses after it; and the bounds on the total time were above what the two take one after the other. BUG-163 had raised one of these bounds and called the count the real proof.
+- **Failure scenario:** a change calls the AI provider directly from an async function again. Every other request waits for it, and these tests stay green.
+- **Fix:** the tests of the analysis, transform and research agents check on which thread the provider was called, and so does the intent agent's, which could fail but went by the clock. Six tests are gone: beside each stands one that checks the thread or the hand-over.
+- **Tests:** `test_analysis_agent.py`, `test_transform_agent.py`, `test_dar_research_agent.py`, `test_intent_agent.py`. In the same run on the event loop all four now fail.
+
+## BUG-730: Tests that reload the settings switch off what later tests switch on
+- **Status:** fixed
+- **Found by:** three tests of `test_collab.py`, which failed in a run of the suite in four processes, 2026-12-25. `aurabackend/tests/test_commander_endpoint.py`.
+- **Severity:** low (tests only; which tests fail depends on the order of the files)
+- **Root cause:** `test_commander_endpoint.py` reloaded `shared.config` to switch the commander on. That makes a second settings object: modules loaded before keep the first one, and later tests change the second.
+- **Failure scenario:** the two files run in one process, this one first. "A connection without a token is refused" then switches sign-in on where the code under test does not look, and the connection is accepted. In the order of their names the two never met.
+- **Fix:** the tests set the flag on the settings object that the router holds, and reload nothing. No other test reloads that module.
+- **Tests:** `test_commander_endpoint.py` followed by `test_collab.py`: 3 failed before, all pass now.
+
+## BUG-732: A test with two WebSockets can wait forever for a message that has arrived
+- **Status:** fixed
+- **Found by:** both Backend Tests of PR #875, 2026-12-25: at 99 % after 9 and 16 minutes, then nothing until the limit cancelled them. `aurabackend/tests/test_audit_round_9_collab.py` and `test_audit_round_6_collab.py`.
+- **Severity:** low (tests only: the server has one event loop)
+- **Root cause:** outside a `with` block, FastAPI's `TestClient` runs every WebSocket on an event loop of its own. When the handler of one socket sends to the other or closes it, it does so from a foreign thread: the message is put down, and the loop that waits for it is not woken. A message that comes before the wait is found, so the tests passed until four processes shared the machine.
+- **Failure scenario:** as on PR #875: two required checks are "cancelled" after 35 minutes, and only a stack trace in the log says which test it was.
+- **Fix:** both files open their client in a `with` block, as `test_collab.py` does: one event loop for all its sockets. In the jobs that run four processes a test that takes ten minutes now ends its process, and the run goes on and names it as failed.
+- **Tests:** with every relayed message 0.2 s late, the old files hang and the new ones pass.
+## BUG-733: An audit that starts at the wrong moment stops AURA until the next restart
+- **Status:** fixed
+- **Found by:** a test that hung in PR #875 on Python 3.12 and passed on 3.11, and experiments on GitHub's Linux runners, 2026-12-29. `aurabackend/shared/audit_log.py`, `aurabackend/counterfactual_service/audit_worker.py`, `aurabackend/counterfactual_service/engine.py`, `aurabackend/counterfactual_service/main.py`, `aurabackend/agents/dpc_verifier.py`.
+- **Severity:** critical
+- **Root cause:** on Linux, `os.fork` and Python's process pool copy the running gateway: its locks, its open files and its objects as they are at that moment, and none of its threads. Three things went wrong in such copies:
+  1. The tamper-evident log was unlocked only by closing its file. An audit process that was copied while a request was being logged had the file open as well, so the log stayed locked for as long as that process lived.
+  2. Python's garbage collector found a DuckDB connection in the copy that the gateway had dropped. Closing it waits for the connection's threads, which the copy does not have. The chat's cross-check ran out of time, and an audit process hung for good.
+  3. The first audit after somebody had used the Counterfactuals screen inherited the gateway's thread pool without its thread, and gave up on one method after another after 30 seconds each.
+- **Failure scenario:** somebody starts an audit while others work. From then on every request that is logged waits, for everybody, while `/health`, which is not logged, stays green. Or: an audit of one's own file comes back after half a minute with a method missing, and the certificate is signed that way.
+- **Measured** on Linux with the gateway's own code. The log stopped at 4 of 554 audit starts with 5 requests a second, and at 85 of 761 with 100; with the fix at none of 1,689 with 100. 38 of 5,334 copies hung in the garbage collector; with the collector held back, none of 9,788.
+- **Fix:** audits run in a process that starts from nothing ("spawn"), also those from the Counterfactuals screen, which the gateway used to compute itself. The gateway no longer loads the statistics libraries: it needs 359 MB instead of 705 and starts in 3 seconds instead of 5 to 8. The log is unlocked explicitly. The chat's cross-check is still a copy, because it has to be quick, but its child leaves alone what the gateway left behind. An own-file audit after the Counterfactuals screen takes 3 seconds instead of 33, with every method.
+- **Tests:** `tests/test_processes_bug733.py`, two of them on Linux only; `test_no_service_starts_a_copy_of_itself` in `tests/test_code_rules.py` refuses the next one.
+## BUG-731: UASR answers some valid JSON with "internal error": half an emoji, a number of 4,301 digits, a key that is no list
+- **Status:** fixed
+- **Found by:** 28 odd but valid requests sent to every endpoint while BUG-698 was reworked, 2026-12-29. `aurabackend/uasr/service.py`, `aurabackend/uasr/actuator_agent.py`, `aurabackend/shared/middleware.py`.
+- **Severity:** medium
+- **Root cause:** three kinds of value got past the door and failed further in:
+  1. Half of an emoji (`"\ud83d"`), which a text ends in when it was cut by its length. JSON can hold it and UTF-8 cannot, so the receipt, the label check or the answer itself failed.
+  2. A text of more than 4,300 digits in a number column: Python refuses to read it as a number.
+  3. `key_columns` that is no list. (A name that no column has, or a single text instead of a list, was ignored without a word, and with it the duplicate check that the caller had asked for.)
+  And in every service, the refusal of a request with NaN or half an emoji in it became a 500, because FastAPI's answer repeats the value.
+- **Failure scenario:** a shop's review text is cut to 280 characters in the middle of an emoji. The load fails with "internal error" and nothing says why. If the half character is in a column's name in the first load of a new source, `/uasr/ingest` accepts it, and every later load of that source fails until somebody records a new baseline.
+- **Fix:** every request to UASR is checked for half characters before anything else and refused with 422 and the text it stands in; the check takes 2 % of the time of a heal of 200,000 cells. A text counts as a whole number up to 308 digits, the most a float can hold; longer ones are held like any other text in a number column. `key_columns` must be a list of columns that the baseline has. A refusal that cannot repeat the value says what was wrong and where.
+- **Tests:** `tests/test_uasr_odd_json_bug731.py`, 31 cases; all of them fail on the old code.
+## BUG-735: A receipt test fails for no reason in 1 of 200 runs
+- **Status:** fixed
+- **Found by:** Streaming Tests of PR #877, 2026-12-29. `aurabackend/tests/test_uasr_receipts.py`.
+- **Severity:** low (tests only)
+- **Root cause:** the test looked for the digits of a cell, "1250", anywhere in the receipt. A digest can have them next to each other by chance: 8 of 1,500 receipts did.
+- **Fix:** the test looks for the value as a whole word, and the salt in another test of the file is a text that no digest can contain.
+- **Tests:** the two tests themselves.
+## BUG-736: A request that is cancelled while it reads leaves AURA's database locked for every writer
+- **Status:** fixed
+- **Found by:** Backend Tests (Python 3.12) of PR #875, 2026-12-29: the audit ledger stayed locked for four minutes, and two tests failed. The engines of `aurabackend/shared/audit_ledger.py`, `aurabackend/api_gateway/persistence.py`, `aurabackend/metadata_store/db.py`, `aurabackend/scheduler_service/repository.py` and `aurabackend/mcp_servers/aura_mcp_server.py`.
+- **Severity:** medium
+- **Root cause:** a SQLite connection that Python closes stays open in the background for as long as one of its cursors has not read to its end. When a request is cancelled in the middle of a `SELECT`, SQLAlchemy closes the connection, but the cursor is left to the garbage collector, and with it the read lock on the file. Until the collector comes by, every commit to that database fails with "database is locked" after five seconds, in every process.
+- **Failure scenario:** on the live site the gateway and UASR share the audit ledger, and UASR gives up on a ledger write after five seconds. If it does so while the write is still reading, and then has nothing to do, no audit can be chained: the gateway answers "signed and persisted but failed to chain", usually until UASR's next load. Only with SQLite, which development and the live site use.
+- **Measured:** ledger writes that were cancelled at random moments left the file locked in 20 of 219 cases, all of them among the 21 that were just reading; with the fix in none of 757. An idle process still held the lock when the measurement ended after 41 seconds. On GitHub's runners three tests failed this way in one of two runs of the old code, and none in two runs of the new.
+- **Fix:** `shared/sqlite_connection.py`, a connection that closes its cursors before it closes itself. Every SQLite engine uses it.
+- **Tests:** `tests/test_sqlite_connection_bug736.py`; `test_every_database_engine_lets_go_of_a_cancelled_read` in `tests/test_code_rules.py` refuses an engine without it.

@@ -20,8 +20,17 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from pipeline.engine import quarantine_table_name, tenant_output_dir, write_quarantine
+from pipeline.engine import (
+    PipelineEngine,
+    _client_error,
+    quarantine_table_name,
+    run_steps,
+    tenant_output_dir,
+    write_quarantine,
+)
+from pipeline.generator import STEP_TYPES_DOC
 from pipeline.heal import HealUnavailable, RunHealer
+from pipeline.models import ProcessingStep
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
 from shared.storage import get_storage_backend
@@ -37,11 +46,8 @@ router = APIRouter(tags=["ETL"])
 
 # ── Models ───────────────────────────────────────────────────────────
 
-class ETLTransformStep(BaseModel):
-    id: str = ""
-    type: str = Field(..., description="Transform type")
-    description: str = ""
-    config: Dict[str, Any] = Field(default_factory=dict)
+class ETLTransformStep(ProcessingStep):
+    """A pipeline step. Its settings may also go by the names these endpoints used first ("mappings", "to_type", ...)."""
 
 
 class ETLPipelineRequest(BaseModel):
@@ -82,23 +88,6 @@ def _serialize_value(val: Any) -> Any:
     return val
 
 
-# quote_identifier: aliased to the hardened implementation rather than kept
-# local -- this copy also predated the NUL-byte guard. See pipeline/engine.py
-# for the same fix.
-#
-# validate_sql_expression (BUG-053): the shared DuckDB connection factory
-# (shared/duckdb_factory.py) applies no enable_external_access restriction,
-# and this connection is also used to load the tenant-sandboxed source file
-# and write the sink -- so it can't simply be locked down wholesale without
-# breaking those legitimate uses. A custom_sql transform only ever needs to
-# compute over the already-loaded table (it receives it via {{input}}), so
-# block the concrete DuckDB table-functions/statements that read files,
-# attach other databases, or reach the network -- closing the
-# arbitrary-file-read/SSRF vector the audit demonstrated without needing a
-# separate restricted connection. Extracted to shared/sql_expression_guard.py
-# (BUG-082/083) so pipeline/engine.py's ADD_COLUMN/CUSTOM_SQL steps, which
-# had never had this guard applied, can reuse it.
-from shared.sql_expression_guard import validate_sql_expression as _validate_custom_sql  # noqa: E402
 from shared.sql_identifiers import quote_identifier as _q  # noqa: E402
 from shared.sql_identifiers import quote_literal  # noqa: E402
 
@@ -119,8 +108,6 @@ def etl_quarantine_id(table_name: str) -> str:
 # that namespace, so '_etl_output.csv' no longer collides with it.
 _ETL_OUTPUT = "_etl-output"
 
-_CAST_TYPES = frozenset({"INTEGER", "VARCHAR", "DOUBLE", "BOOLEAN", "DATE", "TIMESTAMP", "BIGINT", "FLOAT", "TEXT"})
-
 
 def _copy_or_cleanup(con: Any, sql: str, output_path: str) -> None:
     """Run a COPY ... TO statement; if it fails part-way, delete the partial file (BUG-194)."""
@@ -132,238 +119,6 @@ def _copy_or_cleanup(con: Any, sql: str, output_path: str) -> None:
         except OSError:
             pass
         raise
-
-
-def _fill_literal(value: str) -> str:
-    """SQL literal for a fill value (BUG-185): a number re-rendered from its parse, else a quoted string."""
-    try:
-        num = float(value)
-    except ValueError:
-        return quote_literal(value)
-    if math.isfinite(num):
-        return repr(num)
-    # BUG-497: repr() of NaN/inf is nan/inf, which SQL reads as a column name.
-    # A quoted literal casts to NaN/inf in a float column and stays text in a text one.
-    return quote_literal(value)
-
-
-def _numeric_fill_literal(value: str) -> str:
-    """Numeric-column fill literal; NaN/inf typed as DOUBLE, never a bare identifier (BUG-497)."""
-    num = float(value)
-    if math.isfinite(num):
-        return repr(num)
-    return f"CAST({quote_literal(repr(num))} AS DOUBLE)"
-
-# BUG-122: the aggregate step's func sits in a function-CALL position, not an
-# identifier position -- quote_identifier can't protect it (it isn't quoted
-# at all, it's the function being invoked), so unlike a column name this
-# needs an allowlist rather than escaping. Only the fixed set of aggregate
-# functions the ETL UI actually offers are permitted; anything else drops
-# the aggregation the same way a missing column/func already does.
-_ALLOWED_AGG_FUNCS = frozenset({
-    "SUM", "AVG", "COUNT", "MIN", "MAX", "MEDIAN",
-    "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
-    "MODE", "FIRST", "LAST", "ANY_VALUE", "STRING_AGG", "ARRAY_AGG",
-    "BOOL_AND", "BOOL_OR",
-})
-
-
-def _build_transform_sql(table: str, steps: List[ETLTransformStep], con=None) -> str:
-    """Convert a list of transform steps into a single DuckDB SQL pipeline."""
-    if not steps:
-        return f"SELECT * FROM {_q(table)}"
-
-    cte_parts: List[str] = []
-    prev = table
-    skipped = 0
-
-    for i, step in enumerate(steps):
-        alias = f"step_{i}"
-        cfg = step.config or {}
-        t = step.type
-
-        if t == "filter":
-            condition = (cfg.get("condition") or "").strip()
-            if not condition:
-                skipped += 1
-                continue
-            _validate_custom_sql(condition)
-            cte_parts.append(f"{alias} AS (SELECT * FROM {_q(prev)} WHERE {condition})")
-
-        elif t == "rename":
-            mappings = cfg.get("mappings") or {}
-            valid = {old: new for old, new in mappings.items() if old and new}
-            if not valid:
-                skipped += 1
-                continue
-            renames = [f'{_q(old)} AS {_q(new)}' for old, new in valid.items()]
-            cte_parts.append(f'{alias} AS (SELECT * RENAME ({", ".join(renames)}) FROM {_q(prev)})')
-
-        elif t == "drop_columns":
-            cols = [c for c in (cfg.get("columns") or []) if c]
-            if not cols:
-                skipped += 1
-                continue
-            excludes = ", ".join(_q(c) for c in cols)
-            cte_parts.append(f"{alias} AS (SELECT * EXCLUDE ({excludes}) FROM {_q(prev)})")
-
-        elif t == "add_column":
-            expr = (cfg.get("expression") or "").strip()
-            col_name = (cfg.get("name") or "").strip()
-            if not expr or not col_name:
-                skipped += 1
-                continue
-            _validate_custom_sql(expr)
-            cte_parts.append(f'{alias} AS (SELECT *, ({expr}) AS {_q(col_name)} FROM {_q(prev)})')
-
-        elif t == "sort":
-            col = (cfg.get("column") or "").strip()
-            if not col:
-                skipped += 1
-                continue
-            order = cfg.get("order", "ASC").upper()
-            if order not in ("ASC", "DESC"):
-                order = "ASC"
-            cte_parts.append(f'{alias} AS (SELECT * FROM {_q(prev)} ORDER BY {_q(col)} {order})')
-
-        elif t == "aggregate":
-            group_by = [c for c in (cfg.get("group_by") or []) if c]
-            agg_exprs = cfg.get("aggregations") or []
-            valid_aggs = [
-                a for a in agg_exprs
-                if a.get("column") and a.get("func")
-                and str(a["func"]).strip().upper() in _ALLOWED_AGG_FUNCS
-            ]
-            if not group_by or not valid_aggs:
-                skipped += 1
-                continue
-            g = ", ".join(_q(c) for c in group_by)
-            a = ", ".join(
-                f'{str(agg["func"]).strip().upper()}({_q(agg["column"])}) AS {_q(agg.get("alias", agg["column"]))}'
-                for agg in valid_aggs
-            )
-            cte_parts.append(f"{alias} AS (SELECT {g}, {a} FROM {_q(prev)} GROUP BY {g})")
-
-        elif t == "deduplicate":
-            cols = [c for c in (cfg.get("columns") or []) if c]
-            if cols:
-                partition = ", ".join(_q(c) for c in cols)
-                cte_parts.append(
-                    f"{alias} AS (SELECT * FROM (SELECT *, ROW_NUMBER() OVER "
-                    f"(PARTITION BY {partition}) AS _rn FROM {_q(prev)}) WHERE _rn = 1)"
-                )
-            else:
-                cte_parts.append(f"{alias} AS (SELECT DISTINCT * FROM {_q(prev)})")
-
-        elif t == "cast_type":
-            col = (cfg.get("column") or "").strip()
-            to_type = (cfg.get("to_type") or "").strip()
-            if not col or not to_type:
-                skipped += 1
-                continue
-            # BUG-187: to_type used to be spliced raw; only a known DuckDB type may follow AS.
-            if to_type.upper() not in _CAST_TYPES:
-                skipped += 1
-                continue
-            cte_parts.append(f'{alias} AS (SELECT * REPLACE (CAST({_q(col)} AS {to_type.upper()}) AS {_q(col)}) FROM {_q(prev)})')
-
-        elif t == "fill_missing":
-            col = (cfg.get("column") or "").strip()
-            fill_val = (cfg.get("value") or "").strip()
-            strategy = (cfg.get("strategy") or "value").strip().lower()
-
-            if col == "*" and con is not None:
-                src = _q(prev) if cte_parts else _q(table)
-                try:
-                    schema = con.execute(f'DESCRIBE (SELECT * FROM {src})').fetchall() if cte_parts else con.execute(f'DESCRIBE {_q(table)}').fetchall()
-                except Exception:
-                    schema = con.execute(f'DESCRIBE {_q(table)}').fetchall()
-
-                _val_is_numeric = False
-                if fill_val:
-                    try:
-                        float(fill_val)
-                        _val_is_numeric = True
-                    except ValueError:
-                        pass
-
-                try:
-                    null_count_exprs = ", ".join(
-                        f'SUM(CASE WHEN {_q(c)} IS NULL THEN 1 ELSE 0 END) AS {_q(c)}' for c, *_ in schema
-                    )
-                    null_row = con.execute(f'SELECT {null_count_exprs} FROM {src}').fetchone()
-                    cols_with_nulls = {schema[j][0] for j, cnt in enumerate(null_row) if cnt and cnt > 0}
-                except Exception:
-                    cols_with_nulls = None
-
-                replaces = []
-                for c_name, c_type, *_ in schema:
-                    if cols_with_nulls is not None and c_name not in cols_with_nulls:
-                        continue
-                    qc = _q(c_name)
-                    is_numeric = any(t in c_type.upper() for t in ("INT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "BIGINT", "SMALLINT", "TINYINT", "REAL"))
-                    if strategy == "mean" and is_numeric:
-                        replaces.append(f'COALESCE({qc}, AVG({qc}) OVER ()) AS {qc}')
-                    elif strategy == "median" and is_numeric:
-                        replaces.append(f'COALESCE({qc}, MEDIAN({qc}) OVER ()) AS {qc}')
-                    elif strategy in ("mean", "median") and not is_numeric:
-                        if fill_val and not _val_is_numeric:
-                            replaces.append(f"COALESCE({qc}, {quote_literal(fill_val)}) AS {qc}")
-                    elif is_numeric and fill_val and _val_is_numeric:  # BUG-185: numeric only, re-rendered
-                        replaces.append(f'COALESCE({qc}, {_numeric_fill_literal(fill_val)}) AS {qc}')
-                    elif is_numeric and not fill_val:
-                        replaces.append(f'COALESCE({qc}, 0) AS {qc}')
-                    elif not is_numeric and fill_val and not _val_is_numeric:
-                        replaces.append(f"COALESCE({qc}, {quote_literal(fill_val)}) AS {qc}")
-                if replaces:
-                    cte_parts.append(f'{alias} AS (SELECT * REPLACE ({", ".join(replaces)}) FROM {_q(prev)})')
-                else:
-                    skipped += 1
-                    continue
-            elif not col or not fill_val:
-                skipped += 1
-                continue
-            else:
-                lit = _fill_literal(fill_val)
-                # BUG-497: a quoted 'NaN'/'inf' only casts into a float column; an
-                # INTEGER/DECIMAL column rejects it (Conversion Error). Like the star
-                # path, look up the column type and promote non-finite fills to DOUBLE.
-                if con is not None and lit == quote_literal(fill_val):
-                    try:
-                        non_finite = not math.isfinite(float(fill_val))
-                    except ValueError:
-                        non_finite = False
-                    if non_finite:
-                        src_sql = ("WITH " + ",\n".join(cte_parts) + f"\nSELECT * FROM {_q(prev)}") if cte_parts else f"SELECT * FROM {_q(prev)}"
-                        try:
-                            col_type = next((ct for cn, ct, *_ in con.execute(f"DESCRIBE ({src_sql})").fetchall() if cn.lower() == str(col).lower()), "")
-                        except Exception:
-                            col_type = ""
-                        if any(k in col_type.upper() for k in ("INT", "DECIMAL", "NUMERIC")):
-                            lit = _numeric_fill_literal(fill_val)
-                cte_parts.append(f'{alias} AS (SELECT * REPLACE (COALESCE({_q(col)}, {lit}) AS {_q(col)}) FROM {_q(prev)})')
-
-        elif t == "custom_sql":
-            sql_expr = (cfg.get("sql") or "").strip()
-            if not sql_expr:
-                skipped += 1
-                continue
-            _validate_custom_sql(sql_expr)
-            sql_expr = sql_expr.replace("{{input}}", _q(prev))
-            cte_parts.append(f"{alias} AS ({sql_expr})")
-
-        else:
-            skipped += 1
-            continue
-
-        prev = alias
-
-    if skipped:
-        logger.info("ETL pipeline: %d step(s) skipped due to empty config", skipped)
-
-    if cte_parts:
-        return "WITH " + ",\n".join(cte_parts) + f"\nSELECT * FROM {_q(prev)}"
-    return f"SELECT * FROM {_q(table)}"
 
 
 # ── Endpoints ────────────────────────────────────────────────────────
@@ -482,10 +237,9 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
         def _load_source():
             return smart_load_file(con, duckdb_uri, table_name, use_llm=True)
 
-        def _run_pipeline(file_info, healer):
-            source_count = file_info["row_count"]
-            source_columns = file_info["columns"]
+        engine = PipelineEngine()
 
+        def _transform(join_tables):
             # BUG-276: the source is loaded; what runs next is caller-written step SQL
             # behind a blocklist guard that a DuckDB replacement scan got past (a
             # double-quoted path, or a string literal after a comma, reads any local
@@ -493,8 +247,13 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
             # written through a separate one below.
             lock_down_connection(con)
 
-            transform_sql = _build_transform_sql(table_name, pipeline.transforms, con=con)
+            transform_sql, _, _ = engine.build_select(con, table_name, pipeline.transforms, join_tables)
             con.execute(f"CREATE TABLE {_q(_ETL_OUTPUT)} AS {transform_sql}")
+            return transform_sql
+
+        def _write_output(file_info, healer):
+            source_count = file_info["row_count"]
+            source_columns = file_info["columns"]
 
             output_count = con.execute(f"SELECT COUNT(*) FROM {_q(_ETL_OUTPUT)}").fetchone()[0]
             output_schema = con.execute(f"DESCRIBE {_q(_ETL_OUTPUT)}").fetchall()
@@ -540,7 +299,6 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
             return {
                 "source_count": source_count,
                 "source_columns": source_columns,
-                "transform_sql": transform_sql,
                 "output_count": output_count,
                 "output_columns": output_columns,
                 "preview_records": preview_records,
@@ -562,14 +320,15 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
                 healer = RunHealer.for_tenant(con, tenant, "service:etl", kind="etl",
                                               pipeline_id=table_name, run_id=run_id)
                 await healer.heal_table(table_name, table_name)
+            join_tables = await engine.load_join_sources(con, pipeline.transforms, tenant, healer)
             await streaming_manager.publish_progress(TOPIC_ETL, run_id, f"Applying {len(pipeline.transforms)} transform(s)", 0.5, workspace_id=workspace_id)
-            result = await asyncio.to_thread(_run_pipeline, file_info, healer)
+            transform_sql = await run_steps(con, lambda: _transform(join_tables))
+            result = await asyncio.to_thread(_write_output, file_info, healer)
         finally:
             con.close()
 
         source_count = result["source_count"]
         source_columns = result["source_columns"]
-        transform_sql = result["transform_sql"]
         output_count = result["output_count"]
         output_columns = result["output_columns"]
         preview_records = result["preview_records"]
@@ -604,9 +363,10 @@ async def etl_execute(pipeline: ETLPipelineRequest, request: Request):
         return {"status": "error", "run_id": run_id, "error": str(e), "transform_sql": "", "preview": []}
     except Exception as e:
         # Sec-2 #16-#19: don't echo raw exception text to client OR
-        # SSE stream — log + send a sanitized message. The full
-        # traceback is in the server log under "etl execute".
-        safe_message = sanitize_error(e, logger=logger, context=f"etl execute pipeline={pipeline.name!r}")
+        # SSE stream. The full traceback is in the server log under "etl execute";
+        # what the caller can act on (their own step, their own column) they are told.
+        safe_message = sanitize_error(
+            e, logger=logger, context=f"etl execute pipeline={pipeline.name!r}", fallback=_client_error(e))
         await streaming_manager.publish_error(TOPIC_ETL, run_id, safe_message, workspace_id=workspace_id)
         return {"status": "error", "run_id": run_id, "error": safe_message, "transform_sql": "", "preview": []}
 
@@ -711,9 +471,11 @@ USER INSTRUCTION: {req.instruction}
 IMPORTANT: Always enclose ALL table and column names in double quotes.
 
 Return ONLY a JSON array of transform step objects. Each step has:
-- "type": one of "filter", "rename", "drop_columns", "add_column", "sort", "aggregate", "deduplicate", "cast_type", "fill_missing", "custom_sql"
+- "type": one of the types below
 - "description": what this step does
-- "config": configuration object specific to the step type
+- "config": the settings listed for that type, under exactly these names
+
+{STEP_TYPES_DOC}
 
 Return ONLY the JSON array, no markdown, no explanation."""
 
@@ -736,8 +498,6 @@ Return ONLY the JSON array, no markdown, no explanation."""
         llm_error = "No LLM provider available"
 
     if not transforms:
-        if llm_error:
-            return {"status": "error", "error": f"LLM failed: {llm_error}", "source_file": req.source_file, "instruction": req.instruction, "transforms": [], "schema": [{"name": r[0], "type": r[1]} for r in schema_rows]}
-        transforms = [{"type": "custom_sql", "description": req.instruction, "config": {"sql": "SELECT * FROM {{input}}"}}]
+        return {"status": "error", "error": f"LLM failed: {llm_error or 'it returned no steps'}", "source_file": req.source_file, "instruction": req.instruction, "transforms": [], "schema": [{"name": r[0], "type": r[1]} for r in schema_rows]}
 
     return {"status": "success", "source_file": req.source_file, "instruction": req.instruction, "transforms": transforms, "schema": [{"name": r[0], "type": r[1]} for r in schema_rows]}
