@@ -53,7 +53,7 @@ class DashboardTileInput(BaseModel):
     saved_query_id: str
     title: Optional[str] = None
     chart_type: Optional[str] = Field(
-        None, description="table | bar | line | pie | kpi"
+        None, description="kpi | line | bar | scatter | table; anything else is drawn as what fits the result"
     )
 
 
@@ -82,7 +82,7 @@ def _tile_to_record(tile: DashboardTileInput, index: int) -> Dict[str, Any]:
         "id": f"tile_{index}_{int(time.time() * 1000)}",
         "saved_query_id": tile.saved_query_id,
         "title": (tile.title or "").strip() or None,
-        "chart_type": tile.chart_type or "table",
+        "chart_type": tile.chart_type or "auto",
     }
 
 

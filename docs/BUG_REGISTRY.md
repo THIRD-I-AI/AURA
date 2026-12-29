@@ -6378,3 +6378,12 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** an on-premises install uses Ollama, which is busy loading a model. One person describes an ETL job in words, and nobody else gets an answer for up to 6 seconds.
 - **Fix:** the four calls run in a thread. `test_code_rules.py` reads every module, so the next such call fails CI, as does a query or a file read in an async function, and a value put between quotes in SQL by hand (BUG-020 and its seven successors). Those two had no known failure left; the places they found are changed all the same.
 - **Found on the way:** `DuckDBAdapter.execute_write` in `aurabackend/shared/database_adapter.py` asked DuckDB for `changes()`, which it does not have. Every successful write was logged as failed and reported as 0 rows. It reads DuckDB's own count now, and its test, which accepted 0, expects 1.
+
+## BUG-734: A dashboard is a page of text tables
+- **Status:** fixed
+- **Found by:** a look at the signed-in screens, 2026-12-29. `frontend/src/workbench/panels/DashboardsPanel.tsx`, `frontend/src/components/RechartsVisualization.tsx`.
+- **Severity:** medium
+- **Root cause:** a tile has a `chart_type`, but the screen drew every tile as a table of its first 20 rows, saved `table` for each new one and had no control to change it. The chat did draw charts, with recharts' defaults: colours from outside the design, pies, every column on one axis whatever its unit, and up to a bar for each row of the result.
+- **Failure scenario:** somebody saves "revenue by month" for their manager, who gets twelve numbers in small print and has to find the trend by reading them.
+- **Fix:** `frontend/src/components/charts/chartData.ts` works out from the columns what a result can be drawn as: figures for a single row, lines over time (one per name where the rows have one), bars per name, a distribution for one column of numbers, points for two. A form that would mislead is not offered: no line through repeated dates, no two units on one axis. A tile shows the form that fits, offers the others that fit, and saves the one picked. The chat draws with the same parts. The six colours are checked against both themes for contrast and for the common kinds of colour blindness.
+- **What stays:** dashboards saved before keep their tables until somebody presses "Draw charts". Bars show the first 12 rows, and more than six lines are left to the table. Tests `chartData.test.ts`, `ChartView.test.tsx`, `DashboardsPanel.manage.test.tsx`, `RechartsVisualization.test.tsx`.

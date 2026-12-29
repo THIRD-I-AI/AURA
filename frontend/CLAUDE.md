@@ -55,7 +55,10 @@ shadcn/ui + Tailwind v4**, never hand-rolled inline `style={{…}}` objects.
 4. **Dark-first, token-driven.** Never use Tailwind's `dark:` variant — theming is
    `[data-theme]`-driven through the tokens (already handled). Don't add raw hex.
 5. **`src/components/ui/` is not the kit**: it holds only `ErrorBoundary` and `Toast`.
-6. **A11y:** clickable elements are real `<button>`/`<a>` (or `role` + `tabIndex` +
+6. **Charts** come from `@/components/charts`: `chartsFor` says what a result may be drawn
+   as, `ChartView` draws it, in the colours `--chart-1` to `--chart-6` in that order (checked
+   for colour blindness against both themes). No pies, no second axis, no chart by hand.
+7. **A11y:** clickable elements are real `<button>`/`<a>` (or `role` + `tabIndex` +
    key handler), inputs have labels/`id`/`name`, views have a `main` landmark.
 
 ## Verify before pushing (from `frontend/`)

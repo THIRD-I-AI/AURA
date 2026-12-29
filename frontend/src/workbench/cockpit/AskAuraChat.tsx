@@ -148,7 +148,7 @@ export function AskAuraChat({ pushFeed, setHistory }: Props) {
               </div>
             )}
             {m.chartSpec && m.chartSpec.type !== 'table' && m.data && m.data.length > 0 && (
-              <RechartsVisualization data={m.data} chartSpec={m.chartSpec} height={260} />
+              <RechartsVisualization data={m.data} chartSpec={m.chartSpec} />
             )}
             {m.columns && m.rows && (
               <div className="border border-[var(--hair)] rounded-none overflow-hidden">
