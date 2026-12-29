@@ -81,6 +81,26 @@ def _blocking_calls(module: ast.Module) -> list[ast.Call]:
     return found
 
 
+# ── A running service is never copied ─────────────────────────────────
+# BUG-733: on Linux a process pool copies the running service, with its locks, files and objects but without its
+# threads. What waits for one of those threads waits until the next restart.
+
+_COPIES = {
+    "agents/dpc_verifier.py": "one expression with a time limit, in a child that leaves the gateway's garbage alone",
+    "uasr/eval/exp8_horizontal_scale.py": "an experiment that somebody starts by hand, not a service",
+}
+
+
+def _copies_the_process(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if _name(node) == "ProcessPoolExecutor":
+        return not any(keyword.arg == "mp_context" for keyword in node.keywords)
+    owner = node.func.value if isinstance(node.func, ast.Attribute) else None
+    return (getattr(owner, "id", ""), _name(node)) in {
+        ("os", "fork"), ("multiprocessing", "Process"), ("multiprocessing", "Pool")}
+
+
 # ── The checks ────────────────────────────────────────────────────────
 
 def test_sql_is_quoted_by_the_shared_quoter():
@@ -96,6 +116,14 @@ def test_no_async_function_waits_for_a_blocking_call():
                for call in _blocking_calls(module)]
     assert not waiting, (
         f"these calls stop every other request until they return; use `await asyncio.to_thread(...)`: {waiting}")
+
+
+def test_no_service_starts_a_copy_of_itself():
+    copies = [f"{name}:{node.lineno}" for name, module in _modules().items() if name not in _COPIES
+              for node in ast.walk(module) if _copies_the_process(node)]
+    assert not copies, (
+        "these places start a copy of the running process, which hangs on what its threads held; start a new one with "
+        f"multiprocessing.get_context('spawn') (as counterfactual_service/audit_worker.py does): {copies}")
 
 
 @pytest.mark.parametrize("code, found", [
@@ -121,3 +149,16 @@ def test_the_quoting_check_sees_the_mistake(code, found):
 ])
 def test_the_async_check_sees_the_mistake(body, found):
     assert len(_blocking_calls(ast.parse(f"async def f():\n    {body}\n"))) == found
+
+
+@pytest.mark.parametrize("code, found", [
+    ("ProcessPoolExecutor(max_workers=2)", True),
+    ("concurrent.futures.ProcessPoolExecutor()", True),
+    ("pid = os.fork()", True),
+    ("multiprocessing.Process(target=f).start()", True),
+    ("ProcessPoolExecutor(mp_context=multiprocessing.get_context('spawn'))", False),
+    ("multiprocessing.get_context('spawn').Process(target=f)", False),
+    ("psutil.Process().memory_info()", False),
+])
+def test_the_copy_check_sees_the_mistake(code, found):
+    assert any(_copies_the_process(node) for node in ast.walk(ast.parse(code))) is found

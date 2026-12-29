@@ -549,6 +549,7 @@ def test_service_endpoint_roundtrip(monkeypatch, tmp_path):
             f"Bearer {create_access_token({'sub': 'eng-tester', 'org_id': 'org-eng'})}"}
 
     install_mock(monkeypatch, UnifiedMockLLM(default_response='{"challenges": []}'))
+    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
     monkeypatch.setenv("AURA_AUDIT_DIR", str(tmp_path))
     register_dataset("synthetic_svc", synthetic_dataset(n=300))
 
@@ -584,6 +585,7 @@ def test_gateway_proxies_counterfactual(monkeypatch, tmp_path):
     from shared.auth import create_access_token
 
     install_mock(monkeypatch, UnifiedMockLLM(default_response='{"challenges": []}'))
+    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
     monkeypatch.setenv("AURA_AUDIT_DIR", str(tmp_path))
     register_dataset("synthetic_gw", synthetic_dataset(n=300))
     auth = {"Authorization":

@@ -81,6 +81,7 @@ async def test_bulk_replay_returns_ndjson_with_mixed_statuses(monkeypatch, tmp_p
     monkeypatch.setenv("AURA_ARTIFACT_DIR", str(tmp_path / "art"))
     monkeypatch.setenv("AURA_CRITIC_CACHE_DIR", str(tmp_path / "cc"))
     monkeypatch.setenv("AURA_SIGNING_PRIVATE_KEY_HEX", bytes(range(32)).hex())
+    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
     register_dataset("bulk_a", synthetic_dataset(n=300))
 
     payload = {
