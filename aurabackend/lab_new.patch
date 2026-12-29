@@ -1,0 +1,322 @@
+diff --git a/aurabackend/agents/dpc_verifier.py b/aurabackend/agents/dpc_verifier.py
+index d87e0306..905de045 100644
+--- a/aurabackend/agents/dpc_verifier.py
++++ b/aurabackend/agents/dpc_verifier.py
+@@ -8,6 +8,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import datetime
++import gc
+ import math
+ import os
+ import sys
+@@ -401,6 +402,7 @@ _CAN_FORK = hasattr(os, "fork") and sys.platform.startswith("linux")
+ _CHILD_EXTRA_BYTES = 256 * 1024 * 1024
+ # A value cross-check returns a scalar or a small table; anything larger is refused.
+ _MAX_RESULT_BYTES = 32 * 1024 * 1024
++_FORKING = threading.Lock()
+ 
+ 
+ def _vm_size_bytes() -> int:
+@@ -416,7 +418,18 @@ def _run_in_capped_child(fn, timeout_s: float):
+ 
+     read_fd, write_fd = os.pipe()
+     cap = _vm_size_bytes() + _CHILD_EXTRA_BYTES
+-    pid = os.fork()
++    # BUG-733: the child has the gateway's objects, but none of its threads. When the garbage collector
++    # found a DuckDB connection there that the gateway had dropped, closing it waited for the connection's
++    # threads until the time was up. So the child never collects what the gateway left. The collector is
++    # off during the fork because other libraries' fork hooks run in the child before the next line does.
++    with _FORKING:
++        gc.disable()
++        try:
++            pid = os.fork()
++            if pid == 0:
++                gc.freeze()
++        finally:
++            gc.enable()
+     if pid == 0:  # child: compute, send one pickled reply, exit without cleanup
+         status = 0
+         try:
+diff --git a/aurabackend/counterfactual_service/audit_worker.py b/aurabackend/counterfactual_service/audit_worker.py
+index a7de0e16..f6c404ff 100644
+--- a/aurabackend/counterfactual_service/audit_worker.py
++++ b/aurabackend/counterfactual_service/audit_worker.py
+@@ -6,6 +6,7 @@ and is ALSO directly callable in tests without the pool."""
+ from __future__ import annotations
+ 
+ import asyncio
++import multiprocessing
+ import os
+ from concurrent.futures import ProcessPoolExecutor
+ from typing import Any, Dict, Optional
+@@ -13,12 +14,26 @@ from typing import Any, Dict, Optional
+ _POOL: Optional[ProcessPoolExecutor] = None
+ 
+ 
++def _leave_the_log_file_to_the_gateway() -> None:
++    """Two processes that rotate one file lose each other's lines (BUG-594). This runs before the new
++    process imports ``shared``, which opens the file; empty, because a .env file may name it too."""
++    os.environ["LOG_FILE"] = ""
++
++
+ def get_audit_pool() -> Optional[ProcessPoolExecutor]:
+     """Lazily create the process pool. Tests monkeypatch this to return None so
+-    the endpoint falls back to the default thread executor (no spawn flakiness)."""
++    the endpoint falls back to the default thread executor (no spawn flakiness).
++
++    BUG-733: each process starts from nothing. A copy of the running gateway (Linux's default) has its
++    locks as they were at that moment, its open connections and its objects, but none of its threads.
++    Whatever waited for one of those threads waited until the next restart, and so did every later audit."""
+     global _POOL
+     if _POOL is None:
+-        _POOL = ProcessPoolExecutor(max_workers=int(os.getenv("AUDIT_POOL_WORKERS", "2")))
++        _POOL = ProcessPoolExecutor(
++            max_workers=int(os.getenv("AUDIT_POOL_WORKERS", "2")),
++            mp_context=multiprocessing.get_context("spawn"),
++            initializer=_leave_the_log_file_to_the_gateway,
++        )
+     return _POOL
+ 
+ 
+@@ -53,6 +68,18 @@ def run_demo_subprocess(scenario_id: str) -> Dict[str, Any]:
+     return artifact.model_dump(mode="json")
+ 
+ 
++def run_query_subprocess(payload: Dict[str, Any]) -> Dict[str, Any]:
++    """A query that somebody wrote themselves, on data that the caller has already read."""
++    from .engine import run_job
++    from .renderers import render
++
++    query = payload["query"]
++    artifact = asyncio.run(run_job(query, df=payload["df"], critic_timeout=_critic_timeout(),
++                                   tenant=payload["tenant"]))
++    artifact.rendered = render(artifact, query.audience)
++    return artifact.model_dump(mode="json")
++
++
+ def _critic_timeout() -> float:
+     """Bound the LLM adversarial critic so a numeric audit never blocks on a
+     slow/rate-limited provider (the COMPAS run hung here). Deterministic
+diff --git a/aurabackend/counterfactual_service/engine.py b/aurabackend/counterfactual_service/engine.py
+index e951d9ad..d1cd0148 100644
+--- a/aurabackend/counterfactual_service/engine.py
++++ b/aurabackend/counterfactual_service/engine.py
+@@ -18,6 +18,7 @@ import asyncio
+ import concurrent.futures
+ import functools
+ import hashlib
++import importlib.util
+ import logging
+ import math
+ import os
+@@ -54,14 +55,12 @@ from .sensitivity import compute_sensitivity_report, hidden_confounder_bias
+ logger = logging.getLogger("aura.counterfactual.engine")
+ 
+ 
+-# ── Optional dep ──────────────────────────────────────────────────────
++# ── Optional deps ─────────────────────────────────────────────────────
++#
++# BUG-733: only looked for here, and imported where they are used. The gateway imports this module
++# but computes nothing with it, and the two doubled its memory and tripled the time of its start.
+ 
+-try:
+-    from dowhy import CausalModel  # type: ignore
+-    _DOWHY_AVAILABLE = True
+-except ImportError:  # pragma: no cover
+-    CausalModel = None  # type: ignore[assignment]
+-    _DOWHY_AVAILABLE = False
++_DOWHY_AVAILABLE = importlib.util.find_spec("dowhy") is not None
+ 
+ 
+ def dowhy_available() -> bool:
+@@ -74,19 +73,21 @@ def dowhy_available() -> bool:
+ # model is correctly specified, the ATE estimate is consistent. Cross-
+ # fitted nuisance models keep the asymptotic guarantees while shrinking
+ # the finite-sample bias the linear-regression stub had on small n.
+-try:
+-    from econml.dr import ForestDRLearner, LinearDRLearner  # type: ignore
+-    _ECONML_AVAILABLE = True
+-except ImportError:  # pragma: no cover
+-    LinearDRLearner = None  # type: ignore[assignment]
+-    ForestDRLearner = None  # type: ignore[assignment]
+-    _ECONML_AVAILABLE = False
++_ECONML_AVAILABLE = importlib.util.find_spec("econml") is not None
+ 
+ 
+ def econml_available() -> bool:
+     return _ECONML_AVAILABLE
+ 
+ 
++def _load_libraries() -> None:
++    """Importing them takes seconds, which must not come out of the first method's time limit."""
++    if _DOWHY_AVAILABLE:
++        import dowhy  # noqa: F401
++    if _ECONML_AVAILABLE:
++        import econml.dr  # noqa: F401
++
++
+ # ── Confidence scoring (deterministic, no LLM) ────────────────────────
+ 
+ def _ci_pair_overlap(a: CounterfactualEstimate, b: CounterfactualEstimate) -> bool:
+@@ -409,6 +410,7 @@ def _run_one_econml_dr_learner(
+         # linear DGPs but are unstable on the eval-gate's n=1000 with
+         # only one or two control columns.
+         import numpy as np
++        from econml.dr import LinearDRLearner
+         from sklearn.linear_model import LinearRegression, LogisticRegression
+ 
+         _seed_numpy(seed)
+@@ -611,6 +613,7 @@ def _run_one_econml_forest_dr_learner(
+     t0 = time.perf_counter()
+     try:
+         import numpy as np
++        from econml.dr import ForestDRLearner
+         from sklearn.calibration import CalibratedClassifierCV
+         from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+ 
+@@ -887,6 +890,8 @@ def _build_causal_model(
+ ) -> Any:
+     if not _DOWHY_AVAILABLE:
+         raise RuntimeError("dowhy is not installed in this environment")
++    from dowhy import CausalModel
++
+     edges = dag.get("edges", [])
+     edge_lines = "\n".join(f'  "{src}" -> "{dst}";' for src, dst in edges)
+     graph = f'digraph {{\n{edge_lines}\n}}'
+@@ -1237,6 +1242,7 @@ async def run_estimators(
+         timeout_s = _default_estimator_timeout_s()
+     chosen: List[EstimatorMethod] = methods or list(_DOWHY_ESTIMATOR_METHODS.keys())
+     loop = asyncio.get_event_loop()
++    await loop.run_in_executor(_ENGINE_EXECUTOR, _load_libraries)
+ 
+     async def _one(m: EstimatorMethod) -> CounterfactualEstimate:
+         seed = _seed_for(request_hash, m)
+diff --git a/aurabackend/counterfactual_service/main.py b/aurabackend/counterfactual_service/main.py
+index f5f19bbe..97cdab98 100644
+--- a/aurabackend/counterfactual_service/main.py
++++ b/aurabackend/counterfactual_service/main.py
+@@ -55,10 +55,15 @@ from shared.exceptions import ForbiddenError
+ from shared.service_factory import create_service
+ 
+ from . import cryptography, pdf_renderer, persistence, signing
+-from .audit_worker import discard_audit_pool, get_audit_pool, run_audit_subprocess, run_demo_subprocess
++from .audit_worker import (
++    discard_audit_pool,
++    get_audit_pool,
++    run_audit_subprocess,
++    run_demo_subprocess,
++    run_query_subprocess,
++)
+ from .demo_scenarios import get_scenario, list_scenarios
+ from .engine import dowhy_available, econml_available, run_job
+-from .renderers import render
+ from .schemas import CounterfactualQuery
+ 
+ logger = logging.getLogger("aura.counterfactual.main")
+@@ -248,13 +253,10 @@ async def _resolve_dataset(source_id: str, tenant: Optional[str] = None) -> pd.D
+ async def _run_async(job_id: str, query: CounterfactualQuery) -> None:
+     _jobs[job_id]["state"] = "running"
+     try:
+-        df = await _resolve_dataset(query.dataset.source_id, _jobs[job_id].get("tenant"))
+-        artifact = await run_job(query, df=df, tenant=_jobs[job_id].get("tenant"))
+-        artifact.rendered = render(artifact, query.audience)
+-        _jobs[job_id].update(
+-            state="succeeded",
+-            artifact=artifact.model_dump(mode="json"),
+-        )
++        tenant = _jobs[job_id].get("tenant")
++        df = await _resolve_dataset(query.dataset.source_id, tenant)
++        artifact = await _in_audit_process(run_query_subprocess, {"query": query, "df": df, "tenant": tenant})
++        _jobs[job_id].update(state="succeeded", artifact=artifact)
+     except HTTPException as exc:
+         # exc.detail here is always an author-curated string raised inside this
+         # module (see _resolve_dataset) — never raw upstream exception text —
+@@ -338,9 +340,9 @@ def _evict_finished_jobs() -> None:
+         del _jobs[job_id]
+ 
+ 
+-# BUG-550: /jobs and /demo?fresh=true each started a live in-process audit with no
+-# limit. The engine serialises the compute behind one lock, so jobs past a handful
+-# only queue -- holding threads and memory while they wait. Refuse them instead.
++# BUG-550: /jobs and /demo?fresh=true each started a live audit with no limit. The
++# audit processes take them one after the other, so jobs past a handful only queue --
++# holding memory while they wait. Refuse them instead.
+ MAX_LIVE_AUDIT_JOBS = 4
+ 
+ 
+diff --git a/aurabackend/tests/test_counterfactual_engine.py b/aurabackend/tests/test_counterfactual_engine.py
+index fa7195ac..17fce165 100644
+--- a/aurabackend/tests/test_counterfactual_engine.py
++++ b/aurabackend/tests/test_counterfactual_engine.py
+@@ -549,6 +549,7 @@ def test_service_endpoint_roundtrip(monkeypatch, tmp_path):
+             f"Bearer {create_access_token({'sub': 'eng-tester', 'org_id': 'org-eng'})}"}
+ 
+     install_mock(monkeypatch, UnifiedMockLLM(default_response='{"challenges": []}'))
++    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
+     monkeypatch.setenv("AURA_AUDIT_DIR", str(tmp_path))
+     register_dataset("synthetic_svc", synthetic_dataset(n=300))
+ 
+@@ -584,6 +585,7 @@ def test_gateway_proxies_counterfactual(monkeypatch, tmp_path):
+     from shared.auth import create_access_token
+ 
+     install_mock(monkeypatch, UnifiedMockLLM(default_response='{"challenges": []}'))
++    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
+     monkeypatch.setenv("AURA_AUDIT_DIR", str(tmp_path))
+     register_dataset("synthetic_gw", synthetic_dataset(n=300))
+     auth = {"Authorization":
+diff --git a/aurabackend/tests/test_counterfactual_sprint13.py b/aurabackend/tests/test_counterfactual_sprint13.py
+index 7b01aa7b..aec28c41 100644
+--- a/aurabackend/tests/test_counterfactual_sprint13.py
++++ b/aurabackend/tests/test_counterfactual_sprint13.py
+@@ -81,6 +81,7 @@ async def test_bulk_replay_returns_ndjson_with_mixed_statuses(monkeypatch, tmp_p
+     monkeypatch.setenv("AURA_ARTIFACT_DIR", str(tmp_path / "art"))
+     monkeypatch.setenv("AURA_CRITIC_CACHE_DIR", str(tmp_path / "cc"))
+     monkeypatch.setenv("AURA_SIGNING_PRIVATE_KEY_HEX", bytes(range(32)).hex())
++    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
+     register_dataset("bulk_a", synthetic_dataset(n=300))
+ 
+     payload = {
+diff --git a/aurabackend/tests/test_counterfactual_sprint9.py b/aurabackend/tests/test_counterfactual_sprint9.py
+index 2d6ae52e..213f70a5 100644
+--- a/aurabackend/tests/test_counterfactual_sprint9.py
++++ b/aurabackend/tests/test_counterfactual_sprint9.py
+@@ -449,6 +449,7 @@ async def test_replay_endpoint_returns_artifact(monkeypatch, tmp_path):
+     monkeypatch.setenv("AURA_CRITIC_CACHE_DIR", str(tmp_path / "cc"))
+     seed = bytes(range(32)).hex()
+     monkeypatch.setenv("AURA_SIGNING_PRIVATE_KEY_HEX", seed)
++    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
+     register_dataset("replay_svc", synthetic_dataset(n=300))
+ 
+     payload = {
+diff --git a/aurabackend/tests/test_no_process_pool_fanout.py b/aurabackend/tests/test_no_process_pool_fanout.py
+index f3762b2e..96ffb254 100644
+--- a/aurabackend/tests/test_no_process_pool_fanout.py
++++ b/aurabackend/tests/test_no_process_pool_fanout.py
+@@ -6,7 +6,6 @@ worker, and parallelised the BLB inference the docstring promises is
+ single-threaded for byte-identical replays."""
+ import pytest
+ 
+-from counterfactual_service import engine
+ from counterfactual_service.engine import dowhy_available, econml_available, run_estimators
+ from counterfactual_service.schemas import InterventionSpec, OutcomeSpec
+ from tests._synthetic_data import synthetic_dag_full, synthetic_dataset
+@@ -27,14 +26,16 @@ def _args():
+ 
+ @pytest.mark.asyncio
+ async def test_forest_dr_learner_is_constructed_with_n_jobs_1(monkeypatch):
+-    real = engine.ForestDRLearner
++    import econml.dr
++
++    real = econml.dr.ForestDRLearner
+     seen = {}
+ 
+     def spy(*a, **k):
+         seen.update(k)
+         return real(*a, **k)
+ 
+-    monkeypatch.setattr(engine, "ForestDRLearner", spy)
++    monkeypatch.setattr(econml.dr, "ForestDRLearner", spy)
+     [est] = await run_estimators(*_args(), methods=["forest_dr"])
+     assert est.error is None, est.error
+     assert seen.get("n_jobs") == 1

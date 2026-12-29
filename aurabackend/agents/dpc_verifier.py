@@ -408,22 +408,6 @@ def _vm_size_bytes() -> int:
         return int(fh.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
 
 
-def _lab_dump(pid: int, dump: Any) -> None:
-    """Lab only (BUG-733): where is a child that has not answered for a while?"""
-    import signal
-    import subprocess
-    spy = subprocess.run(["sudo", "-n", os.path.join(sys.prefix, "bin", "py-spy"), "dump", "--native", "--pid", str(pid)],
-                         capture_output=True, text=True, timeout=30)
-    os.kill(pid, signal.SIGUSR1)
-    time.sleep(0.3)
-    dump.flush()
-    dump.seek(0)
-    with open("/tmp/lab_dumps.txt", "a") as out:
-        out.write(f"\n######## child {pid} of {os.getpid()} ({os.environ.get('PYTEST_CURRENT_TEST')}) did not answer\n"
-                  f"==== the parent just before the fork, then the child after SIGUSR1:\n{dump.read()}\n"
-                  f"==== py-spy:\n{spy.stdout}\n{spy.stderr}\n")
-
-
 def _run_in_capped_child(fn, timeout_s: float):
     import pickle
     import resource
@@ -432,11 +416,6 @@ def _run_in_capped_child(fn, timeout_s: float):
 
     read_fd, write_fd = os.pipe()
     cap = _vm_size_bytes() + _CHILD_EXTRA_BYTES
-    import faulthandler
-    import tempfile
-    dump = tempfile.TemporaryFile("w+")
-    faulthandler.dump_traceback(file=dump, all_threads=True)
-    faulthandler.register(signal.SIGUSR1, file=dump, all_threads=True, chain=False)
     pid = os.fork()
     if pid == 0:  # child: compute, send one pickled reply, exit without cleanup
         status = 0
@@ -467,9 +446,6 @@ def _run_in_capped_child(fn, timeout_s: float):
     try:
         while True:
             remaining = deadline - time.monotonic()
-            if remaining > 3 and not select.select([read_fd], [], [], remaining - 3)[0]:
-                _lab_dump(pid, dump)
-                remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
                 os.kill(pid, signal.SIGKILL)
                 raise TimeoutError(f"pandas eval exceeded {timeout_s:g}s")
