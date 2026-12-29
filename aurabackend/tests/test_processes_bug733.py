@@ -65,6 +65,7 @@ def test_a_process_forked_while_a_request_is_logged_does_not_stop_the_log(tmp_pa
                 os._exit(0)
         sync(fd)
 
+    monkeypatch.setattr(audit_log, "AUDIT_ENABLED", True)
     monkeypatch.setattr(audit_log.os, "fsync", sync_and_fork)
     writer = audit_log._AuditWriter(tmp_path, "gateway")
     try:

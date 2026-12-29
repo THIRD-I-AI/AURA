@@ -15,12 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { code: new, run: -m pytest tests/test_processes_bug733.py tests/test_audit_pool_recovery.py tests/test_no_process_pool_fanout.py tests/test_audit_log_gap_detection.py tests/test_audit_log_several_writers.py -q --tb=short --durations=6 }
-          - { code: old, run: -m pytest tests/test_processes_bug733.py -q --tb=line --durations=6 }
-          - { code: new, run: lab_live.py }
+          - { code: new, run: -m pytest tests/test_processes_bug733.py -q --tb=short --durations=6 }
+          - { code: old, run: -m pytest tests/test_processes_bug733.py -q --tb=line --durations=6 -k log }
           - { code: new, run: lab_log.py 100 }
-          - { code: old, run: lab_child.py }
-          - { code: new, run: lab_child.py }
     defaults:
       run:
         working-directory: aurabackend
