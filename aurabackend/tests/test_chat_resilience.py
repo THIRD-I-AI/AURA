@@ -16,6 +16,7 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -69,15 +70,15 @@ V1 = "/api/v1"
 def test_chat_concurrent_requests_no_corruption(happy_client):
     """10 parallel /chat calls all succeed and return distinct job IDs."""
 
-    async def fire(i: int):
-        return await asyncio.to_thread(
-            happy_client.post,
-            f"{V1}/chat",
-            json={"message": f"revenue by product #{i}", "session_id": f"concurrent-{i}"},
-        )
-
     async def runner():
-        return await asyncio.gather(*(fire(i) for i in range(10)))
+        # On one event loop, as in the gateway. TestClient gives each request a loop of its own, and when two of
+        # them open a new database engine at once, one waits forever for a lock that the other holds (BUG-743).
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=happy_client.app), base_url="http://test",
+        ) as client:
+            return await asyncio.gather(*(client.post(
+                f"{V1}/chat", json={"message": f"revenue by product #{i}", "session_id": f"concurrent-{i}"},
+            ) for i in range(10)))
 
     responses = asyncio.run(runner())
 

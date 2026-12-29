@@ -119,9 +119,9 @@ class InProcessService(httpx.BaseTransport):
         from uasr import service
         from uasr.db import init_uasr_db
 
-        logging.getLogger().setLevel(logging.CRITICAL)
-        for handler in logging.getLogger().handlers:
-            handler.setLevel(logging.CRITICAL)
+        self._saved_levels = [(log, log.level) for log in (logging.getLogger(), *logging.getLogger().handlers)]
+        for log, _ in self._saved_levels:
+            log.setLevel(logging.CRITICAL)
         self._loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop.run_forever, daemon=True).start()
         self._asgi = httpx.ASGITransport(app=service.app)
@@ -156,6 +156,8 @@ class InProcessService(httpx.BaseTransport):
         self._run(dispose())
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._tmp.cleanup()
+        for log, level in self._saved_levels:
+            log.setLevel(level)
         for key, value in self._saved_env.items():
             if value is None:
                 os.environ.pop(key, None)
