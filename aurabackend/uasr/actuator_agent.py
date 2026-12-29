@@ -570,7 +570,8 @@ _INT_TYPES = {"int", "integer", "int8", "int16", "int32", "int64", "bigint", "sm
 _FLOAT_TYPES = {"float", "double", "float32", "float64", "real", "double precision"}
 _BOOL_TYPES = {"bool", "boolean"}
 _STR_TYPES = {"str", "string", "text", "varchar", "char", "object"}
-_INT_LITERAL = re.compile(r"[+-]?\d+")
+# As many digits as a float can hold, because the checks compare the numbers as floats (BUG-731).
+_INT_LITERAL = re.compile(r"[+-]?\d{1,308}")
 _DECIMAL_LITERAL = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
