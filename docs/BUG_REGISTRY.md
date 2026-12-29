@@ -6517,3 +6517,22 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** as for BUG-724, with two more counts: whole numbers that no float can hold, and codes shorter than every code of the baseline. The reason reads "300 of 300 values are whole numbers that a float holds exactly, in the baseline 1 of 300: their last digits may be rounded" or "28 of 300 different codes have fewer than 5 digits (e.g. '1604'), in the baseline 0 of 300".
 - **Limits:** as for BUG-724. Text codes prove it only with many different values in the baseline and enough short ones in the load: 300 ZIP codes do, 40 don't.
 - **Tests:** as for BUG-724.
+
+## BUG-727: The Healing Queue asks about a guess where UASR has a proposal
+- **Status:** fixed
+- **Found by:** a look at what the screens show for a held load, once PR #842's approvals were live, 2026-12-24. `aurabackend/uasr/service.py` (`_prove_or_propose`), `frontend/src/services/api.ts`.
+- **Severity:** high (an approval there changes every later load, unchecked)
+- **Root cause:** for a load whose change of unit no batch can prove, UASR filed the proposal and then ran the template loop for the same column too. Only the loop's guess was listed under `/uasr/recovery/pending`, and that list was all that the Healing Queue, the cockpit and the terminal read.
+- **Failure scenario:** dollars arrive as whole cents. The queue asks about "Divides 'amount' by 100. The factor is a guess from the average of one batch". Approved there, it runs on every later load without the proof, also on one in another currency. It has no end and no record in the ledger, and the queue asked again after the proposal had been rejected or its approval ended. The live site drops a guess after 30 minutes; then the queue was empty, and the proposal still waited.
+- **Fix:** no guess is made for a column whose repair is proposed. If the same load has another fault that nothing explains, the guess is about that column alone. The three screens list the proposals first, with what they do and what the person vouches for, and send the decision to the proposal.
+- **Limits:** a guess filed before this change stays in the queue until somebody decides on it or it is dropped. In the answer of `/uasr/heal` such a load has the status `detected` instead of `pending_approval`; `proposed_repairs` names the proposal as before.
+- **Tests:** `test_the_queue_holds_no_guess_beside_a_proposal` and `test_the_queue_still_asks_about_what_no_proposal_covers` in `aurabackend/tests/test_uasr_repair_proposals.py`; `frontend/src/services/__tests__/healingService.test.ts`.
+
+## BUG-728: No screen can end an approval, and a run does not say what AURA changed
+- **Status:** fixed
+- **Found by:** the same look, 2026-12-24. `frontend/src/pages/PipelinesPanel.tsx`, `frontend/src/workbench/`.
+- **Severity:** medium
+- **Root cause:** PR #842 gave the result of a run an Approve button and left the rest to the API and the command line.
+- **Failure scenario:** a feed changes its currency while an approval holds. No screen lists the approval, and none can end it. A run whose data AURA changed says only that it succeeded; one with an alert shows the number of alerts, not what they say; one held because somebody rejected the repair does not say so. The cockpit called the queue empty before it had read it, and when it could not.
+- **Fix:** the Healing Queue lists the decided proposals, each with "End approval" or "Approve". The result of a run says what AURA did to the data, on whose approval and until when, with the same button; it shows the text of each alert, and whose decision keeps rows held. Ending takes two clicks, like every decision. The cockpit says that it is loading, or that the queue could not be read.
+- **Tests:** `HealingQueuePanel.test.tsx`, `HealingQueueApprovals.test.tsx`, `PipelinesPanel.test.tsx`, `Workbench.test.tsx`. Tried in a browser against a real gateway and UASR: a load held, approved in the queue, the next one repaired, the approval ended, the next one held again.

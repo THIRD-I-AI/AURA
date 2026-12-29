@@ -24,7 +24,7 @@ const PENDING: Heal = {
 // users for a safety-critical HITL approval gate on autonomous deploys.
 describe('HealingQueueApprovals', () => {
   it('renders Approve/Reject as real, keyboard-reachable buttons', () => {
-    render(<HealingQueueApprovals healing={[PENDING]} pendingCount={1} decideHeal={vi.fn()} />);
+    render(<HealingQueueApprovals state="ok" healing={[PENDING]} pendingCount={1} decideHeal={vi.fn()} />);
 
     const approve = screen.getByRole('button', { name: 'Approve' });
     const reject = screen.getByRole('button', { name: /reject/i });
@@ -40,29 +40,29 @@ describe('HealingQueueApprovals', () => {
   // must not commit it.
   it('Approve only arms the decision; Confirm approve commits it', () => {
     const decideHeal = vi.fn();
-    render(<HealingQueueApprovals healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
+    render(<HealingQueueApprovals state="ok" healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
     expect(decideHeal).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /confirm approve/i }));
-    expect(decideHeal).toHaveBeenCalledExactlyOnceWith('h1', true);
+    expect(decideHeal).toHaveBeenCalledExactlyOnceWith(PENDING, true);
   });
 
   it('Reject only arms the decision; Confirm reject commits it', () => {
     const decideHeal = vi.fn();
-    render(<HealingQueueApprovals healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
+    render(<HealingQueueApprovals state="ok" healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
 
     fireEvent.click(screen.getByRole('button', { name: /^reject$/i }));
     expect(decideHeal).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: /confirm reject/i }));
-    expect(decideHeal).toHaveBeenCalledExactlyOnceWith('h1', false);
+    expect(decideHeal).toHaveBeenCalledExactlyOnceWith(PENDING, false);
   });
 
   it('Cancel backs out without deciding and restores the original buttons', () => {
     const decideHeal = vi.fn();
-    render(<HealingQueueApprovals healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
+    render(<HealingQueueApprovals state="ok" healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
     fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
@@ -73,7 +73,7 @@ describe('HealingQueueApprovals', () => {
 
   // BUG-643: a decision is a database row with a name and a time. Nothing signs it.
   it('claims no signature, before or while deciding', () => {
-    const { container } = render(<HealingQueueApprovals healing={[PENDING]} pendingCount={1} decideHeal={vi.fn()} />);
+    const { container } = render(<HealingQueueApprovals state="ok" healing={[PENDING]} pendingCount={1} decideHeal={vi.fn()} />);
     expect(container).toHaveTextContent('Each decision is saved with your name and the time.');
     expect(container).not.toHaveTextContent(/\bsign|WORM/i);
 
@@ -85,16 +85,31 @@ describe('HealingQueueApprovals', () => {
   // BUG-644: the card named the fault, never what approving would do to the data.
   it('says what the repair does, and offers only to dismiss one that changes nothing', () => {
     const decideHeal = vi.fn();
-    const { rerender } = render(<HealingQueueApprovals healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
+    const { rerender } = render(<HealingQueueApprovals state="ok" healing={[PENDING]} pendingCount={1} decideHeal={decideHeal} />);
     expect(screen.getByText("Turns 'qty' into a whole number.")).toBeInTheDocument();
     expect(screen.getByText('def transform(rows): ...')).toBeInTheDocument();
 
     const nothing = { ...PENDING, repair: { ...PENDING.repair, effect: 'Changes nothing: AURA has no repair.', changes_data: false } };
-    rerender(<HealingQueueApprovals healing={[nothing]} pendingCount={1} decideHeal={decideHeal} />);
+    rerender(<HealingQueueApprovals state="ok" healing={[nothing]} pendingCount={1} decideHeal={decideHeal} />);
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     expect(screen.queryByText('passed its test run')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     fireEvent.click(screen.getByRole('button', { name: 'Confirm dismiss' }));
-    expect(decideHeal).toHaveBeenCalledExactlyOnceWith('h1', false);
+    expect(decideHeal).toHaveBeenCalledExactlyOnceWith(nothing, false);
+  });
+
+  // BUG-728: it said "nothing waiting" before the queue was read, and when it could not be read.
+  it('calls the queue empty only once it was read', () => {
+    const { container, rerender } = render(<HealingQueueApprovals state="loading" healing={[]} pendingCount={0} decideHeal={vi.fn()} />);
+    expect(container).toHaveTextContent('Loading…');
+    expect(container).not.toHaveTextContent(/nothing/i);
+
+    rerender(<HealingQueueApprovals state="error" healing={[]} pendingCount={0} decideHeal={vi.fn()} />);
+    expect(container).toHaveTextContent('The queue could not be read.');
+    expect(container).not.toHaveTextContent(/nothing/i);
+
+    rerender(<HealingQueueApprovals state="ok" healing={[]} pendingCount={0} decideHeal={vi.fn()} />);
+    expect(container).toHaveTextContent('nothing waiting');
+    expect(container).toHaveTextContent('Nothing to decide.');
   });
 });

@@ -1,10 +1,7 @@
 /* What a waiting repair does to the data, and its code: what a person has to know
    before deciding (BUG-644). Takes its colour and size from where it stands. */
 import type { PendingRecovery } from '../services/api';
-
-/* The server's times are UTC but do not say so. */
-const localTime = (at: string) =>
-  new Date(/Z|[+-]\d\d:\d\d$/.test(at) ? at : `${at}Z`).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+import { localTime } from './healing';
 
 type Props = Pick<PendingRecovery, 'effect' | 'shim_code' | 'changes_data' | 'created_at'>;
 
