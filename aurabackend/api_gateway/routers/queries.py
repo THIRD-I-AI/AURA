@@ -27,7 +27,6 @@ from api_gateway.routers.workspaces import (
     _request_tenant,
     current_workspace_id,
     tenant_from_workspace_id,
-    tenant_upload_dir,
 )
 from connectors import ConnectorConfig, SourceType
 from connectors.connect_failure import CONNECT_TIMEOUT_S, why_connect_failed
@@ -438,34 +437,15 @@ async def execute_for_chat(req: _ChatExecuteRequest, request: Request):
 
     # No connection: execute against uploaded files via DuckDB
     try:
-        import pathlib
-
         from shared.data_utils import build_schema_context_cached
         from shared.duckdb_factory import lock_down_connection, new_connection
 
-        # upload_dirs kept for compute_schema_fingerprint / refresh_schema_context
-        # (dir-path based, graceful no-op in s3 mode when dir is empty).
-        upload_dirs = [pathlib.Path(tenant_upload_dir(request))]
         tenant = _request_tenant(request)
 
         con = new_connection()
-        # Sprint P-2b: load files into DuckDB without LLM inference so
-        # we never block a query on a potentially slow LLM call. The
-        # enriched context (with use_llm=True) is built in a background
-        # task after upload and persisted in gateway_schema_context; if
-        # no cached context exists yet we kick off a rebuild here.
+        # Without the AI's column names, so that a query never waits for them.
         await build_schema_context_cached(con, tenant, use_llm=False)
         lock_down_connection(con)  # BUG-196: caller-supplied SQL runs next
-        from api_gateway import persistence as _gw_persistence
-        _fp = _gw_persistence.compute_schema_fingerprint(
-            [str(d) for d in upload_dirs]
-        )
-        if _fp and not await _gw_persistence.get_schema_context(_fp):
-            from shared.tasks import fire_and_forget
-            fire_and_forget(
-                _gw_persistence.refresh_schema_context([str(d) for d in upload_dirs]),
-                name="schema-ctx-refresh",
-            )
 
         def _run_sql() -> tuple:
             return _fetch_capped(con.execute(sql))

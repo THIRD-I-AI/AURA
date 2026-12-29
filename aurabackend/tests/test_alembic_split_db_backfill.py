@@ -17,16 +17,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 AURABACKEND_DIR = Path(__file__).resolve().parent.parent
-VENV_PYTHON = AURABACKEND_DIR.parent / ".venv" / "Scripts" / "python.exe"
-PYTHON = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
 
 
 def _run_alembic_upgrade(env: dict) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [PYTHON, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=str(AURABACKEND_DIR),
         env=env,
         capture_output=True,
@@ -60,7 +56,6 @@ def _tables(db_path: Path) -> set:
         conn.close()
 
 
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="repo-root venv not present")
 def test_split_database_backfill_reaches_gateway_and_ledger_dbs(tmp_path):
     metadata_db = tmp_path / "metadata.db"
     gateway_db = tmp_path / "gateway.db"
@@ -108,7 +103,7 @@ def test_split_database_backfill_reaches_gateway_and_ledger_dbs(tmp_path):
     gateway_tables = _tables(gateway_db)
     for expected in (
         "gateway_saved_queries", "gateway_dashboards", "gateway_connections",
-        "gateway_chat_messages", "gateway_pipelines", "gateway_schema_context",
+        "gateway_chat_messages", "gateway_pipelines",
         "gateway_lineage_edges", "gateway_share_tokens", "gateway_file_metadata",
     ):
         assert expected in gateway_tables, f"{expected} missing from backfilled gateway.db"
@@ -143,7 +138,29 @@ def test_split_database_backfill_reaches_gateway_and_ledger_dbs(tmp_path):
     assert _alembic_version(ledger_db) == head
 
 
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="repo-root venv not present")
+def test_a_table_without_a_model_is_dropped_from_the_gateways_own_database(tmp_path):
+    """BUG-745: the backfill skips a revision that names no table of the database's models, and the dropped
+    table has none. The rows are only there: the metadata database's copy of the table was always empty."""
+    urls = {f"{name}_DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / file}" for name, file in (
+        ("METADATA", "metadata.db"), ("GATEWAY", "gateway.db"), ("AURA_LEDGER", "ledger.db"))}
+    env = {**os.environ, **urls}
+    assert _run_alembic_upgrade(env).returncode == 0
+    with sqlite3.connect(tmp_path / "gateway.db") as conn:  # the live server's state before the revision
+        conn.execute("CREATE TABLE gateway_schema_context (fingerprint VARCHAR(64) PRIMARY KEY, context_json TEXT NOT NULL, "
+                     "last_indexed_at VARCHAR(64) NOT NULL)")
+        conn.execute("CREATE INDEX ix_schema_context_indexed_at ON gateway_schema_context (last_indexed_at)")
+        conn.execute("INSERT INTO gateway_schema_context VALUES ('f1', 'Row 1: Quillfeather', '2026-12-29')")
+        conn.execute("UPDATE alembic_version SET version_num = 'a8b9c0d1e2f3'")
+    conn.close()
+
+    result = _run_alembic_upgrade(env)
+
+    assert result.returncode == 0, result.stderr
+    assert "gateway_schema_context" not in _tables(tmp_path / "gateway.db") | _tables(tmp_path / "metadata.db")
+    assert "gateway_query_history" in _tables(tmp_path / "gateway.db")
+    assert _alembic_version(tmp_path / "gateway.db") == _alembic_version(tmp_path / "metadata.db")
+
+
 def test_split_database_backfill_is_idempotent(tmp_path):
     """Running the backfill twice must not error — the second run should
     find everything already stamped and do nothing further."""
@@ -166,7 +183,6 @@ def test_split_database_backfill_is_idempotent(tmp_path):
     assert "workspace_id" in _table_columns(gateway_db, "gateway_query_history")
 
 
-@pytest.mark.skipif(not VENV_PYTHON.exists(), reason="repo-root venv not present")
 def test_coincident_urls_use_the_single_pass_path_unchanged(tmp_path):
     """When all three *_DATABASE_URL env vars resolve to the SAME database
     (the Postgres production topology), the split-db backfill must never

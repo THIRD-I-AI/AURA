@@ -6713,3 +6713,14 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** every test that runs after one of the four in the same process sees an empty log. Whether it does depends on how the tests are spread, so a check fails on GitHub only. One test (`tests/test_tasks.py`) had been written around it.
 - **Fix:** ending the demo's service gives the log back as it was, and the older test looks at the real log again.
 - **Tests:** `tests/test_readme_claims.py`.
+
+## BUG-745: After an uploaded file is deleted, its first rows stay in the gateway's database
+- **Status:** fixed
+- **Found by:** following the event loops of BUG-743 through the gateway's own code, 2026-12-29. `aurabackend/api_gateway/persistence.py`.
+- **Severity:** medium
+- **Root cause:** after every upload the gateway stored a description of all of the account's files, each with its first five rows, in the table `gateway_schema_context`. The only thing ever read from the table was whether a row exists. Nothing removed a row, and a row names neither the account nor the files, so BUG-450 and BUG-461, which clear up after a deletion, had nothing to find it by.
+- **Failure scenario:** somebody uploads a list of customers by mistake and deletes it. AURA answers "File deleted successfully", and five customers stay in the database and in every later backup.
+- **Also:** to write that row, the gateway loaded all files of the account into memory and threw them away, on an event loop of its own in a thread. It shares a lock with the gateway's loop, and such a lock works within one loop only: when both come at the same moment, the one that waits is never woken.
+- **Fix:** the table is gone, with its five functions. After an upload the gateway only prepares the new file's description beside the file, where a deletion finds it (BUG-450). A migration drops the table, also on a server like the live one, where the gateway has a database of its own: there a revision is skipped unless it names a table of that database, so `alembic/env.py` still names this one.
+- **Not undone:** backups made before keep the rows until they expire (30 days on the live server).
+- **Tests:** `tests/test_deleted_upload_bug745.py` uploads and deletes a file through the real routes and looks for its values in every table and folder; `tests/test_alembic_split_db_backfill.py` (its tests had been skipped on GitHub and run there now).

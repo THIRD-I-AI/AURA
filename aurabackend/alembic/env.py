@@ -250,6 +250,9 @@ def run_migrations_online() -> None:
         if url == DATABASE_URL:
             continue
         by_url.setdefault(url, set()).update(metadata.tables.keys())
+    # The gateway's database had this table until BUG-745. It has no model any more, and without its name here the
+    # revision that drops it would be skipped on the one database that has rows in it.
+    by_url.get(_gateway_persistence.database_url(), set()).add("gateway_schema_context")
 
     for url in sorted(by_url):
         asyncio.run(_run_split_db_pass(url, frozenset(by_url[url])))

@@ -12,14 +12,14 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, File, Header, HTTPException, Request, UploadFile
 
-from shared.data_utils import invalidate_schema_cache
+from shared.data_utils import invalidate_schema_cache, load_catalog
 from shared.error_handler import sanitize_error
 from shared.logging_config import get_logger
 from shared.storage import get_storage_backend
 from shared.storage.local import _READ_EXTS
 from shared.streaming_manager import TOPIC_UPLOAD, streaming_manager
 
-from .workspaces import _request_tenant, current_workspace_id, tenant_dir_name, tenant_upload_dir
+from .workspaces import _request_tenant, current_workspace_id, tenant_dir_name
 
 logger = get_logger("aura.api_gateway.files")
 
@@ -256,24 +256,10 @@ async def upload_universal(
                 "file_metadata cache dispatch failed (non-fatal): %s", _meta_exc,
             )
 
-        # Sprint P-2b: schema context cache — rebuilds gateway_schema_context
-        # with full LLM enrichment so future query executions read the
-        # cached context instead of running LLM inference inline. Same
-        # best-effort, non-blocking pattern as the file-metadata hook above.
-        # Pass the tenant's duckdb_uri directory (parent) so the refresh
-        # scans the same logical namespace as before.
-        try:
-            from api_gateway.persistence import refresh_schema_context
-            from shared.tasks import fire_and_forget
-            upload_dir = tenant_upload_dir(request)
-            fire_and_forget(
-                refresh_schema_context([upload_dir]),
-                name=f"schema-ctx-{upload_id}",
-            )
-        except Exception as _ctx_exc:
-            logger.warning(
-                "schema_context rebuild dispatch failed (non-fatal): %s", _ctx_exc,
-            )
+        # Describe the new file now, its column names by the AI included, so that the first
+        # question about it need not wait for that.
+        from shared.tasks import fire_and_forget
+        fire_and_forget(load_catalog(tenant), name=f"catalog-{upload_id}")
 
         # BUG-030: a plain upload never wrote a dataset profile — only the
         # external-DB connector sync (connections.py) and the pipeline
