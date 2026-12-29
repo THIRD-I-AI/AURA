@@ -6603,3 +6603,19 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Measured** on Linux with the gateway's own code. The log stopped at 4 of 554 audit starts with 5 requests a second, and at 85 of 761 with 100; with the fix at none of 1,689 with 100. 38 of 5,334 copies hung in the garbage collector; with the collector held back, none of 9,788.
 - **Fix:** audits run in a process that starts from nothing ("spawn"), also those from the Counterfactuals screen, which the gateway used to compute itself. The gateway no longer loads the statistics libraries: it needs 359 MB instead of 705 and starts in 3 seconds instead of 5 to 8. The log is unlocked explicitly. The chat's cross-check is still a copy, because it has to be quick, but its child leaves alone what the gateway left behind. An own-file audit after the Counterfactuals screen takes 3 seconds instead of 33, with every method.
 - **Tests:** `tests/test_processes_bug733.py`, two of them on Linux only; `test_no_service_starts_a_copy_of_itself` in `tests/test_code_rules.py` refuses the next one.
+## BUG-735: A receipt test fails for no reason in 1 of 200 runs
+- **Status:** fixed
+- **Found by:** Streaming Tests of PR #877, 2026-12-29. `aurabackend/tests/test_uasr_receipts.py`.
+- **Severity:** low (tests only)
+- **Root cause:** the test looked for the digits of a cell, "1250", anywhere in the receipt. A digest can have them next to each other by chance: 8 of 1,500 receipts did.
+- **Fix:** the test looks for the value as a whole word, and the salt in another test of the file is a text that no digest can contain.
+- **Tests:** the two tests themselves.
+## BUG-736: A request that is cancelled while it reads leaves AURA's database locked for every writer
+- **Status:** fixed
+- **Found by:** Backend Tests (Python 3.12) of PR #875, 2026-12-29: the audit ledger stayed locked for four minutes, and two tests failed. The engines of `aurabackend/shared/audit_ledger.py`, `aurabackend/api_gateway/persistence.py`, `aurabackend/metadata_store/db.py`, `aurabackend/scheduler_service/repository.py` and `aurabackend/mcp_servers/aura_mcp_server.py`.
+- **Severity:** medium
+- **Root cause:** a SQLite connection that Python closes stays open in the background for as long as one of its cursors has not read to its end. When a request is cancelled in the middle of a `SELECT`, SQLAlchemy closes the connection, but the cursor is left to the garbage collector, and with it the read lock on the file. Until the collector comes by, every commit to that database fails with "database is locked" after five seconds, in every process.
+- **Failure scenario:** on the live site the gateway and UASR share the audit ledger, and UASR gives up on a ledger write after five seconds. If it does so while the write is still reading, and then has nothing to do, no audit can be chained: the gateway answers "signed and persisted but failed to chain", usually until UASR's next load. Only with SQLite, which development and the live site use.
+- **Measured:** ledger writes that were cancelled at random moments left the file locked in 20 of 219 cases, all of them among the 21 that were just reading; with the fix in none of 757. An idle process still held the lock when the measurement ended after 41 seconds. On GitHub's runners three tests failed this way in one of two runs of the old code, and none in two runs of the new.
+- **Fix:** `shared/sqlite_connection.py`, a connection that closes its cursors before it closes itself. Every SQLite engine uses it.
+- **Tests:** `tests/test_sqlite_connection_bug736.py`; `test_every_database_engine_lets_go_of_a_cancelled_read` in `tests/test_code_rules.py` refuses an engine without it.

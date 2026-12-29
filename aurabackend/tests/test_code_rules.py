@@ -118,12 +118,26 @@ def test_no_async_function_waits_for_a_blocking_call():
         f"these calls stop every other request until they return; use `await asyncio.to_thread(...)`: {waiting}")
 
 
+def _opens_sqlite_its_own_way(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and _name(node) == "create_async_engine"
+            and not any(k.arg == "connect_args" and isinstance(k.value, ast.Call) and _name(k.value) == "connect_args"
+                        for k in node.keywords))
+
+
 def test_no_service_starts_a_copy_of_itself():
     copies = [f"{name}:{node.lineno}" for name, module in _modules().items() if name not in _COPIES
               for node in ast.walk(module) if _copies_the_process(node)]
     assert not copies, (
         "these places start a copy of the running process, which hangs on what its threads held; start a new one with "
         f"multiprocessing.get_context('spawn') (as counterfactual_service/audit_worker.py does): {copies}")
+
+
+def test_every_database_engine_lets_go_of_a_cancelled_read():
+    engines = [f"{name}:{node.lineno}" for name, module in _modules().items()
+               for node in ast.walk(module) if _opens_sqlite_its_own_way(node)]
+    assert not engines, (
+        "a cancelled read leaves the database of these engines locked (BUG-736); pass "
+        f"connect_args=connect_args(url) from shared/sqlite_connection.py: {engines}")
 
 
 @pytest.mark.parametrize("code, found", [
@@ -162,3 +176,12 @@ def test_the_async_check_sees_the_mistake(body, found):
 ])
 def test_the_copy_check_sees_the_mistake(code, found):
     assert any(_copies_the_process(node) for node in ast.walk(ast.parse(code))) is found
+
+
+@pytest.mark.parametrize("code, found", [
+    ("create_async_engine(url, future=True)", True),
+    ("sqlalchemy.create_async_engine(url, connect_args={'check_same_thread': False})", True),
+    ("create_async_engine(url, connect_args=connect_args(url), **pool)", False),
+])
+def test_the_engine_check_sees_the_mistake(code, found):
+    assert any(_opens_sqlite_its_own_way(node) for node in ast.walk(ast.parse(code))) is found
