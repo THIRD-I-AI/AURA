@@ -25,6 +25,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Coverage through the monitoring that Python has from 3.12 on. The default, a trace function, makes the same
+  # tests take 2.6 times as long.
+  COVERAGE_CORE: sysmon
+
 jobs:
   # ── What changed ─────────────────────────────────────────────────────────────────────────
   # A pull request that touches only documentation runs none of the jobs below, and one that touches only the
@@ -107,7 +112,7 @@ jobs:
           pip install -r requirements.txt -c constraints.txt
           pip install pytest pytest-asyncio pytest-cov pytest-xdist
 
-      - name: Run tests with coverage
+      - name: Run tests, on Python 3.12 with coverage
         if: needs.changes.result != 'success' || needs.changes.outputs.backend == 'true'
         # One process took up to the job's 35 minutes (BUG-686). Four share the test files now, each with databases
         # of its own (tests/conftest.py), and the run shows every failure, not only the first. A test that hangs fails
@@ -120,13 +125,10 @@ jobs:
             -q -rs \
             --durations=15 \
             --ignore=tests/test_operability.py \
-            --cov=. \
-            --cov-report=term-missing \
-            --cov-report=xml:coverage.xml \
-            --cov-fail-under=60
+            ${{ matrix.python-version == '3.12' && '--cov=. --cov-report=term-missing --cov-report=xml:coverage.xml --cov-fail-under=60' || '' }}
 
       - name: Upload coverage report
-        if: always() && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true')
+        if: always() && matrix.python-version == '3.12' && (needs.changes.result != 'success' || needs.changes.outputs.backend == 'true')
         uses: actions/upload-artifact@v7
         with:
           name: coverage-${{ matrix.python-version }}
