@@ -1309,9 +1309,12 @@ export interface ETLColumnSchema {
 
 export interface ETLTransformStep {
   id: string;
-  type: 'filter' | 'rename' | 'drop_columns' | 'add_column' | 'sort' | 'aggregate' | 'deduplicate' | 'cast_type' | 'fill_missing' | 'custom_sql';
+  type: 'filter' | 'rename_columns' | 'drop_columns' | 'add_column' | 'sort' | 'aggregate' | 'deduplicate' | 'cast_type' | 'fill_missing'
+    | 'limit' | 'custom_sql' | 'join' | 'window' | 'pivot' | 'unpivot';
   description: string;
   config: Record<string, any>;
+  /** The second table of a join. */
+  join_source?: PipelineSourceDef | null;
 }
 
 export interface ETLSourcePreview {
@@ -1490,6 +1493,7 @@ export interface PipelineStepDef {
   type: string;
   description: string;
   config: Record<string, any>;
+  join_source?: PipelineSourceDef | null;
 }
 
 export interface PipelineDef {

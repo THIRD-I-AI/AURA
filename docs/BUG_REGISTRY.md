@@ -6386,13 +6386,22 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** `/etl/natural-language` told the AI the names of the steps but not of their settings. The AI guessed, `/etl/execute` skipped the steps, and the caller got the untouched file as a success. "Deduplicate by columns" also left a column `_rn` in the output, and `COUNT(*)`, the form's own example, failed.
 - **Fix:** one step builder, the engine's, for both. A step has a list of the settings it reads (`STEP_SETTINGS`); any other name, a missing one or an unknown step type is an error that names the step, and the caller sees it instead of "an internal error". The AI is given the names. Tests in `test_pipeline_step_semantics.py`, among them one that runs every step type through both endpoints, first in the chain and later.
 
+## BUG-714: The Visual Builder's Rename and Aggregate steps cannot be filled in
+- **Status:** fixed
+- **Found by:** reading the page for BUG-710, 2026-12-24, and typing into it key by key, 2026-12-29. `frontend/src/pages/PipelinesPanel.tsx`.
+- **Severity:** high (two of the ten steps cannot be used)
+- **Root cause:** after every key the page read the text as a finished setting and showed that setting in its place. "price -> unit_price" is no setting before its last letter, so the field stayed empty; "shop, price" lost its comma and became "shopprice", also in Drop Columns and Deduplicate. The page's tests set the whole text at once.
+- **Also wrong there:** the lists held only the file's columns, never one that an earlier step had made or renamed. "Fill Missing" asked for an SQL expression, but writes the text itself into the gaps.
+- **Fix:** columns are chosen from a list that knows what the steps before have done; a new name is typed into a field of its own; a sum or count is put together from three fields. After custom SQL or a join, where only a run can tell the columns, their names are typed. The engine names the missing column when anything but a count has none.
+- **Tests:** `VisualBuilderSteps.test.tsx` types into every form key by key.
+
 ## BUG-715: A pipeline saved from the Visual Builder does something else when it is run from "Saved"
-- **Status:** fixed for running; the screen itself still opens an AI pipeline's steps in forms that read other names (next change)
+- **Status:** fixed
 - **Found by:** the same work, 2026-12-24. `aurabackend/pipeline/models.py`, `frontend/src/pages/PipelinesPanel.tsx`.
 - **Severity:** high (a wrong result, and the run reports success)
 - **Root cause:** the two builders called the same settings by different names (`order` and `direction`, `func` and `function`, `to_type` and `new_type`, ...). Saving stored the one, running read the other.
 - **Failure scenario:** sort by amount, descending, save, run from "Saved": the smallest amounts come first. A sum comes out as a count. Filters, casts, fills and custom SQL fail, and a pipeline with a rename cannot be saved at all.
-- **Fix:** `ProcessingStep` reads both names and keeps one, so pipelines that were saved before work too. Test `test_the_etl_names_of_the_settings_work_in_both`.
+- **Fix:** `ProcessingStep` reads both names and keeps one, so pipelines that were saved before work too. Test `test_the_etl_names_of_the_settings_work_in_both`. The builder's forms read and write the engine's names as well, so an AI pipeline opens in them as the AI wrote it, and keeps the second table of a join. `visualBuilderSteps.json` holds what the forms send: a frontend test fills them in and compares, `aurabackend/tests/test_visual_builder_steps.py` runs it in the engine.
 
 ## BUG-716: Steps after a cast or a fill still read the old column
 - **Status:** fixed

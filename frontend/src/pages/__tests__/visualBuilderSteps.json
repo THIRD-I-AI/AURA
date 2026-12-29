@@ -1,0 +1,35 @@
+{
+  "note": "What the Visual Builder's forms send, one step of each kind. VisualBuilderSteps.test.tsx fills the forms in and compares; aurabackend/tests/test_visual_builder_steps.py runs the steps in the engine.",
+  "file": "id,Shop Name,price,quantity,note\n1,north,10,2,a\n2,south,,1,\n3,north,30,3,c\n3,north,30,3,c\n4,south,8,5,d\n5,west,-1,1,e\n",
+  "columns": [
+    { "name": "id", "type": "BIGINT" },
+    { "name": "Shop Name", "type": "VARCHAR" },
+    { "name": "price", "type": "BIGINT" },
+    { "name": "quantity", "type": "BIGINT" },
+    { "name": "note", "type": "VARCHAR" }
+  ],
+  "steps": [
+    { "type": "deduplicate", "description": "", "config": { "columns": ["id"] } },
+    { "type": "fill_missing", "description": "", "config": { "column": "price", "strategy": "value", "fill_value": "0" } },
+    { "type": "filter", "description": "no refunds", "config": { "column": "price", "operator": ">=", "value": "0" } },
+    { "type": "rename_columns", "description": "", "config": { "mapping": { "Shop Name": "shop, or stall" } } },
+    { "type": "add_column", "description": "", "config": { "name": "total", "expression": "price * quantity" } },
+    { "type": "cast_type", "description": "", "config": { "column": "total", "new_type": "DOUBLE" } },
+    { "type": "drop_columns", "description": "", "config": { "columns": ["note", "id"] } },
+    {
+      "type": "aggregate",
+      "description": "",
+      "config": {
+        "group_by": ["shop, or stall"],
+        "aggregations": [
+          { "function": "SUM", "column": "total", "alias": "turnover (net)" },
+          { "function": "COUNT", "column": "*", "alias": "" }
+        ]
+      }
+    },
+    { "type": "sort", "description": "", "config": { "column": "turnover (net)", "direction": "DESC" } },
+    { "type": "limit", "description": "", "config": { "count": "1" } },
+    { "type": "custom_sql", "description": "", "config": { "expression": "SELECT *, \"turnover (net)\" / \"COUNT__\" AS mean FROM {{prev}}" } }
+  ],
+  "result": [{ "shop, or stall": "north", "turnover (net)": 110, "COUNT__": 2, "mean": 55 }]
+}

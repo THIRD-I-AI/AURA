@@ -65,8 +65,8 @@ jobs:
             if ! printf '%s\n' "$files" | grep -qvE "$docs"; then
               backend=false
               frontend=false
-            elif ! printf '%s\n' "$files" | grep -qvE "$docs|^frontend/" && ! printf '%s\n' "$files" | grep -qE '^frontend/(src|public)/landing/'; then
-              backend=false  # the front page's examples are replayed by a backend test, so they need its jobs
+            elif ! printf '%s\n' "$files" | grep -qvE "$docs|^frontend/" && ! printf '%s\n' "$files" | grep -qE '^frontend/(src|public)/landing/|/visualBuilderSteps\.json$'; then
+              backend=false  # backend tests replay the front page's examples and the Visual Builder's steps, so those need its jobs
             fi
           fi
           echo "backend=$backend" >> "$GITHUB_OUTPUT"

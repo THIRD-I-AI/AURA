@@ -919,10 +919,12 @@ class PipelineEngine:
             agg_parts = []
             for agg in aggregations:
                 func = str(agg.get("function") or "").strip().upper()
-                col = agg.get("column", "*")
+                col = agg.get("column") or "*"
                 alias = agg.get("alias") or _sanitize_id(f"{func}_{col}")
                 if func not in _AGGREGATE_FUNCTIONS:
                     raise _bad(f"unsupported aggregate function {func!r}")
+                if col == "*" and func != "COUNT":
+                    raise _bad(f"no column for {func}")
                 col_ref = f'{_q(col)}' if col != "*" else "*"
                 agg_parts.append(f"{func}({col_ref}) AS {_q(alias)}")
             return f"SELECT {gb_cols}, {', '.join(agg_parts)} FROM {_q(prev)} GROUP BY {gb_cols}"
