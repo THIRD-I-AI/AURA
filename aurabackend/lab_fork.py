@@ -39,6 +39,9 @@ if "spawn" in mode:
 if "nootel" in mode:
     sys.modules["opentelemetry.exporter.otlp.proto.http.trace_exporter"] = None  # create_service then leaves tracing out
 
+if "fix" in mode:
+    import shared.forking  # noqa: E402,F401
+
 import duckdb  # noqa: E402
 import pandas as pd  # noqa: E402
 
