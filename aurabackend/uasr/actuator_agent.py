@@ -28,6 +28,7 @@ from agents.base import AgentContext, AgentResult, AgentStatus, BaseAgent, Sever
 from agents.params import ActuatorAgentParams
 from uasr.drift_detector import _NO_DISTRIBUTION, DriftDetector
 from uasr.models import NO_CHANGE, ColumnDistribution, DiagnosisResult, DriftType, ShimResult
+from uasr.number_text import carries, written
 
 logger = logging.getLogger("uasr.actuator")
 
@@ -187,6 +188,8 @@ class SynthesisActuatorAgent(BaseAgent):
             )
             effect = "Turns " + _and_list([f"'{col}' into {_CAST_WORDS[to]}" for col, to in sorted(casts.items())]) + (
                 ". A value that cannot be converted without loss becomes empty.")
+            if "str" in casts.values():  # BUG-722
+                effect += " A number is written as it arrived: zeros it has lost, as in 1917 for '01917', stay lost."
             return (
                 _header("Type Cast Recovery", effect, diagnosis)
                 + "\n".join(_CASTS[to] for to in sorted(set(casts.values()))) + '\n\n'
@@ -518,7 +521,7 @@ _CASTS = {
     if isinstance(value, bool):
         return int(value)
     whole, _, fraction = str(value).strip().partition(".")
-    if fraction.strip("0"):
+    if fraction.strip("0") or (isinstance(value, float) and abs(value) >= 2 ** 53):  # a larger float is rounded
         raise ValueError(value)
     return int(whole)
 ''',
@@ -837,20 +840,21 @@ def _exact_float(s: str) -> Optional[float]:
     return x
 
 
-def cast_losslessly(value: Any, target: str) -> Tuple[bool, Any]:
+def cast_losslessly(value: Any, target: str, written_as: Optional[Collection[str]] = None) -> Tuple[bool, Any]:
     """Cast ``value`` back to ``target`` only if the cast round-trips exactly (ADR-002).
 
     Returns ``(True, cast_value)`` or ``(False, None)``. None stays None: a missing
     value is the null-rate check's business, not a cast. Text with more than one
     reading ("yes" or "1" for a bool, "007" or "+5" for an int) does not round-trip,
-    so it is never cast.
+    so it is never cast. Nor is a number with more than one text: ``written_as`` is how the text
+    column writes its numbers (BUG-722).
     """
     if value is None:
         return True, None
     if target == "int":
         if _is_number(value) and isinstance(value, int):
             return True, value
-        if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        if isinstance(value, float) and math.isfinite(value) and value.is_integer() and carries(value):
             return True, int(value)
         if isinstance(value, str) and _INT_LITERAL.fullmatch(value) and str(int(value)) == value:
             return True, int(value)
@@ -877,9 +881,8 @@ def cast_losslessly(value: Any, target: str) -> Tuple[bool, Any]:
     if target == "str":
         if isinstance(value, str):
             return True, value
-        if isinstance(value, bool) or _is_number(value):
-            return True, repr(value) if isinstance(value, float) else str(value)
-        return False, None
+        text = written(value, written_as or ()) if isinstance(value, bool) or _is_number(value) else None
+        return text is not None, text
     return False, None
 
 

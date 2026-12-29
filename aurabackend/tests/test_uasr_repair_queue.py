@@ -133,6 +133,7 @@ def test_two_shims_for_the_same_fault_say_the_same_whatever_the_order_of_the_col
     ("bool", ["false", "True", "0", 1, "yes", None], [False, True, False, True, None, None]),
     ("int64", ["7", 6.0, "6.0", 6.7, "6.7", True, "9007199254740993", "x", None],
      [7, 6, 6, None, None, 1, 9007199254740993, None, None]),
+    ("int64", [9007199254740991.0, 9007199254740992.0, 2.0048861245854505e18], [9007199254740991, None, None]),  # BUG-723
     ("float64", ["1.5", 2, "nan", float("inf"), "12 EUR", None], [1.5, 2.0, None, None, None, None]),
     ("str", [12, None], ["12", None]),
 ])
@@ -140,6 +141,13 @@ def test_a_type_cast_never_changes_a_value_in_silence(old_type, sent, cast):
     code = _shim("schema", {"type": "type_change", "old_types": {"v": old_type}, "new_types": {"v": "other"}})
     got = [r["v"] for r in _run(code, [{"v": v} for v in sent])]
     assert got == cast and [type(v) for v in got] == [type(v) for v in cast]
+
+
+def test_an_approval_that_turns_numbers_into_text_says_that_lost_zeros_stay_lost():
+    """BUG-722: a person who approves it for a ZIP code column gets '1917' for what was '01917'."""
+    effect = shim_effect(_shim("schema", {"type": "type_change", "old_types": {"zip": "str"}, "new_types": {"zip": "int"}}))
+    assert effect == ("Turns 'zip' into text. A value that cannot be converted without loss becomes empty. "
+                      "A number is written as it arrived: zeros it has lost, as in 1917 for '01917', stay lost.")
 
 
 # ── BUG-655: two lists of names do not say which belongs to which ──────────

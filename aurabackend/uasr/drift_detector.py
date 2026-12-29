@@ -38,6 +38,7 @@ from .models import (
     DriftType,
     schema_types_match,
 )
+from .number_text import writing_rules
 from .state_store import InMemoryStateStore, SourceState, StateStore
 
 logger = logging.getLogger("uasr.drift_detector")
@@ -544,6 +545,8 @@ class DriftDetector:
                 values = [r.get(col) for r in batch.rows]
                 dist.role, dist.value_format, dist.value_bound = self._infer_role(
                     values, dist, declared.get(col), name=col, keyed=col in declared_key)
+                if dist.value_kind == "str":
+                    dist.written_as = writing_rules(values)
             # Also register a reference embedding so semantic drift works
             emb = self._compute_batch_embedding(batch, exclude=self._no_distribution_columns(distributions))
             if emb:
@@ -589,8 +592,8 @@ class DriftDetector:
             for col, dist in distributions.items():
                 prev = (st.baseline or {}).get(col)
                 if dist.role is None and prev is not None and prev.role and prev.value_kind == dist.value_kind:
-                    dist.role, dist.value_format, dist.value_bound = (
-                        prev.role, prev.value_format, prev.value_bound)
+                    dist.role, dist.value_format, dist.value_bound, dist.written_as = (
+                        prev.role, prev.value_format, prev.value_bound, prev.written_as)
             st.baseline = distributions
             # BUG-568: a distributions-only re-baseline (mapek_worker) carries
             # no row-level facts, so the previous batch's duplicate profile is
