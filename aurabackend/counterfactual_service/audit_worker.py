@@ -6,6 +6,7 @@ and is ALSO directly callable in tests without the pool."""
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any, Dict, Optional
@@ -13,12 +14,26 @@ from typing import Any, Dict, Optional
 _POOL: Optional[ProcessPoolExecutor] = None
 
 
+def _leave_the_log_file_to_the_gateway() -> None:
+    """Two processes that rotate one file lose each other's lines (BUG-594). This runs before the new
+    process imports ``shared``, which opens the file; empty, because a .env file may name it too."""
+    os.environ["LOG_FILE"] = ""
+
+
 def get_audit_pool() -> Optional[ProcessPoolExecutor]:
     """Lazily create the process pool. Tests monkeypatch this to return None so
-    the endpoint falls back to the default thread executor (no spawn flakiness)."""
+    the endpoint falls back to the default thread executor (no spawn flakiness).
+
+    BUG-733: each process starts from nothing. A copy of the running gateway (Linux's default) has its
+    locks as they were at that moment, its open connections and its objects, but none of its threads.
+    Whatever waited for one of those threads waited until the next restart, and so did every later audit."""
     global _POOL
     if _POOL is None:
-        _POOL = ProcessPoolExecutor(max_workers=int(os.getenv("AUDIT_POOL_WORKERS", "2")))
+        _POOL = ProcessPoolExecutor(
+            max_workers=int(os.getenv("AUDIT_POOL_WORKERS", "2")),
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_leave_the_log_file_to_the_gateway,
+        )
     return _POOL
 
 
@@ -49,6 +64,18 @@ def run_demo_subprocess(scenario_id: str) -> Dict[str, Any]:
     query = scenario.query()
     artifact = asyncio.run(run_job(query, df=scenario.build_dataset(), methods=_DEMO_METHODS,
                                    critic_timeout=_critic_timeout()))
+    artifact.rendered = render(artifact, query.audience)
+    return artifact.model_dump(mode="json")
+
+
+def run_query_subprocess(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """A query that somebody wrote themselves, on data that the caller has already read."""
+    from .engine import run_job
+    from .renderers import render
+
+    query = payload["query"]
+    artifact = asyncio.run(run_job(query, df=payload["df"], critic_timeout=_critic_timeout(),
+                                   tenant=payload["tenant"]))
     artifact.rendered = render(artifact, query.audience)
     return artifact.model_dump(mode="json")
 
