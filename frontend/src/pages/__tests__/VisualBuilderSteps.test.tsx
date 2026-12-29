@@ -34,13 +34,15 @@ async function openBuilder() {
   await screen.findByText('table:', { exact: false });
 }
 
-/** Opens a pipeline that the AI made, as "Edit in Visual Builder" does. */
-async function openFromAi(steps: Partial<ETLTransformStep>[], source: PipelineDef['source'] = { type: 'file', file_name: 'sales.csv' }) {
+/** Has the AI make a pipeline for the file that is chosen in its tab. */
+async function askTheAi(steps: Partial<ETLTransformStep>[], source: PipelineDef['source'] = { type: 'file', file_name: 'sales.csv' }) {
   vi.mocked(pipelineService.generate).mockResolvedValue({
     status: 'success',
     pipeline: { name: 'p', source, steps: steps.map((s, i) => ({ id: `ai_${i}`, description: '', config: {}, ...s })), sink: { type: 'file', format: 'csv' } },
   } as never);
   render(<ToastProvider><PipelinesPanel /></ToastProvider>);
+  await screen.findByRole('option', { name: 'sales.csv' });
+  await user.selectOptions(screen.getAllByRole('combobox')[0], 'sales.csv');
   await user.type(screen.getAllByRole('textbox')[0], 'do it');
   await user.click(screen.getByRole('button', { name: /generate/i }));
 }
@@ -171,7 +173,7 @@ describe('Visual Builder steps (BUG-714, BUG-715)', () => {
         join_source: { type: 'file', file_name: 'managers.csv' },
       },
     ] as Partial<ETLTransformStep>[];
-    await openFromAi(steps);
+    await askTheAi(steps);
     await user.click(await screen.findByText('Edit in Visual Builder'));
     await screen.findByText('table:', { exact: false });
 
@@ -190,7 +192,7 @@ describe('Visual Builder steps (BUG-714, BUG-715)', () => {
   }, 30_000);
 
   it('does not offer the builder, which starts from a file, for a pipeline that reads a database', async () => {
-    await openFromAi([{ type: 'limit', config: { count: 5 } }], { type: 'postgresql', table: 'orders' });
+    await askTheAi([{ type: 'limit', config: { count: 5 } }], { type: 'postgresql', table: 'orders' });
     expect(await screen.findByText('Save Pipeline')).toBeInTheDocument();
     expect(screen.queryByText('Edit in Visual Builder')).toBeNull();
   });

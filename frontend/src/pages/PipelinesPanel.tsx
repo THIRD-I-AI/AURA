@@ -567,12 +567,11 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
       config: step.config || {},
       join_source: step.join_source,
     }));
-    // Use AI pipeline source file if available. BUG-426: switch the source first --
+    // Use AI pipeline source file if available, also if it is the selected one: the AI tab
+    // selects a file without reading its columns. BUG-426: switch the source first --
     // handleSourceChange clears the transforms, and it used to run after the
     // converted steps were set, discarding them.
-    if (aiPipeline.source.file_name && aiPipeline.source.file_name !== selectedSource) {
-      handleSourceChange(aiPipeline.source.file_name);
-    }
+    if (aiPipeline.source.file_name) handleSourceChange(aiPipeline.source.file_name);
     setTransforms(converted);
     // Set destination format from sink
     if (aiPipeline.sink.format) {
@@ -1643,7 +1642,8 @@ const TextField: React.FC<FieldProps & { placeholder?: string; type?: string }> 
   return (
     <div className={cn(CONFIG_FIELD, className)}>
       <label className={FIELD_LABEL} htmlFor={id}>{label}</label>
-      <input id={id} className={INPUT_SM} value={value} onChange={e => onChange(e.target.value)} {...input} />
+      {/* The type is what gives it the drop-downs' height and ground (components.css). */}
+      <input id={id} type="text" className={INPUT_SM} value={value} onChange={e => onChange(e.target.value)} {...input} />
     </div>
   );
 };
