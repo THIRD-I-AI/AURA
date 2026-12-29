@@ -30,8 +30,9 @@ CI blocks on these, so run them before you push:
 npm run build && npx eslint src --max-warnings 0 && npx vitest run
 ```
 
-**Never run pytest concurrently with a push.** The pre-push gate uses the same
-test databases; a parallel run corrupts both.
+Each pytest process keeps its databases and signing keys in a folder of its own
+(`tests/conftest.py`), so several can run at once, also beside a push. CI runs the
+suite with `pytest-xdist`: `-n 4 --dist loadfile`.
 
 ## Tier A + Tier B, for optional dependencies
 

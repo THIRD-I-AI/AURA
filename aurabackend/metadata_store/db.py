@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.types import TypeDecorator
 
+from shared.sqlite_connection import connect_args
+
 
 def _default_sqlite_path() -> str:
     base_dir = Path(os.getenv("AURA_DATA_DIR", Path(__file__).resolve().parent / ".." / "data"))
@@ -64,7 +66,8 @@ def get_engine() -> AsyncEngine:
                 max_overflow=20,
                 pool_recycle=1800,
             )
-        _engine = create_async_engine(DATABASE_URL, echo=ECHO_SQL, future=True, **engine_kwargs)
+        _engine = create_async_engine(
+            DATABASE_URL, echo=ECHO_SQL, future=True, connect_args=connect_args(DATABASE_URL), **engine_kwargs)
         if DATABASE_URL.startswith("sqlite"):
             # busy_timeout: a concurrent writer past the driver default gets
                 # `database is locked` as a raw 500; this makes it WAIT instead.

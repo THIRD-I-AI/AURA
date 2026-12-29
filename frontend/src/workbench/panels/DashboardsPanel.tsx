@@ -3,14 +3,16 @@
    GET /dashboards via dashboardService. BUG-257: the panel was list-only --
    nothing could create a dashboard, open one, or remove one, so the create /
    render / delete endpoints had no way in from the app. */
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Plus, RefreshCw } from 'lucide-react';
 
 import { Panel } from '@/components/ui-kit/panel';
 import { Button } from '@/components/ui-kit/button';
 import { EmptyState } from '@/components/ui-kit/empty-state';
+import { chartsFor, formFor, type Charts } from '@/components/charts/chartData';
 import { cn } from '@/lib/cn';
 import { dashboardService, savedQueryService, type DashboardRender, type RenderedTile } from '../../services/api';
+import { DashboardTile } from './DashboardTile';
 
 type Tile = { id?: string };
 type Dashboard = { id: string; name?: string; description?: string | null; tiles?: Tile[]; updated_at?: string };
@@ -18,49 +20,27 @@ type QueryOption = { id: string; name?: string };
 
 // Mirrors the gateway's MAX_DASHBOARD_TILES (BUG-234): more is a 422.
 const MAX_TILES = 50;
-// Rows shown per tile here; the gateway already caps what it returns.
-const TILE_ROWS_SHOWN = 20;
 
 const FIELD = cn(
   'w-full rounded-none border border-border bg-secondary px-3 py-2 font-mono text-xs text-card-foreground',
   'placeholder:text-text-tertiary outline-none focus-visible:border-ring',
 );
 
-// BUG-493: String() turned STRUCT/MAP cells into '[object Object]' and flattened
-// LIST cells to '1,2,3'; JSON keeps the real value and its brackets.
-function cellText(v: unknown): string {
-  if (v === null || v === undefined) return '';
-  return typeof v === 'object' ? JSON.stringify(v) : String(v);
-}
+interface Placed { tile: RenderedTile; charts: Charts; at: number }
 
-function TileResult({ tile }: { tile: RenderedTile }) {
-  const rows = tile.rows.slice(0, TILE_ROWS_SHOWN);
-  const cut = tile.truncated || tile.rows.length > rows.length;
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5 border border-border bg-card p-3" data-testid={`dashboard-render-tile-${tile.tile_id}`}>
-      <div className="truncate text-xs font-semibold text-card-foreground" title={tile.title ?? undefined}>{tile.title || tile.saved_query_id}</div>
-      {tile.status === 'missing' && <div className="font-mono text-2xs text-warn">The saved query behind this tile no longer exists.</div>}
-      {tile.status === 'error' && <div className="font-mono text-2xs text-danger">{tile.error || 'This tile failed to run.'}</div>}
-      {tile.status === 'success' && tile.rows.length === 0 && <div className="font-mono text-2xs text-text-tertiary">No rows.</div>}
-      {tile.status === 'success' && tile.rows.length > 0 && (
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse font-mono text-2xs">
-            <thead>
-              <tr>{tile.columns.map((c) => <th key={c} scope="col" className="border-b border-border px-2 py-1 text-left font-semibold text-text-secondary">{c}</th>)}</tr>
-            </thead>
-            <tbody>
-              {rows.map((r, i) => (
-                <tr key={i}>{r.map((v, j) => <td key={j} className="max-w-48 truncate border-b border-border-hairline px-2 py-1 text-card-foreground" title={cellText(v)}>{v === null || v === undefined ? '—' : cellText(v)}</td>)}</tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {tile.status === 'success' && cut && (
-        <div className="font-mono text-2xs text-text-tertiary">Showing the first {rows.length} rows.</div>
-      )}
-    </div>
-  );
+const chartsOf = ({ status, columns, rows }: RenderedTile): Charts =>
+  (status === 'success' && rows.length > 0 ? chartsFor(columns, rows) : { best: 'table' });
+
+/** Neighbouring figures share a row of small tiles; the tiles stay in the dashboard's order. */
+function rowsOf(tiles: Placed[]): { small: boolean; tiles: Placed[] }[] {
+  const rows: ReturnType<typeof rowsOf> = [];
+  const figure = tiles.map(({ tile, charts }) => formFor(charts, tile.chart_type) === 'kpi');
+  tiles.forEach((placed, i) => {
+    const small = figure[i] && (figure[i - 1] || figure[i + 1]) === true;
+    if (rows.at(-1)?.small !== small) rows.push({ small, tiles: [] });
+    rows.at(-1)!.tiles.push(placed);
+  });
+  return rows;
 }
 
 export default function DashboardsPanel() {
@@ -115,7 +95,7 @@ export default function DashboardsPanel() {
       await dashboardService.create({
         name: name.trim(),
         description: description.trim() || undefined,
-        tiles: picked.map((id) => ({ saved_query_id: id, title: byId.get(id)?.name, chart_type: 'table' })),
+        tiles: picked.map((id) => ({ saved_query_id: id, title: byId.get(id)?.name, chart_type: 'auto' })),
       });
       setName(''); setDescription(''); setPicked([]); setCreating(false);
       await load();
@@ -134,6 +114,7 @@ export default function DashboardsPanel() {
   const setOpenId = useCallback((id: string | null) => { openRef.current = id; setOpenIdState(id); }, []);
   const [rendered, setRendered] = useState<DashboardRender | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [unsaved, setUnsaved] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
@@ -141,6 +122,7 @@ export default function DashboardsPanel() {
     setOpenId(d.id);
     setRendered(null);
     setRenderError(null);
+    setUnsaved(false);
     try {
       const result = await dashboardService.render(d.id);
       if (openRef.current === d.id) setRendered(result);
@@ -148,6 +130,45 @@ export default function DashboardsPanel() {
       if (openRef.current === d.id) setRenderError(`Could not render "${d.name || 'dashboard'}".`);
     }
   }, [setOpenId]);
+
+  // ── how the tiles are drawn ──
+  const placed = useMemo(() => (rendered?.tiles ?? []).map((tile, at): Placed => ({ tile, at, charts: chartsOf(tile) })), [rendered]);
+  // BUG-734: before there were charts every tile was saved as a table, whatever its data.
+  const tables = placed.every(({ tile }) => tile.chart_type === 'table') ? placed.filter(({ charts }) => charts.best !== 'table').map(({ at }) => at) : [];
+
+  // One save after the other: each replaces the dashboard's whole tile list.
+  const saves = useRef<Promise<void>>(Promise.resolve());
+  /** Tiles are matched by place: the gateway gives each of them a new id with every save. */
+  const showAs = useCallback((forms: Map<number, string>) => {
+    if (!rendered) return;
+    const { dashboard_id: id, tiles: shown } = rendered;
+    setRendered({ ...rendered, tiles: shown.map((tile, at) => ({ ...tile, chart_type: forms.get(at) ?? tile.chart_type })) });
+    saves.current = saves.current.then(async () => {
+      let saved = false;
+      try {
+        // Somebody may have changed the dashboard since it was opened; their tiles must survive this save.
+        const { tiles } = await dashboardService.get(id);
+        if ([...forms.keys()].every((at) => tiles[at]?.saved_query_id === shown[at].saved_query_id)) {
+          await dashboardService.update(id, {
+            tiles: tiles.map((tile, at) => ({ saved_query_id: tile.saved_query_id, title: tile.title ?? undefined, chart_type: forms.get(at) ?? tile.chart_type })),
+          });
+          saved = true;
+        }
+      } catch { /* the notice says so */ }
+      if (openRef.current === id) setUnsaved(!saved);
+    });
+  }, [rendered]);
+
+  // Kept, so that typing into the form above does not draw every chart again.
+  const grid = useMemo(() => rowsOf(placed).map(({ small, tiles }) => (
+    <div key={tiles[0].tile.tile_id} className={cn('grid gap-3', small
+      ? 'grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))]'
+      : 'grid-cols-[repeat(auto-fill,minmax(min(340px,100%),1fr))]')}>
+      {tiles.map(({ tile, charts, at }) => (
+        <DashboardTile key={tile.tile_id} tile={tile} charts={charts} onShowAs={(form) => showAs(new Map([[at, form]]))} />
+      ))}
+    </div>
+  )), [placed, showAs]);
 
   const remove = useCallback(async (d: Dashboard) => {
     setBusy(d.id);
@@ -260,8 +281,16 @@ export default function DashboardsPanel() {
             <h3 className="font-display text-sm font-semibold text-card-foreground">{opened.name || '(untitled)'}</h3>
             {rendered && <span className="font-mono text-2xs text-text-tertiary">rendered {new Date(rendered.rendered_at).toLocaleTimeString()}</span>}
             <div className="flex-1" />
+            {tables.length > 0 && (
+              <Button size="xs" variant="outline" onClick={() => showAs(new Map(tables.map((at) => [at, 'auto'])))}>Draw charts</Button>
+            )}
             <Button size="xs" variant="ghost" onClick={() => setOpenId(null)}>Close</Button>
           </div>
+          {unsaved && (
+            <div role="alert" className="border border-border bg-secondary px-3 py-1.5 font-mono text-xs text-danger">
+              Not saved: the next time this dashboard is opened, its tiles look as they did before.
+            </div>
+          )}
           {!rendered && !renderError && <Panel><EmptyState intent="awaiting" title="Running tiles…" /></Panel>}
           {renderError && (
             <Panel>
@@ -272,11 +301,7 @@ export default function DashboardsPanel() {
           {rendered && rendered.tiles.length === 0 && (
             <Panel><EmptyState intent="empty" title="No tiles" description="This dashboard has no tiles yet." /></Panel>
           )}
-          {rendered && rendered.tiles.length > 0 && (
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(340px,100%),1fr))] gap-3">
-              {rendered.tiles.map((t) => <TileResult key={t.tile_id} tile={t} />)}
-            </div>
-          )}
+          {grid}
         </section>
       )}
     </div>

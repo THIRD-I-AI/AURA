@@ -80,8 +80,10 @@
   --fg-accent: #8aa6ff; --fg-green: #4cc26f; --fg-red: #f0705f; --fg-yellow: #e0a43b;
   --fg-blue: #8aa6ff; --fg-cyan: #5cc8d6; --fg-purple: #b8a3f0; --fg-indigo: #9aa9f5;
 
-  --chart-1: #8aa6ff; --chart-2: #4cc26f; --chart-3: #e0a43b; --chart-4: #b8a3f0;
-  --chart-5: #5cc8d6; --chart-6: #f0705f; --chart-7: #ebe9e2;
+  /* Chart series, always used in this order: neighbours can be told apart with any colour
+     vision, on this theme's panels. None of them is a status colour. */
+  --chart-1: #7090f5; --chart-2: #c6509d; --chart-3: #f27207;
+  --chart-4: #20b58c; --chart-5: #a478e4; --chart-6: #b29519;
 
   --color-success-50: rgba(76, 194, 111, 0.08);  --color-success-200: rgba(76, 194, 111, 0.3);
   --color-success-500: #4cc26f;                  --color-success-600: #3aa65b;
@@ -162,8 +164,8 @@
   --fg-accent: #214ec3; --fg-green: #185d2c; --fg-red: #a4231b; --fg-yellow: #744c00;
   --fg-blue: #214ec3; --fg-cyan: #0d6170; --fg-purple: #5b34b8; --fg-indigo: #3b46b0;
 
-  --chart-1: #214ec3; --chart-2: #185d2c; --chart-3: #744c00; --chart-4: #5b34b8;
-  --chart-5: #0d6170; --chart-6: #a4231b; --chart-7: #26251e;
+  --chart-1: #214ec3; --chart-2: #98116d; --chart-3: #bc611b;
+  --chart-4: #179387; --chart-5: #8f5bd2; --chart-6: #876311;
 
   --color-success-50: rgba(24, 93, 44, 0.08);  --color-success-200: rgba(24, 93, 44, 0.3);
   --color-success-500: #185d2c;                 --color-success-600: #134a23;
@@ -230,8 +232,8 @@
   --fg-accent: #2456d6; --fg-green: #1a7f3c; --fg-red: #b42318; --fg-yellow: #9a6700;
   --fg-blue: #2742ad; --fg-cyan: #0e7490; --fg-purple: #6d28d9; --fg-indigo: #4338ca;
 
-  --chart-1: #2456d6; --chart-2: #1a7f3c; --chart-3: #9a6700; --chart-4: #6d28d9;
-  --chart-5: #0e7490; --chart-6: #b42318; --chart-7: #16181d;
+  --chart-1: #214ec3; --chart-2: #98116d; --chart-3: #bc611b;
+  --chart-4: #179387; --chart-5: #8f5bd2; --chart-6: #876311;
 
   --color-neutral-0: #ffffff; --color-neutral-50: #fafaf8; --color-neutral-100: #efede4;
   --color-neutral-200: #d9d7ce; --color-neutral-400: #8a8d94; --color-neutral-500: #5c5f66;

@@ -44,7 +44,8 @@ from .harness import (
     keyed_misses,
     report,
     report_path,
-    run_isolated,
+    run_parts,
+    seeds_in_parts,
     table,
 )
 from .steady import StreamResult, run_stream, steady_sources
@@ -56,19 +57,23 @@ STREAMS = int(os.getenv("AURA_HEAL_BENCH_STEADY_TRIALS")
 PRECISION_GATE = 0.999
 
 
-async def _run_all() -> StreamResult:
+def _merged(results) -> StreamResult:
     total = StreamResult([], [], [])
-    for seed in range(STREAMS):
-        one = await run_stream(seed)
+    for one in results:
         total.faults += one.faults
         total.clean += one.clean
         total.scenarios += one.scenarios
     return total
 
 
+async def _run(seeds) -> StreamResult:
+    return _merged([await run_stream(seed) for seed in seeds])
+
+
 @pytest.fixture(scope="module")
 def steady_bench() -> StreamResult:
-    run, elapsed = run_isolated(_run_all)
+    parts, elapsed = run_parts(_run, seeds_in_parts(STREAMS, 10))
+    run = _merged(parts)
     kinds = Counter((s.kind, s.ok) for s in run.scenarios)
     failed = [s for s in run.scenarios if not s.ok]
     waiting = [s for s in run.scenarios if s.ok and s.why.startswith("still watched")]

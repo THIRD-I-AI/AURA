@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import gc
 import math
 import os
 import sys
@@ -401,6 +402,7 @@ _CAN_FORK = hasattr(os, "fork") and sys.platform.startswith("linux")
 _CHILD_EXTRA_BYTES = 256 * 1024 * 1024
 # A value cross-check returns a scalar or a small table; anything larger is refused.
 _MAX_RESULT_BYTES = 32 * 1024 * 1024
+_FORKING = threading.Lock()
 
 
 def _vm_size_bytes() -> int:
@@ -416,7 +418,18 @@ def _run_in_capped_child(fn, timeout_s: float):
 
     read_fd, write_fd = os.pipe()
     cap = _vm_size_bytes() + _CHILD_EXTRA_BYTES
-    pid = os.fork()
+    # BUG-733: the child has the gateway's objects, but none of its threads. When the garbage collector
+    # found a DuckDB connection there that the gateway had dropped, closing it waited for the connection's
+    # threads until the time was up. So the child never collects what the gateway left. The collector is
+    # off during the fork because other libraries' fork hooks run in the child before the next line does.
+    with _FORKING:
+        gc.disable()
+        try:
+            pid = os.fork()
+            if pid == 0:
+                gc.freeze()
+        finally:
+            gc.enable()
     if pid == 0:  # child: compute, send one pickled reply, exit without cleanup
         status = 0
         try:

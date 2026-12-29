@@ -73,7 +73,7 @@ export default function QueryPanel(_props: IDockviewPanelProps) {
         </div>
       )}
       {er?.success !== false && er?.chart_spec && (er.chart_spec as ChartSpec).type !== 'table' && er?.data && er.data.length > 0 && (
-        <RechartsVisualization data={er.data} chartSpec={er.chart_spec as ChartSpec} height={280} />
+        <RechartsVisualization data={er.data} chartSpec={er.chart_spec as ChartSpec} />
       )}
       {er?.columns && er.rows && (
         <table className="query-table">

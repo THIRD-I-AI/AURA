@@ -93,7 +93,7 @@ stale.
 - **Core logic** — `aurabackend/api_gateway/routers/`, `aurabackend/uasr/`,
   `aurabackend/pipeline/`, `aurabackend/shared/`.
 - **Non-obvious:** the counterfactual / financial-audit engine is NOT a separate
-  service — it runs in-process inside the gateway.
+  service: the gateway serves its routes and starts a process of its own to compute.
 
 # 🌿 Process (two-dev mode)
 

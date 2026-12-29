@@ -70,6 +70,7 @@
   --color-sunken: var(--bg-sunken);
   --color-raised: var(--bg-raised);
   --color-overlay: var(--bg-overlay);
+  --color-selected: var(--bg-selected);
   /* shadcn `card` surface — solid (not the translucent --card-bg rgba) so
      New-York cards read as opaque panels; paired with --color-card-foreground. */
   --color-card: var(--bg-surface);
@@ -137,7 +138,6 @@
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
   --color-chart-6: var(--chart-6);
-  --color-chart-7: var(--chart-7);
 
   /* ── Typography → tokens.css font stacks ── */
   --font-sans: var(--font-sans);

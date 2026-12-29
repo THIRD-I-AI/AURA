@@ -7,6 +7,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -71,7 +72,8 @@ async def test_a_receipt_describes_the_batch_without_containing_it(env):
     assert body["alerts"] == [{"type": "duplicates", "sha256": R.sha256_of(RESPONSE["alerts"][0])}]
     opened = body["canary"]["opened"][0]
     assert opened["status"] == "watching" and "batches_seen" not in opened and "reason" not in opened
-    assert "1250" not in str(receipt)  # no row data in the receipt
+    # No row data in the receipt. As a whole word: a digest in 1 receipt of 200 has these four digits (BUG-735).
+    assert not re.search(r"\b1250\b", str(receipt))
     assert "amount is not a number" not in str(receipt) and "1 duplicate key" not in str(receipt)
 
 
@@ -94,10 +96,10 @@ async def test_a_cell_value_quoted_in_a_reason_alert_or_watch_never_reaches_the_
 @pytest.mark.asyncio
 async def test_a_salt_in_the_response_keeps_the_reason_digests_unguessable_from_the_receipt_alone(env):
     response = copy.deepcopy(RESPONSE)
-    response["receipt_salt"] = "5d2e8c"
+    response["receipt_salt"] = "a grain of salt"
     receipt = await _issue(env, response)
     assert R.sha256_of("amount is not a number") not in json.dumps(receipt)  # what an unsalted receipt would show
-    assert "5d2e8c" not in json.dumps(receipt)
+    assert "a grain of salt" not in json.dumps(receipt)
     keys = env.public_keys()
     check = R.verify_receipt(receipt, keys, response=response, source_id="vendor_orders", mode="auto_heal_proven")
     assert check.valid and check.trusted, check.problems

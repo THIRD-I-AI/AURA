@@ -127,7 +127,10 @@ async def _get_meta_engine():
     global _meta_engine
     if _meta_engine is None:
         from sqlalchemy.ext.asyncio import create_async_engine
-        _meta_engine = create_async_engine(METADATA_DSN, future=True, pool_pre_ping=True)
+
+        from shared.sqlite_connection import connect_args
+        _meta_engine = create_async_engine(
+            METADATA_DSN, future=True, pool_pre_ping=True, connect_args=connect_args(METADATA_DSN))
     return _meta_engine
 
 

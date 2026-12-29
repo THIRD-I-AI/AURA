@@ -18,6 +18,7 @@ import asyncio
 import concurrent.futures
 import functools
 import hashlib
+import importlib.util
 import logging
 import math
 import os
@@ -54,14 +55,12 @@ from .sensitivity import compute_sensitivity_report, hidden_confounder_bias
 logger = logging.getLogger("aura.counterfactual.engine")
 
 
-# ── Optional dep ──────────────────────────────────────────────────────
+# ── Optional deps ─────────────────────────────────────────────────────
+#
+# BUG-733: only looked for here, and imported where they are used. The gateway imports this module
+# but computes nothing with it, and the two doubled its memory and tripled the time of its start.
 
-try:
-    from dowhy import CausalModel  # type: ignore
-    _DOWHY_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    CausalModel = None  # type: ignore[assignment]
-    _DOWHY_AVAILABLE = False
+_DOWHY_AVAILABLE = importlib.util.find_spec("dowhy") is not None
 
 
 def dowhy_available() -> bool:
@@ -74,17 +73,19 @@ def dowhy_available() -> bool:
 # model is correctly specified, the ATE estimate is consistent. Cross-
 # fitted nuisance models keep the asymptotic guarantees while shrinking
 # the finite-sample bias the linear-regression stub had on small n.
-try:
-    from econml.dr import ForestDRLearner, LinearDRLearner  # type: ignore
-    _ECONML_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    LinearDRLearner = None  # type: ignore[assignment]
-    ForestDRLearner = None  # type: ignore[assignment]
-    _ECONML_AVAILABLE = False
+_ECONML_AVAILABLE = importlib.util.find_spec("econml") is not None
 
 
 def econml_available() -> bool:
     return _ECONML_AVAILABLE
+
+
+def _load_libraries() -> None:
+    """Importing them takes seconds, which must not come out of the first method's time limit."""
+    if _DOWHY_AVAILABLE:
+        import dowhy  # noqa: F401
+    if _ECONML_AVAILABLE:
+        import econml.dr  # noqa: F401
 
 
 # ── Confidence scoring (deterministic, no LLM) ────────────────────────
@@ -409,6 +410,7 @@ def _run_one_econml_dr_learner(
         # linear DGPs but are unstable on the eval-gate's n=1000 with
         # only one or two control columns.
         import numpy as np
+        from econml.dr import LinearDRLearner
         from sklearn.linear_model import LinearRegression, LogisticRegression
 
         _seed_numpy(seed)
@@ -611,6 +613,7 @@ def _run_one_econml_forest_dr_learner(
     t0 = time.perf_counter()
     try:
         import numpy as np
+        from econml.dr import ForestDRLearner
         from sklearn.calibration import CalibratedClassifierCV
         from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
 
@@ -887,6 +890,8 @@ def _build_causal_model(
 ) -> Any:
     if not _DOWHY_AVAILABLE:
         raise RuntimeError("dowhy is not installed in this environment")
+    from dowhy import CausalModel
+
     edges = dag.get("edges", [])
     edge_lines = "\n".join(f'  "{src}" -> "{dst}";' for src, dst in edges)
     graph = f'digraph {{\n{edge_lines}\n}}'
@@ -1237,6 +1242,7 @@ async def run_estimators(
         timeout_s = _default_estimator_timeout_s()
     chosen: List[EstimatorMethod] = methods or list(_DOWHY_ESTIMATOR_METHODS.keys())
     loop = asyncio.get_event_loop()
+    await loop.run_in_executor(_ENGINE_EXECUTOR, _load_libraries)
 
     async def _one(m: EstimatorMethod) -> CounterfactualEstimate:
         seed = _seed_for(request_hash, m)
