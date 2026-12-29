@@ -45,6 +45,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase
 
+from shared.sqlite_connection import connect_args
+
 logger = logging.getLogger("aura.shared.audit_ledger")
 
 _MAX_APPEND_RETRIES = 8
@@ -113,10 +115,7 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         url = database_url()
-        connect_args: Dict[str, Any] = {}
-        if url.startswith("sqlite"):
-            connect_args["check_same_thread"] = False
-        _engine = create_async_engine(url, echo=False, future=True, connect_args=connect_args)
+        _engine = create_async_engine(url, echo=False, future=True, connect_args=connect_args(url))
         if url.startswith("sqlite"):
             # The ledger appends on every audit call, so it's the first
             # thing to hit "database is locked" under concurrent writers.

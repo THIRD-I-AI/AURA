@@ -6541,9 +6541,9 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Status:** fixed
 - **Found by:** the durations of the CI runs, 2026-12-24. The next day the limit ended "Backend Tests (Python 3.12)" of PR #874 at 92 %, with no test failed. `.github/workflows/ci.yml`, `aurabackend/tests/conftest.py`.
 - **Severity:** medium (a required check that the limit ends blocks the merge, and a slow runner is enough)
-- **Root cause:** each job ran its tests in one process, on a machine with four processors. Backend Tests took up to 35 minutes (limit 35), Causal Tests up to 28 (30) and Heal Accuracy up to 19 (20), and every pull request adds tests. Several processes would have disturbed each other: they shared the gateway's test database in the temporary folder, `data/audit_ledger.db`, `data/metadata.db` and the folder of the signing keys.
+- **Root cause:** each job ran its tests in one process, on a machine with four processors, and measured coverage with a trace function, with which the same tests take 2.6 times as long. Backend Tests took up to 35 minutes (limit 35), Causal Tests up to 28 (30) and Heal Accuracy up to 19 (20), and every pull request adds tests. Several processes would have disturbed each other: they shared the gateway's test database in the temporary folder, `data/audit_ledger.db`, `data/metadata.db` and the folder of the signing keys.
 - **Failure scenario:** as on PR #874: nothing is wrong, and the required check is "cancelled" after 35 minutes.
-- **Fix:** four processes a job. Each test process keeps its databases and keys in a folder of its own and removes it at the end. The accuracy benchmark deals its seeded trials over the processes; its report is the same as from one. The backend job no longer stops at the first failure, so one run shows them all, and it lists what it skipped and why.
+- **Fix:** four processes a job. Each test process keeps its databases and keys in a folder of its own and removes it at the end. The accuracy benchmark deals its seeded trials over the processes; its report is the same as from one. The backend job no longer stops at the first failure, so one run shows them all, and it lists what it skipped and why. Coverage goes through the monitoring that Python has from 3.12 on (`COVERAGE_CORE: sysmon`) and costs 2 % of the time; it reads the same, 90.4 %. On Python 3.11, which has no such monitoring, it is no longer measured a second time.
 - **Tests:** the suite itself, run in four processes in a fresh checkout. `test_per_source_cap_prevents_starvation_across_nodes` measured time, and failed beside other processes; it now waits for the events themselves.
 
 ## BUG-712: Tests in seven files run in no CI job
@@ -6615,3 +6615,19 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a shop's review text is cut to 280 characters in the middle of an emoji. The load fails with "internal error" and nothing says why. If the half character is in a column's name in the first load of a new source, `/uasr/ingest` accepts it, and every later load of that source fails until somebody records a new baseline.
 - **Fix:** every request to UASR is checked for half characters before anything else and refused with 422 and the text it stands in; the check takes 2 % of the time of a heal of 200,000 cells. A text counts as a whole number up to 308 digits, the most a float can hold; longer ones are held like any other text in a number column. `key_columns` must be a list of columns that the baseline has. A refusal that cannot repeat the value says what was wrong and where.
 - **Tests:** `tests/test_uasr_odd_json_bug731.py`, 31 cases; all of them fail on the old code.
+## BUG-735: A receipt test fails for no reason in 1 of 200 runs
+- **Status:** fixed
+- **Found by:** Streaming Tests of PR #877, 2026-12-29. `aurabackend/tests/test_uasr_receipts.py`.
+- **Severity:** low (tests only)
+- **Root cause:** the test looked for the digits of a cell, "1250", anywhere in the receipt. A digest can have them next to each other by chance: 8 of 1,500 receipts did.
+- **Fix:** the test looks for the value as a whole word, and the salt in another test of the file is a text that no digest can contain.
+- **Tests:** the two tests themselves.
+## BUG-736: A request that is cancelled while it reads leaves AURA's database locked for every writer
+- **Status:** fixed
+- **Found by:** Backend Tests (Python 3.12) of PR #875, 2026-12-29: the audit ledger stayed locked for four minutes, and two tests failed. The engines of `aurabackend/shared/audit_ledger.py`, `aurabackend/api_gateway/persistence.py`, `aurabackend/metadata_store/db.py`, `aurabackend/scheduler_service/repository.py` and `aurabackend/mcp_servers/aura_mcp_server.py`.
+- **Severity:** medium
+- **Root cause:** a SQLite connection that Python closes stays open in the background for as long as one of its cursors has not read to its end. When a request is cancelled in the middle of a `SELECT`, SQLAlchemy closes the connection, but the cursor is left to the garbage collector, and with it the read lock on the file. Until the collector comes by, every commit to that database fails with "database is locked" after five seconds, in every process.
+- **Failure scenario:** on the live site the gateway and UASR share the audit ledger, and UASR gives up on a ledger write after five seconds. If it does so while the write is still reading, and then has nothing to do, no audit can be chained: the gateway answers "signed and persisted but failed to chain", usually until UASR's next load. Only with SQLite, which development and the live site use.
+- **Measured:** ledger writes that were cancelled at random moments left the file locked in 20 of 219 cases, all of them among the 21 that were just reading; with the fix in none of 757. An idle process still held the lock when the measurement ended after 41 seconds. On GitHub's runners three tests failed this way in one of two runs of the old code, and none in two runs of the new.
+- **Fix:** `shared/sqlite_connection.py`, a connection that closes its cursors before it closes itself. Every SQLite engine uses it.
+- **Tests:** `tests/test_sqlite_connection_bug736.py`; `test_every_database_engine_lets_go_of_a_cancelled_read` in `tests/test_code_rules.py` refuses an engine without it.
