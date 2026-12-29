@@ -15,13 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { code: old, run: -m pytest tests/test_processes_bug733.py tests/test_audit_pool_recovery.py -q --tb=short --durations=6 }
-          - { code: new, run: -m pytest tests/test_processes_bug733.py tests/test_audit_pool_recovery.py -q --tb=short --durations=6 }
-          - { code: old, run: lab_live.py }
+          - { code: new, run: -m pytest tests/test_processes_bug733.py tests/test_audit_pool_recovery.py tests/test_no_process_pool_fanout.py tests/test_audit_log_gap_detection.py tests/test_audit_log_several_writers.py -q --tb=short --durations=6 }
+          - { code: old, run: -m pytest tests/test_processes_bug733.py -q --tb=line --durations=6 }
           - { code: new, run: lab_live.py }
-          - { code: old, run: lab_log.py 100 }
-          - { code: old, run: lab_log.py 5 }
           - { code: new, run: lab_log.py 100 }
+          - { code: old, run: lab_child.py }
+          - { code: new, run: lab_child.py }
     defaults:
       run:
         working-directory: aurabackend
@@ -37,5 +36,5 @@ jobs:
           pip install -r requirements.txt -r requirements-causal.txt -c constraints.txt
           pip install pytest pytest-asyncio
       - if: matrix.code == 'new'
-        run: git apply -p2 lab_new.patch && git status --short
+        run: git apply -p1 lab_new.patch && git status --short && grep -q _FORKING agents/dpc_verifier.py
       - run: python ${{ matrix.run }}

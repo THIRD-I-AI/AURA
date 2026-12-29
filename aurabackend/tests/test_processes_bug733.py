@@ -10,8 +10,11 @@ import importlib.util
 import logging
 import os
 import pickle
+import signal
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,9 +29,12 @@ from agents import dpc_verifier
 from counterfactual_service import audit_worker
 from counterfactual_service import main as m
 from counterfactual_service.schemas import CounterfactualQuery
+from shared import audit_log
+
+forks = pytest.mark.skipif(not dpc_verifier._CAN_FORK, reason="only Linux checks an answer in a forked process")
 
 
-@pytest.mark.skipif(not dpc_verifier._CAN_FORK, reason="only Linux checks an answer in a forked process")
+@forks
 def test_a_forked_child_does_not_close_a_connection_that_the_gateway_dropped():
     class Dropped:
         """In a circle of references, so that only the garbage collector can remove it."""
@@ -45,6 +51,31 @@ def test_a_forked_child_does_not_close_a_connection_that_the_gateway_dropped():
     finally:
         gc.enable()
         gc.collect()
+
+
+@forks
+def test_a_process_forked_while_a_request_is_logged_does_not_stop_the_log(tmp_path, monkeypatch):
+    sync, forked = os.fsync, []
+
+    def sync_and_fork(fd):
+        if not forked:
+            forked.append(os.fork())
+            if forked[0] == 0:
+                time.sleep(60)
+                os._exit(0)
+        sync(fd)
+
+    monkeypatch.setattr(audit_log.os, "fsync", sync_and_fork)
+    writer = audit_log._AuditWriter(tmp_path, "gateway")
+    try:
+        writer.append("request", {"path": "/one"})
+        second = threading.Thread(target=writer.append, args=("request", {"path": "/two"}), daemon=True)
+        second.start()
+        second.join(10)
+        assert not second.is_alive()
+    finally:
+        os.kill(forked[0], signal.SIGKILL)
+        os.waitpid(forked[0], 0)
 
 
 def _what_it_got() -> dict:
