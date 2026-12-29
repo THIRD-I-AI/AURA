@@ -51,5 +51,9 @@ if __name__ == "__main__":
         while job and (state := (ask("GET", f"/api/v1/counterfactual/jobs/{job['job_id']}")[1] or {}).get("state")) in ("queued", "running", None) and time.time() - t < 200: time.sleep(1)
         print(f"audit {state} after {time.time() - t:.0f} s", flush=True)
         print(subprocess.run("ss -tnp '( sport = :8000 )' | cut -c1-200", shell=True, capture_output=True, text=True).stdout, flush=True)
-        minute("after the first audit", 45)
+        for n in (1, 2):
+            time.sleep(8)  # longer than the 5 seconds after which the gateway closes a connection that nobody uses
+            got = at_once(12)
+            print(f"RESULT {n}. burst of 12 at once after the first audit: {sum(r[0] != 200 for r in got)} got no answer", flush=True)
+        minute("after the first audit", 30)
     os._exit(0)
