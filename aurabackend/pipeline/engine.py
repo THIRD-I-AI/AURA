@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
-from pipeline import fill_missing
+from pipeline import fill_missing, step_values
 from pipeline.models import (
     STEP_SETTINGS,
     Pipeline,
@@ -179,6 +179,11 @@ _AGGREGATE_FUNCTIONS = frozenset({
     "SUM", "AVG", "COUNT", "MIN", "MAX", "MEDIAN", "MODE",
     "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
     "FIRST", "LAST", "ANY_VALUE", "STRING_AGG", "ARRAY_AGG", "BOOL_AND", "BOOL_OR",
+})
+# Those that go by the size of the values.
+_CALCULATIONS = frozenset({
+    "SUM", "AVG", "MIN", "MAX", "MEDIAN",
+    "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
 })
 from shared.storage.base import tenant_slug  # noqa: E402
 
@@ -796,6 +801,24 @@ class PipelineEngine:
         def _columns() -> Dict[str, str]:
             return {r[0]: r[1] for r in conn.execute(f"DESCRIBE {chain}SELECT * FROM {_q(prev)}").fetchall()}
 
+        def _named(column: str) -> Dict[str, str]:
+            return {c: kind for c, kind in _columns().items() if c.lower() == str(column).lower()}
+
+        def _values(column: str, ordered: bool = False, numbers: bool = False) -> step_values.Values:
+            read = step_values.read(conn, chain, prev, _named(column), ordered=ordered)
+            values = next(iter(read.values()), step_values.Values(_q(column), ""))
+            if values.unclear is not None and (ordered or numbers):
+                raise _bad(f"{column!r} is text such as {values.unclear!r}, which does not count as a number or a date. "
+                           "Turn it into one in a step before this one")
+            return values
+
+        def _argument(function: str, column: str) -> str:
+            if column == "*":
+                return "*"
+            if function == "COUNT" or function in _CALCULATIONS:
+                return _values(column, ordered=function != "COUNT").sql
+            return _q(column)
+
         if t == StepType.FILTER:
             condition = str(cfg.get("condition") or "").strip()
             if condition:
@@ -809,20 +832,31 @@ class PipelineEngine:
             allowed_ops = {"=", "!=", "<>", ">", "<", ">=", "<=", "LIKE", "NOT LIKE", "IN", "NOT IN", "IS NULL", "IS NOT NULL"}
             if str(op).upper() not in allowed_ops:
                 raise _bad(f"unsupported operator {op!r}")
-            if op.upper() in ("IS NULL", "IS NOT NULL"):
-                return f'SELECT * FROM {_q(prev)} WHERE {_q(col)} {op}'
-            if op.upper() in ("IN", "NOT IN"):
+            op = op.upper()
+            if op in ("IS NULL", "IS NOT NULL"):
+                return f"SELECT * FROM {_q(prev)} WHERE {_values(col).sql} {op}"
+            if op in ("LIKE", "NOT LIKE"):
+                return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op} {quote_literal(val)}"
+            items = [val]
+            if op in ("IN", "NOT IN"):
                 # BUG-475: IN needs a parenthesised list; one quoted scalar was a parser
                 # error, so every IN / NOT IN filter (which the generator advertises) failed.
                 if isinstance(val, (list, tuple)):
                     items = [str(v) for v in val if v is not None]
                 else:
                     items = [v.strip() for v in str(val).split(",") if v.strip()]
-                literals = [quote_literal(v) for v in items]
-                if not literals:
-                    raise _bad(f"no values for {op.upper()}")
-                return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op.upper()} ({', '.join(literals)})"
-            return f"SELECT * FROM {_q(prev)} WHERE {_q(col)} {op} {quote_literal(val)}"
+                if not items:
+                    raise _bad(f"no values for {op}")
+            ordered = op in (">", "<", ">=", "<=")
+            numbers = all(map(step_values.is_number, items))
+            # Whoever looks for the "N/A" itself compares text.
+            values = _values(col, ordered, numbers) if ordered or numbers else step_values.Values(_q(col), "")
+            if ordered and numbers and values.kind == "VARCHAR" and not step_values.only_codes(
+                    conn, chain, prev, col, str(val).strip()):
+                raise _bad(f"{col!r} is text, which is neither more nor less than the number {val}. "
+                           "Turn it into numbers in a step before this one")
+            compared = ", ".join(step_values.literal(v, values.kind) for v in items)
+            return f"SELECT * FROM {_q(prev)} WHERE {values.sql} {op} {f'({compared})' if op.endswith('IN') else compared}"
 
         elif t == StepType.SORT:
             col = cfg.get("column", "")
@@ -831,7 +865,7 @@ class PipelineEngine:
                 raise _bad("no column")
             if direction not in ("ASC", "DESC"):
                 raise _bad(f"unsupported direction {direction!r}")
-            return f'SELECT * FROM {_q(prev)} ORDER BY {_q(col)} {direction}'
+            return f"SELECT * FROM {_q(prev)} ORDER BY {_values(col, ordered=True).sql} {direction}"
 
         elif t == StepType.DROP_COLUMNS:
             columns = cfg.get("columns", [])
@@ -871,7 +905,14 @@ class PipelineEngine:
             allowed_types = {"INTEGER", "VARCHAR", "DOUBLE", "BOOLEAN", "DATE", "TIMESTAMP", "BIGINT", "FLOAT", "TEXT"}
             if str(new_type).upper() not in allowed_types:
                 raise _bad(f"unsupported type {new_type!r} (allowed: {', '.join(sorted(allowed_types))})")
-            return f"SELECT * REPLACE (CAST({_q(col)} AS {new_type.upper()}) AS {_q(col)}) FROM {_q(prev)}"
+            value, new_type = _q(col), new_type.upper()
+            if new_type not in ("VARCHAR", "TEXT"):
+                value, kind, _ = _values(col)
+                if kind == "VARCHAR":
+                    to_number = step_values.NUMBER_TYPE.fullmatch(new_type)
+                    text = step_values.castable(conn, chain, prev, col) if to_number else _q(col)
+                    value = f"CASE WHEN {step_values.has_no_value(col)} THEN NULL ELSE {text} END"
+            return f"SELECT * REPLACE (CAST({value} AS {new_type}) AS {_q(col)}) FROM {_q(prev)}"
 
         elif t == StepType.FILL_MISSING:
             col = str(cfg.get("column") or "")
@@ -881,26 +922,25 @@ class PipelineEngine:
                 raise _bad("no column")
             if strategy not in fill_missing.STRATEGIES:
                 raise _bad(f"unsupported strategy {strategy!r} (allowed: {', '.join(fill_missing.STRATEGIES)})")
-            types = _columns()
+            types = _columns() if col == "*" else _named(col)
+            if not types:
+                raise _bad(f"there is no column {col!r}")
+            columns = step_values.read(conn, chain, prev, types)
             if col == "*":
                 # A column without gaps keeps its type, and a table without any is left as it is.
-                counts = ", ".join(f"count(*) > count({_q(c)})" for c in types)
+                counts = ", ".join(f"count(*) > count({values.sql})" for values in columns.values())
                 # Read to the end: after a PIVOT in the chain, a result left open makes DuckDB
                 # refuse the next statement on the locked connection.
                 gaps = conn.execute(f"{chain}SELECT {counts} FROM {_q(prev)}").fetchall()[0]
-                types = {c: kind for (c, kind), gap in zip(types.items(), gaps) if gap}
-            else:
-                types = {c: kind for c, kind in types.items() if c.lower() == col.lower()}
-                if not types:
-                    raise _bad(f"there is no column {col!r}")
+                columns = {c: values for (c, values), gap in zip(columns.items(), gaps) if gap}
             fills = []
-            for c, kind in types.items():
+            for c, values in columns.items():
                 try:
-                    fill = fill_missing.fill_value(conn, c, kind, strategy, value, named=col != "*")
+                    fill = fill_missing.fill_value(conn, c, values, strategy, value, named=col != "*")
                 except ValueError as exc:
                     raise _bad(str(exc)) from None
                 if fill is not None:
-                    fills.append(f"COALESCE({_q(c)}, {fill}) AS {_q(c)}")
+                    fills.append(f"COALESCE({values.sql}, {fill}) AS {_q(c)}")
             return f"SELECT * REPLACE ({', '.join(fills)}) FROM {_q(prev)}" if fills else None
 
         elif t == StepType.DEDUPLICATE:
@@ -913,9 +953,9 @@ class PipelineEngine:
         elif t == StepType.AGGREGATE:
             group_by = cfg.get("group_by", [])
             aggregations = cfg.get("aggregations", [])
-            if not group_by or not aggregations:
-                raise _bad("group_by and aggregations are both required")
-            gb_cols = ", ".join(f'{_q(c)}' for c in group_by if c)
+            if not aggregations:
+                raise _bad("no aggregations")
+            groups = [_q(c) for c in group_by or [] if c]
             agg_parts = []
             for agg in aggregations:
                 func = str(agg.get("function") or "").strip().upper()
@@ -925,9 +965,9 @@ class PipelineEngine:
                     raise _bad(f"unsupported aggregate function {func!r}")
                 if col == "*" and func != "COUNT":
                     raise _bad(f"no column for {func}")
-                col_ref = f'{_q(col)}' if col != "*" else "*"
-                agg_parts.append(f"{func}({col_ref}) AS {_q(alias)}")
-            return f"SELECT {gb_cols}, {', '.join(agg_parts)} FROM {_q(prev)} GROUP BY {gb_cols}"
+                agg_parts.append(f"{func}({_argument(func, col)}) AS {_q(alias)}")
+            by = f" GROUP BY {', '.join(groups)}" if groups else ""
+            return f"SELECT {', '.join(groups + agg_parts)} FROM {_q(prev)}{by}"
 
         elif t == StepType.JOIN:
             join_type = cfg.get("join_type", "INNER").upper()
@@ -967,7 +1007,7 @@ class PipelineEngine:
             elif function in ("SUM", "AVG", "MIN", "MAX", "LAG", "LEAD", "COUNT"):
                 if not col and function != "COUNT":
                     raise _bad(f"no column for {function}")
-                argument = _q(col) if col else "*"
+                argument = _argument(function, col or "*")
             else:
                 raise _bad(f"unsupported window function {function!r}")
             partition_clause = ""
@@ -975,7 +1015,7 @@ class PipelineEngine:
                 pb = ", ".join(f'{_q(c)}' for c in partition_by if c)
                 partition_clause = f"PARTITION BY {pb} " if pb else ""
             return (
-                f'SELECT *, {function}({argument}) OVER ({partition_clause}ORDER BY {_q(order_by)}) '
+                f'SELECT *, {function}({argument}) OVER ({partition_clause}ORDER BY {_values(order_by, ordered=True).sql}) '
                 f'AS {_q(alias)} FROM {_q(prev)}'
             )
 
@@ -990,7 +1030,7 @@ class PipelineEngine:
                 raise _bad("values_column and pivot_column are both required")
             return (
                 f'PIVOT {_q(prev)} ON {_q(pivot_col)} '
-                f'USING {agg_func}({_q(values_col)})'
+                f'USING {agg_func}({_argument(agg_func, values_col)})'
             )
 
         elif t == StepType.UNPIVOT:

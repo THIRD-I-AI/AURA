@@ -1842,7 +1842,7 @@ const TransformStepCard: React.FC<TransformStepCardProps> = ({
 
         {type === 'aggregate' && (
           <>
-            <ColumnsField label="One row for each" value={listOf(config.group_by)} columns={columns} onChange={group_by => set({ group_by })} />
+            <ColumnsField label="One row for each (none chosen: one for the whole table)" value={listOf(config.group_by)} columns={columns} onChange={group_by => set({ group_by })} />
             {calculations.map((c, i) => (
               <div key={i} className={CONFIG_ROW}>
                 <SelectField

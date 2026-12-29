@@ -127,7 +127,7 @@ describe('Visual Builder steps (BUG-714, BUG-715)', () => {
     await openBuilder();
     await add('Custom SQL');
     const step = await add('Aggregate');
-    const groups = step.getByLabelText('One row for each, separated by commas');
+    const groups = step.getByLabelText(/^One row for each/);
     await user.type(groups, 'shop, city');
     expect(groups).toHaveValue('shop, city');
     await user.type(step.getByLabelText('Of'), 'price');
