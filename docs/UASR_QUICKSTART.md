@@ -65,6 +65,7 @@ change. From another language, or with plain `requests`, send `"mode": "quaranti
 **Alerts.** Repeated ids are reported most reliably when you name the key
 (`metadata={"key_columns": ["order_id"]}` on the baseline): with a declared key every keyed
 duplicate in the benchmark was caught, and without one a few repeated rows on a small table can pass unreported.
+A name that is no column of the baseline's rows is refused.
 A volume change is reported only for complete runs: put `metadata={"complete_run": True}` on the baseline and on the
 batch, and the run sizes must differ a lot (a hundredfold).
 

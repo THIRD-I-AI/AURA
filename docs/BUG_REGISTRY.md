@@ -6603,3 +6603,15 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Measured** on Linux with the gateway's own code. The log stopped at 4 of 554 audit starts with 5 requests a second, and at 85 of 761 with 100; with the fix at none of 1,689 with 100. 38 of 5,334 copies hung in the garbage collector; with the collector held back, none of 9,788.
 - **Fix:** audits run in a process that starts from nothing ("spawn"), also those from the Counterfactuals screen, which the gateway used to compute itself. The gateway no longer loads the statistics libraries: it needs 359 MB instead of 705 and starts in 3 seconds instead of 5 to 8. The log is unlocked explicitly. The chat's cross-check is still a copy, because it has to be quick, but its child leaves alone what the gateway left behind. An own-file audit after the Counterfactuals screen takes 3 seconds instead of 33, with every method.
 - **Tests:** `tests/test_processes_bug733.py`, two of them on Linux only; `test_no_service_starts_a_copy_of_itself` in `tests/test_code_rules.py` refuses the next one.
+## BUG-731: UASR answers some valid JSON with "internal error": half an emoji, a number of 4,301 digits, a key that is no list
+- **Status:** fixed
+- **Found by:** 28 odd but valid requests sent to every endpoint while BUG-698 was reworked, 2026-12-29. `aurabackend/uasr/service.py`, `aurabackend/uasr/actuator_agent.py`, `aurabackend/shared/middleware.py`.
+- **Severity:** medium
+- **Root cause:** three kinds of value got past the door and failed further in:
+  1. Half of an emoji (`"\ud83d"`), which a text ends in when it was cut by its length. JSON can hold it and UTF-8 cannot, so the receipt, the label check or the answer itself failed.
+  2. A text of more than 4,300 digits in a number column: Python refuses to read it as a number.
+  3. `key_columns` that is no list. (A name that no column has, or a single text instead of a list, was ignored without a word, and with it the duplicate check that the caller had asked for.)
+  And in every service, the refusal of a request with NaN or half an emoji in it became a 500, because FastAPI's answer repeats the value.
+- **Failure scenario:** a shop's review text is cut to 280 characters in the middle of an emoji. The load fails with "internal error" and nothing says why. If the half character is in a column's name in the first load of a new source, `/uasr/ingest` accepts it, and every later load of that source fails until somebody records a new baseline.
+- **Fix:** every request to UASR is checked for half characters before anything else and refused with 422 and the text it stands in; the check takes 2 % of the time of a heal of 200,000 cells. A text counts as a whole number up to 308 digits, the most a float can hold; longer ones are held like any other text in a number column. `key_columns` must be a list of columns that the baseline has. A refusal that cannot repeat the value says what was wrong and where.
+- **Tests:** `tests/test_uasr_odd_json_bug731.py`, 31 cases; all of them fail on the old code.

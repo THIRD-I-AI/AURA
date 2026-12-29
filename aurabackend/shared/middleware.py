@@ -13,11 +13,14 @@ Usage:
 from __future__ import annotations
 
 import hmac
+import json
 import time
 import uuid
 from typing import Callable
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -677,6 +680,16 @@ def register_exception_handlers(app: FastAPI) -> None:
         resp = JSONResponse(status_code=exc.status_code, content=payload)
         _apply_security_headers(resp)
         return resp
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_invalid_request(request: Request, exc: RequestValidationError):
+        """FastAPI's answer repeats what it refuses. NaN and half of an emoji cannot be written in one, and the
+        refusal became a 500 (BUG-731): then the answer says what was wrong and where."""
+        try:
+            return await request_validation_exception_handler(request, exc)
+        except ValueError:
+            errors = [{part: error[part] for part in ("type", "loc", "msg")} for error in exc.errors()]
+            return Response(json.dumps({"detail": errors}), status_code=422, media_type="application/json")
 
     @app.exception_handler(Exception)
     async def _handle_unhandled(request: Request, exc: Exception):
