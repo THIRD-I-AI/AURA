@@ -1,32 +1,23 @@
 #!/usr/bin/env bash
 #
-# AURA — atomically bring the box to the latest main + latest images.
+# AURA — bring the box to one build: its images, and this repo's deploy files (docker-compose.yml, Caddyfile)
+# at the commit those images were built from.
 #
-# WHY THIS EXISTS: a redeploy here is really two independent steps — (1) git
-# pull/checkout this repo (docker-compose.yml, Caddyfile, env-var wiring for
-# new features) and (2) `docker compose pull && up -d` (new application
-# images). Confirmed live 2026-09-02 (docs/BUG_REGISTRY.md BUG-015): on
-# 2026-08-31 someone did step 2's `.env` half (AURA_TAG pinned -> latest) but
-# never ran step 1, so the box's docker-compose.yml stayed frozen 15 days
-# behind main even after the tag fix — new services, new env vars (e.g.
-# BUG-013's UASR_APPROVAL_TIMEOUT_SECONDS) silently couldn't exist because the
-# checked-out compose file had never heard of them. There is no CI/CD
-# auto-deploy (`.github/workflows/cd.yml` only builds+pushes images to GHCR,
-# never touches this box) and no working cron/systemd-timer redeploy either —
-# this script exists so a human redeploy is one atomic action instead of a
-# two-step sequence that's easy to do half of.
+# WHY THE IMAGES DECIDE: these used to be two steps that each found "the newest" for themselves, and twice the
+# box ran new images with an old compose file: once because one step was forgotten (BUG-015), once because its
+# clone fetched a feature branch, so `origin/main` never moved (BUG-705).
 #
 # USAGE (from anywhere; cd's into the repo root itself):
-#   ./redeploy.sh              # deploy origin/main
-#   ./redeploy.sh v0.1.5       # deploy a specific tag/branch/commit instead
+#   ./redeploy.sh              # the build that AURA_TAG in .env names: `latest`, or one commit's (README.md)
 #
 # Exits non-zero and leaves the box UNCHANGED (git checkout only moves after
-# a clean fetch; containers only recreate after a successful image pull) if
+# a successful image pull and a clean fetch; containers only recreate last) if
 # any step fails — never leaves a half-applied redeploy the way the Aug 31
 # incident did.
 set -euo pipefail
 
-REF="${1:-origin/main}"
+[ $# -eq 0 ] || { echo "redeploy.sh takes no arguments: AURA_TAG in .env names the build" >&2; exit 2; }
+
 REPO_ROOT="${AURA_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 COMPOSE_DIR="$REPO_ROOT/deploy/aws-free-tier"
 
@@ -36,7 +27,7 @@ COMPOSE_DIR="$REPO_ROOT/deploy/aws-free-tier"
 if [ -z "${AURA_REDEPLOY_COPY:-}" ]; then
     copy="$(mktemp /tmp/aura-redeploy.XXXXXX.sh)"
     cp "${BASH_SOURCE[0]}" "$copy"
-    AURA_REDEPLOY_COPY="$copy" AURA_REPO_ROOT="$REPO_ROOT" exec bash "$copy" "$@"
+    AURA_REDEPLOY_COPY="$copy" AURA_REPO_ROOT="$REPO_ROOT" exec bash "$copy"
 fi
 trap 'rm -f "$AURA_REDEPLOY_COPY"' EXIT
 
@@ -55,19 +46,7 @@ UP_TIMEOUT=300
 sudo git config --global --get-all safe.directory | grep -qxF "$REPO_ROOT" \
     || sudo git config --global --add safe.directory "$REPO_ROOT"
 
-echo "==> Fetching..."
-cd "$REPO_ROOT"
-sudo timeout "$FETCH_TIMEOUT" git fetch origin
-
-echo "==> Checking out $REF..."
-sudo git checkout "$REF"
-DEPLOYED_SHA="$(sudo git rev-parse HEAD)"
-
 cd "$COMPOSE_DIR"
-
-# BUG-581: the disaster-recovery copy of .env must follow every change to it. A
-# failure is reported but never blocks the deploy.
-./env-backup.sh || echo "!! .env's SSM copy was not refreshed (see above); deploy continues" >&2
 
 # BUG-341: nothing ever removed superseded images, so each deploy left another
 # full set (the causal image alone is GBs) until a pull failed for lack of disk
@@ -78,6 +57,18 @@ sudo docker image prune -af --filter "until=24h" >/dev/null || true
 
 echo "==> Pulling images..."
 sudo timeout "$PULL_TIMEOUT" docker compose pull
+
+image="$(sudo docker compose config --images api_gateway)"
+COMMIT="$(sudo docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" | sed -n 's/^AURA_GIT_SHA=//p')"
+
+# By its id: whatever branch this clone was set up to follow, the commit is found.
+echo "==> Checking out ${COMMIT:?$image does not say which commit it was built from}..."
+sudo timeout "$FETCH_TIMEOUT" git fetch origin "$COMMIT"
+sudo git checkout "$COMMIT"
+
+# BUG-581: the disaster-recovery copy of .env must follow every change to it. A
+# failure is reported but never blocks the deploy.
+./env-backup.sh || echo "!! .env's SSM copy was not refreshed (see above); deploy continues" >&2
 
 echo "==> Recreating containers..."
 sudo timeout "$UP_TIMEOUT" docker compose up -d
@@ -91,12 +82,12 @@ for _ in $(seq 1 150); do
     gateway="$(sudo docker compose ps -q api_gateway 2>/dev/null || true)"
     status="$(sudo docker inspect --format '{{.State.Health.Status}}' "$gateway" 2>/dev/null || true)"
     if [ "$status" = "healthy" ]; then
-        echo "==> Redeployed. HEAD is now $DEPLOYED_SHA"
+        echo "==> Redeployed. Images and deploy files are at $COMMIT"
         exit 0
     fi
     sleep 2
 done
 
 echo "!! Gateway container did not report healthy within 300s after redeploy (last status: ${status:-none})." >&2
-echo "!! HEAD is $DEPLOYED_SHA — check 'docker compose logs' before assuming this deploy is good." >&2
+echo "!! Images and deploy files are at $COMMIT — check 'docker compose logs' before assuming this deploy is good." >&2
 exit 1

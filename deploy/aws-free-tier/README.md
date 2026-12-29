@@ -171,35 +171,23 @@ Two things that will surprise you if nobody says them out loud:
 
 ```sh
 docker compose logs -f api_gateway     # logs
-./redeploy.sh                          # bring the box to origin/main + latest images (see below)
+./redeploy.sh                          # bring the box to the build that AURA_TAG names (see below)
 docker stats --no-stream               # memory headroom — the number that matters
 ```
 
 ### Redeploying
 
-`AURA_TAG=latest` — `cd.yml` builds and pushes a fresh `latest-*` image on
-every merge to `main`, but that alone never reaches this box on its own. A
-full redeploy is really two independent steps (pull this repo for
-`docker-compose.yml`/`Caddyfile` changes, then pull+recreate the containers
-for new images) — doing only one half is exactly how the box went 15 days
-stale in 2026-08-31/09-02 (see `docs/BUG_REGISTRY.md` BUG-015: an `.env` tag
-fix landed without the matching `git checkout`, so new services and env vars
-silently couldn't exist). `redeploy.sh` does both atomically and refuses to
-leave a half-applied deploy:
+`cd.yml` publishes a set of images for every merge to `main` that changes more
+than text: as `latest`, and under the id of the commit. `AURA_TAG` in `.env`
+says which set this server runs. `redeploy.sh` pulls it, checks out the commit
+that the images were built from (for `docker-compose.yml` and `Caddyfile`) and
+recreates the containers that changed. So the images and the deploy files always
+belong together. They did not twice: see `docs/BUG_REGISTRY.md`, BUG-015 and
+BUG-705.
 
-```sh
-./redeploy.sh                # deploy origin/main
-./redeploy.sh v0.1.5         # deploy a specific tag/branch/commit
-```
-
-This box polls it via cron every 15 minutes (still no push-based CI/CD —
-this is pull-based, so the worst-case staleness is now ~15 minutes, not
-weeks). Idempotent by construction: `git checkout` onto an unchanged ref and
-`docker compose up -d` against unchanged images/config are both no-ops, so
-running it constantly does not restart healthy containers or cause
-unnecessary downtime. `flock -n` skips a run outright rather than queuing if
-a previous run is still in flight (a slow image pull, say), so runs never
-stack up:
+Cron runs it every 15 minutes, which is how a merge reaches the server. A run
+that finds nothing new changes nothing and restarts nothing. `flock -n` skips a
+run while the one before is still busy, for example with a slow image pull:
 
 ```sh
 crontab -l   # confirm what's actually scheduled -- don't trust this README
@@ -303,11 +291,12 @@ runs; the t4g.small counts against the free trial's hours).
 
 ### Rolling back a bad deploy
 
-`.env` pins `AURA_TAG=latest` (moving), so rolling back means checking out the
-last known-good git ref AND its matching image tag together — `redeploy.sh`
-does both atomically, same as a forward deploy:
+Every build of `main` keeps its images under the full id of its commit. Take the
+id of the last good one from the list of commits on GitHub:
 
 ```sh
-./redeploy.sh v0.1.4                              # last known-good release tag, or...
-sed -i 's/^AURA_TAG=.*/AURA_TAG=v0.1.4/' .env && ./redeploy.sh v0.1.4   # if that tag's images aren't under `latest`
+sed -i 's/^AURA_TAG=.*/AURA_TAG=<full commit id>/' .env && ./redeploy.sh
 ```
+
+The server stays on that build, with its deploy files, until `AURA_TAG=latest` is
+back. Builds from before BUG-711 was fixed have no images under their own id.
