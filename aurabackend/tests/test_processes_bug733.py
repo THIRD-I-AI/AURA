@@ -11,6 +11,7 @@ import logging
 import os
 import pickle
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -77,6 +78,46 @@ def test_a_process_forked_while_a_request_is_logged_does_not_stop_the_log(tmp_pa
     finally:
         os.kill(forked[0], signal.SIGKILL)
         os.waitpid(forked[0], 0)
+
+
+@forks
+def test_the_visitor_learns_of_a_closed_connection_while_an_answer_is_checked(tmp_path):
+    """BUG-737: the child had it open, too, so the proxy in front sent the next request into it."""
+    running, go_on = tmp_path / "running", tmp_path / "go on"
+
+    def check():
+        running.touch()
+        while not go_on.exists():
+            time.sleep(0.01)
+        return "checked"
+
+    gateway, visitor = socket.socketpair()
+    visitor.settimeout(5)
+    with ThreadPoolExecutor(max_workers=1) as other:
+        answer = other.submit(dpc_verifier._run_in_capped_child, check, 60)
+        try:
+            while not running.exists() and not answer.done():
+                time.sleep(0.01)
+            gateway.close()
+            assert visitor.recv(1) == b""
+        finally:
+            go_on.touch()
+        assert answer.result() == "checked"
+
+
+def test_the_visitor_learns_of_a_closed_connection_while_an_audit_process_lives(monkeypatch):
+    """BUG-737: on the live site single requests got no answer after the first audit since a start."""
+    monkeypatch.setattr(audit_worker, "_POOL", None)
+    monkeypatch.setenv("AUDIT_POOL_WORKERS", "1")
+    gateway, visitor = socket.socketpair()
+    visitor.settimeout(5)
+    pool = audit_worker.get_audit_pool()
+    try:
+        assert pool.submit(os.getpid).result(timeout=240) != os.getpid()
+        gateway.close()
+        assert visitor.recv(1) == b""
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def _what_it_got() -> dict:

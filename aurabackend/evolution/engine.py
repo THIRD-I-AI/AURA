@@ -140,7 +140,6 @@ class EvolutionEngine:
                 await self._analyse_failures(db, cycle_id)
                 await self._analyse_slow_patterns(db, cycle_id)
                 await self._promote_validated_proposals(db, cycle_id)
-                await self._persist_hu_snapshot(db, cycle_id)
                 await db.commit()
                 logger.info("Evolution cycle #%d complete", self._cycle_count)
             except Exception as exc:
@@ -302,29 +301,6 @@ class EvolutionEngine:
             )
             logger.info("Improvement deployed: %s -> %s", proposal.target, proposal.id)
 
-    # ── Persist Hᵤ snapshot ────────────────────────────────────────
-
-    async def _persist_hu_snapshot(self, db: AsyncSession, cycle_id: str) -> None:
-        """Save a periodic Hᵤ snapshot to the HealingMetric table."""
-        try:
-            from uasr.models import HealingMetric
-            from uasr.service import _tracker
-            report = _tracker.compute()
-            now = datetime.now(timezone.utc)
-            snapshot = HealingMetric(
-                domain="global",
-                period_start=now - timedelta(seconds=self._interval),
-                period_end=now,
-                total_drift_events=report.total_events,
-                resolved_anomalies=report.resolved_events,
-                avg_latency_seconds=report.global_avg_latency,
-                recovery_rate=report.global_resolution_rate,
-                hu_score=report.hu_score,
-            )
-            db.add(snapshot)
-        except Exception as exc:
-            logger.debug("Could not snapshot Hᵤ (UASR may not be running): %s", exc)
-
     # ── LLM: generate improvement proposal ────────────────────────
 
     async def _generate_improvement_proposal(
@@ -478,7 +454,6 @@ class EvolutionEngine:
                 await self._analyse_failures(db, cycle_id)
                 await self._analyse_slow_patterns(db, cycle_id)
                 await self._promote_validated_proposals(db, cycle_id)
-                await self._persist_hu_snapshot(db, cycle_id)
                 await db.commit()
                 return {"status": "completed", "cycle_id": cycle_id,
                         "total_cycles": self._cycle_count}

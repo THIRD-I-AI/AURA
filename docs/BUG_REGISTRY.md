@@ -6640,3 +6640,38 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Measured:** ledger writes that were cancelled at random moments left the file locked in 20 of 219 cases, all of them among the 21 that were just reading; with the fix in none of 757. An idle process still held the lock when the measurement ended after 41 seconds. On GitHub's runners three tests failed this way in one of two runs of the old code, and none in two runs of the new.
 - **Fix:** `shared/sqlite_connection.py`, a connection that closes its cursors before it closes itself. Every SQLite engine uses it.
 - **Tests:** `tests/test_sqlite_connection_bug736.py`; `test_every_database_engine_lets_go_of_a_cancelled_read` in `tests/test_code_rules.py` refuses an engine without it.
+
+## BUG-737: After the first audit since a start, single requests never get an answer
+- **Status:** fixed
+- **Found by:** the live checks right after a deploy, 2026-12-29: two requests got no answer within 15 and 30 seconds, while the site answered others in between. `aurabackend/counterfactual_service/audit_worker.py`, `aurabackend/agents/dpc_verifier.py`.
+- **Severity:** high
+- **Root cause:** a forked audit process has a copy of every connection that the gateway has open at that moment. The gateway closes a connection after five idle seconds, but a connection ends only when no process has it open any more, so Caddy, the proxy in front, does not learn of it. It sends one of the next requests there, and nobody reads it.
+- **Failure scenario:** somebody runs the first audit after a start, or the first one after the audit process was replaced. Of the requests that follow, by anybody, as many hang as Caddy had connections open at that moment, each until the visitor gives up. All others are answered at once, and the gateway's log shows nothing.
+- **Measured** on Linux with the gateway behind Caddy, as on the live server: with the forked process, 6 of the 90 requests after the first audit had no answer after 20 seconds; with a process that starts from nothing, none of 90.
+- **Fix:** the audit process has none of the gateway's connections since BUG-733. The chat's cross-check still is a copy and had them for as long as it ran, five seconds at most; it now closes them first.
+- **Tests:** two in `tests/test_processes_bug733.py`: the other end of a connection learns that it was closed while an audit process lives, and while an answer is checked (on Linux only).
+
+## BUG-738: The evolution loop runs where it is switched off, and records a healing score of zero every hour
+- **Status:** fixed
+- **Found by:** measuring what stops the gateway's event loop in a local copy of the live version, 2026-12-29. `aurabackend/api_gateway/main.py`, `aurabackend/evolution/engine.py`.
+- **Severity:** medium
+- **Root cause:** `AURA_DISABLED_ROUTERS` switched the routes of a family off, but the gateway started the evolution engine's loop all the same. One of its steps imported UASR's service into the gateway to read the healing score. UASR is a process of its own, so the tracker in the gateway's copy has never seen an event.
+- **Failure scenario:** the live gateway loads all of UASR on its event loop after every start, about a second on a developer's computer, for a family that the server switches off. Where both services share one database, as in the production install, `GET /uasr/metrics/history` gets a line every hour that says that no event was ever recorded and nothing repaired.
+- **Fix:** the loop starts only where the family is on, and the step is gone.
+- **Tests:** `tests/test_gateway_start_bug738.py`.
+
+## BUG-739: The first question after a start stops the gateway for every other request
+- **Status:** fixed
+- **Found by:** the same measurement, 2026-12-29. `aurabackend/api_gateway/main.py`, `aurabackend/shared/llm_provider.py`.
+- **Severity:** medium
+- **Root cause:** the AI provider is chosen at its first use. That loads the libraries of all providers with a key and asks whether an Ollama server runs on the same computer. Chat and "AI pipelines" did it on the event loop.
+- **Failure scenario:** somebody asks the first question after a start, and nobody else gets an answer until the choice is made: 5.6 seconds in a local copy of the live version. On the live server, the first question after the last start took 1.9 seconds in all.
+- **Fix:** the gateway chooses the provider in a thread as soon as it has started. Only a question that comes before that is done still makes the choice itself.
+- **Tests:** `tests/test_gateway_start_bug738.py`.
+
+## BUG-740: The healing history is always empty
+- **Status:** open
+- **Found by:** fixing BUG-738, 2026-12-29. `aurabackend/uasr/service.py` (`GET /uasr/metrics/history`).
+- **Severity:** low
+- **Root cause:** nothing in UASR writes the table that this route reads. The only writer was the evolution loop's step in the gateway, whose lines were wrong.
+- **Failure scenario:** whoever asks for the history of the healing score gets an empty list, however much was repaired. The current score (`GET /uasr/metrics`) is right, and no screen shows the history.

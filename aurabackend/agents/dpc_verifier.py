@@ -433,7 +433,11 @@ def _run_in_capped_child(fn, timeout_s: float):
     if pid == 0:  # child: compute, send one pickled reply, exit without cleanup
         status = 0
         try:
-            os.close(read_fd)
+            # BUG-737: the child has the gateway's open connections, too. One that the gateway closes stays open as long
+            # as the child has it, and the proxy in front sends the next request there, which nobody answers.
+            for fd in map(int, os.listdir("/proc/self/fd")):
+                if fd > 2 and fd != write_fd:
+                    os.closerange(fd, fd + 1)  # ignores a number that is closed already, such as that of the listing itself
             resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
             try:
                 payload = pickle.dumps(("ok", fn()))
