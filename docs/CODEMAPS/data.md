@@ -18,7 +18,6 @@ still gets working tables (P-1 fix; don't break this pattern).
 |---|---|
 | `gateway_query_history` | executed-query log (tenant-scoped) |
 | `gateway_saved_queries` | Library — saved queries + schedules + share tokens |
-| `gateway_schema_context` | cached per-workspace schema context for chat |
 | `gateway_file_metadata` | uploaded-file index (P-2a cache, 60s refresh loop) |
 | `gateway_share_tokens` | public share links for saved queries |
 | `gateway_lineage_edges` | data-lineage graph edges (sqlglot-derived) |

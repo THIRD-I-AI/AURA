@@ -53,7 +53,7 @@ async def test_metadata_store_schema_builds_on_postgres():
 @pytest.mark.asyncio
 async def test_gateway_persistence_schema_builds_on_postgres():
     """api_gateway.persistence.Base — QueryHistoryRow, SavedQueryRow,
-    SchemaContextRow, FileMetadataRow, ShareTokenRow, LineageEdgeRow."""
+    FileMetadataRow, ShareTokenRow, LineageEdgeRow."""
     from api_gateway.persistence import Base
 
     await _build_and_drop(Base)
