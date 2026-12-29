@@ -91,7 +91,7 @@ class AuraSettings(BaseSettings):
 
     # ── AI / LLM ────────────────────────────────────────────────────────
     groq_api_key: str = Field("", alias="GROQ_API_KEY")
-    groq_model: str = Field("llama-3.3-70b-versatile", alias="GROQ_MODEL")
+    groq_model: str = Field("openai/gpt-oss-120b", alias="GROQ_MODEL")
     gemini_api_key: str = Field("", alias="GEMINI_API_KEY")
     google_api_key: str = Field("", alias="GOOGLE_API_KEY")  # the Gemini provider takes either name
     gemini_model: str = Field("gemini-2.5-flash", alias="GEMINI_MODEL")

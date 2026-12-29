@@ -6370,6 +6370,13 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Failure scenario:** a customer saves the test and the production database under the name "shop" and copies `orders` from both. Chat answers from the one that was copied last.
 - **Fix:** the file's name keeps letters of every script, digits, spaces, `_`, `-` and `.`, and gets a short code whenever it had to change something. A second connection with the same name is refused (409). Table names that differ in capitals only get different names in chat. A connection whose name has a space writes to a new file name at its next sync, and the old copy stays until it is deleted.
 
+## BUG-706: Groq withdrew AURA's default model, and nothing said so
+- **Status:** fixed
+- **Found by:** looking for the reason of slow chat answers on the live site, 2026-12-24. `aurabackend/shared/llm_provider.py`.
+- **Severity:** medium (Gemini answered; an install with only a Groq key had no AI at all)
+- **Root cause:** `llama-3.3-70b-versatile` was the default. Groq shut it down on 16 August 2026 for free and developer keys, and every request got "model does not exist". The provider then sent the same request again without the library, and only then asked Gemini. The log had a warning like any other. The CI job that asks a real AI has no key in this repository: its test is skipped and the job is green.
+- **Failure scenario:** somebody sets up AURA with a free Groq key, as the guide recommends. Every question fails.
+- **Fix:** the default is `openai/gpt-oss-120b`, Groq's own replacement, kept in one place (`shared/config.py`), and `.env.example` no longer fixes a model in every copy. A model that Groq does not know costs one request and an error in the log that names `GROQ_MODEL`. The free key allows 8,000 tokens a minute, about two questions; the Groq library then waits up to a minute, twice, so a provider that has another one behind it no longer waits. An answer without text goes to the next provider. The CI job says when it has no key, and with one it asks each provider by itself. Tests `aurabackend/tests/test_groq_provider_bug706.py`.
 ## BUG-709: Four requests still wait for an AI provider's availability check on the event loop
 - **Status:** fixed
 - **Found by:** the first run of `aurabackend/tests/test_code_rules.py`, 2026-12-24. `aurabackend/api_gateway/routers/etl.py` (`etl_from_natural_language`), `aurabackend/agents/langgraph_orchestrator.py` (`verify_node`), `aurabackend/pipeline/generator.py` (`generate`), `aurabackend/evolution/engine.py`.
