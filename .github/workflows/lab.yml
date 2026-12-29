@@ -1,4 +1,4 @@
-name: Lab (BUG-736)
+name: Lab (CI speed)
 on:
   push:
     branches: ['lab/**']
@@ -6,17 +6,20 @@ permissions:
   contents: read
 jobs:
   lab:
-    name: ${{ matrix.close }} close, run ${{ matrix.run }}
+    name: py${{ matrix.python }} coverage ${{ matrix.core }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
       PYTHONUNBUFFERED: "1"
-      OLD_CLOSE: ${{ matrix.close == 'old' && '1' || '0' }}
+      COVERAGE_CORE: ${{ matrix.core != 'none' && matrix.core || 'ctrace' }}
     strategy:
       fail-fast: false
       matrix:
-        close: [old, new]
-        run: [1, 2]
+        include:
+          - { python: "3.12", core: sysmon }
+          - { python: "3.12", core: ctrace }
+          - { python: "3.12", core: none }
+          - { python: "3.11", core: none }
     defaults:
       run:
         working-directory: aurabackend
@@ -24,19 +27,16 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: aurabackend/requirements*.txt
       - run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c constraints.txt
           pip install pytest pytest-asyncio pytest-cov pytest-xdist
+          pip list | grep -i "coverage\|pytest"
       - run: |
-          python -m pytest -p lockwatch tests/ tests_contract/ -n 4 --dist loadfile \
-            -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true --tb=line -q --durations=5 \
-            --ignore=tests/test_operability.py --ignore=tests/accuracy --deselect tests/test_heal_phase1_detector.py \
-            --deselect tests/test_heal_bug578_579.py
-      - if: always()
-        run: grep -H "LOCKED\|free again" lockwatch_gw*.txt || echo "no lock left behind"; echo; cat lockwatch_gw*.txt | grep -c FILE
-      - if: always()
-        run: cat lockwatch_gw3.txt lockwatch_gw2.txt lockwatch_gw1.txt lockwatch_gw0.txt | cut -c1-200
+          python -m pytest tests/ tests_contract/ -n 4 --dist loadfile \
+            -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true --tb=short -q --durations=25 \
+            --ignore=tests/test_operability.py \
+            ${{ matrix.core != 'none' && '--cov=. --cov-report=term --cov-fail-under=60' || '' }}
