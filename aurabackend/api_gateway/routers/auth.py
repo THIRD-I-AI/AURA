@@ -191,7 +191,7 @@ async def _issue_token_password(body: TokenRequest) -> TokenResponse:
         # with no org_id fall back to their own id so they stay isolated.
         "org_id": user.org_id or user.id,
     }
-    logger.info("Token issued (password mode) for email=%s", body.email)
+    logger.info("Token issued (password mode) for user_id=%s", user.id)
     return TokenResponse(access_token=create_access_token(claims))
 
 
@@ -257,7 +257,7 @@ async def register_user(body: RegisterRequest):
             raise ConflictError(f"User with email '{body.email}' already exists")
         await session.refresh(user)
 
-    logger.info("User registered: email=%s id=%s", user.email, user.id)
+    logger.info("User registered: user_id=%s", user.id)
     return UserInfo(
         sub=user.id,
         email=user.email,

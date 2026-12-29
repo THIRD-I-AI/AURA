@@ -47,6 +47,13 @@ name: aura
 # GHCR lowercases the whole path, so GHCR_OWNER must be lowercase too.
 x-image: &image ghcr.io/${GHCR_OWNER}/aura:${AURA_TAG}-causal
 
+# Docker's own copy of what a service prints has no limit of its own (BUG-741). The record that stays is LOG_FILE.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   api_gateway:
     # CAUSAL tier, not base: the base image ships numpy only, so double_ml
@@ -55,6 +62,7 @@ services:
     # low confidence.
     image: *image
     restart: unless-stopped
+    logging: *logging
     # One worker. See note 1 above.
     command: uvicorn api_gateway.main:app --host 0.0.0.0 --port 8000 --workers 1 --ws-max-size 1048576 --ws-max-queue 8
     env_file: [.env]
@@ -144,6 +152,7 @@ services:
   uasr_service:
     image: *image
     restart: unless-stopped
+    logging: *logging
     command: uvicorn uasr.service:app --host 0.0.0.0 --port 8009 --workers 1
     env_file: [.env]
     environment:

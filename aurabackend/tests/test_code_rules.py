@@ -103,6 +103,26 @@ def _copies_the_process(node: ast.AST) -> bool:
 
 # ── The checks ────────────────────────────────────────────────────────
 
+# ── The log holds nothing that a person typed ─────────────────────────
+# BUG-307 and 742: a password, a question, SQL with values of the data in it. More people read a log than may read the
+# data. shared/logging_config.py masks what it can recognise, an email address or a password in an address, no more.
+
+_LOG_LEVELS = {"info", "warning", "error", "exception", "critical"}
+_TYPED = {"prompt", "user_prompt", "question", "sql", "sql_generated", "query", "email", "password"}
+
+
+def _typed(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call) and _name(node) == "len":
+        return False
+    return getattr(node, "attr", getattr(node, "id", None)) in _TYPED or any(map(_typed, ast.iter_child_nodes(node)))
+
+
+def _logs_typed_text(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _LOG_LEVELS
+            and "log" in ast.unparse(node.func.value).lower()
+            and any(map(_typed, [*node.args, *(k.value for k in node.keywords)])))
+
+
 def test_sql_is_quoted_by_the_shared_quoter():
     by_hand = [f"{name}:{node.lineno}" for name, module in _modules().items() if name not in _QUOTERS
                for node in ast.walk(module) if _quotes_by_hand(node)]
@@ -138,6 +158,14 @@ def test_every_database_engine_lets_go_of_a_cancelled_read():
     assert not engines, (
         "a cancelled read leaves the database of these engines locked (BUG-736); pass "
         f"connect_args=connect_args(url) from shared/sqlite_connection.py: {engines}")
+
+
+def test_no_log_line_holds_what_somebody_typed():
+    lines = [f"{name}:{node.lineno}" for name, module in _modules().items()
+             for node in ast.walk(module) if _logs_typed_text(node)]
+    assert not lines, (
+        "these places write a person's text, or SQL made from it, to the log; write its length or an id, or use "
+        f"logger.debug(), which no installation turns on: {lines}")
 
 
 @pytest.mark.parametrize("code, found", [
@@ -185,3 +213,16 @@ def test_the_copy_check_sees_the_mistake(code, found):
 ])
 def test_the_engine_check_sees_the_mistake(code, found):
     assert any(_opens_sqlite_its_own_way(node) for node in ast.walk(ast.parse(code))) is found
+
+
+@pytest.mark.parametrize("code, found", [
+    ("logger.info('request: %s', req.prompt[:200])", True),
+    ("logger.warning(f'SQL: {run.sql_generated}')", True),
+    ("self._logger.error('refused', extra={'email': body.email})", True),
+    ("logger.info('request (%d characters)', len(req.prompt))", False),
+    ("logger.debug('SQL: %s', sql)", False),
+    ("logger.info('done for user_id=%s', user.id)", False),
+    ("errors.error(sql)", False),
+])
+def test_the_log_check_sees_the_mistake(code, found):
+    assert any(_logs_typed_text(node) for node in ast.walk(ast.parse(code))) is found

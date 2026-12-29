@@ -11,7 +11,8 @@ import time
 import pytest
 
 from shared import rate_limit
-from shared.rate_limit import InMemoryBackend, RedisBackend, _redact_url
+from shared.logging_config import redact_url
+from shared.rate_limit import InMemoryBackend, RedisBackend
 
 pytest.importorskip("redis")
 
@@ -57,8 +58,8 @@ def test_the_redis_password_never_reaches_the_log(caplog, monkeypatch):
         asyncio.run(backend.check_and_record("ip:1.2.3.4", 5, 60))
 
     assert "S3cretPw" not in caplog.text
-    assert _redact_url(DEAD_REDIS) == "redis://127.0.0.1:1"
-    assert _redact_url("rediss://u:p@redis.internal/0") == "rediss://redis.internal"
+    assert redact_url(DEAD_REDIS) == "redis://127.0.0.1:1"
+    assert redact_url("rediss://u:p@redis.internal/0") == "rediss://redis.internal"
 
 
 def test_in_memory_keys_for_departed_clients_are_swept(monkeypatch):

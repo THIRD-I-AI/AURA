@@ -21,6 +21,8 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from typing import Tuple
 
+from shared.logging_config import redact_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -100,18 +102,6 @@ class InMemoryBackend(RateLimitBackend):
 _STALE_AFTER_SECONDS = 3600
 _SWEEP_EVERY = 1000
 _REDIS_TIMEOUT_SECONDS = 1.0
-
-
-def _redact_url(url: str) -> str:
-    """A connection URL without its credentials, for logs (BUG-307)."""
-    from urllib.parse import urlsplit
-
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname or "?"
-        return f"{parts.scheme}://{host}:{parts.port}" if parts.port else f"{parts.scheme}://{host}"
-    except ValueError:
-        return "<unparseable url>"
 
 
 class RedisBackend(RateLimitBackend):
@@ -196,12 +186,12 @@ def get_rate_limit_backend() -> RateLimitBackend:
     if settings.redis_url:
         try:
             backend = RedisBackend(settings.redis_url)
-            logger.info("Rate limiter: using Redis backend (%s)", _redact_url(settings.redis_url))
+            logger.info("Rate limiter: using Redis backend (%s)", redact_url(settings.redis_url))
             return backend
         except Exception as exc:
             logger.warning(
                 "Rate limiter: Redis backend could not be created (%s), using in-memory. Error: %s",
-                _redact_url(settings.redis_url), type(exc).__name__,
+                redact_url(settings.redis_url), type(exc).__name__,
             )
 
     logger.info("Rate limiter: using in-memory backend")

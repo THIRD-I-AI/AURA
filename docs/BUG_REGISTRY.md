@@ -6646,8 +6646,8 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Found by:** the live checks right after a deploy, 2026-12-29: two requests got no answer within 15 and 30 seconds, while the site answered others in between. `aurabackend/counterfactual_service/audit_worker.py`, `aurabackend/agents/dpc_verifier.py`.
 - **Severity:** high
 - **Root cause:** a forked audit process has a copy of every connection that the gateway has open at that moment. The gateway closes a connection after five idle seconds, but a connection ends only when no process has it open any more, so Caddy, the proxy in front, does not learn of it. It sends one of the next requests there, and nobody reads it.
-- **Failure scenario:** somebody runs the first audit after a start, or the first one after the audit process was replaced. Of the requests that follow, by anybody, as many hang as Caddy had connections open at that moment, each until the visitor gives up. All others are answered at once, and the gateway's log shows nothing.
-- **Measured** on Linux with the gateway behind Caddy, as on the live server: with the forked process, 6 of the 90 requests after the first audit had no answer after 20 seconds; with a process that starts from nothing, none of 90.
+- **Failure scenario:** somebody runs the first audit after a start, or the first one after the audit process was replaced. Of the requests that follow, by anybody, up to as many hang as Caddy had connections open at that moment, each until the visitor gives up. With little traffic that can come much later, when several requests arrive at once. All others are answered at once, and the gateway's log shows nothing.
+- **Measured** on Linux with the gateway behind Caddy, as on the live server: with the forked process, 6 of the first 12 requests sent at once after the first audit had no answer after 20 seconds, and 1 of the 60 that came last; with a process that starts from nothing, none. With three requests at a time it was 6 of 90 in one run with the forked process, and none in another.
 - **Fix:** the audit process has none of the gateway's connections since BUG-733. The chat's cross-check still is a copy and had them for as long as it ran, five seconds at most; it now closes them first.
 - **Tests:** two in `tests/test_processes_bug733.py`: the other end of a connection learns that it was closed while an audit process lives, and while an answer is checked (on Linux only).
 
@@ -6675,3 +6675,41 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Severity:** low
 - **Root cause:** nothing in UASR writes the table that this route reads. The only writer was the evolution loop's step in the gateway, whose lines were wrong.
 - **Failure scenario:** whoever asks for the history of the healing score gets an empty list, however much was repaired. The current score (`GET /uasr/metrics`) is right, and no screen shows the history.
+
+## BUG-741: The gateway's log file ends at every start
+- **Status:** fixed
+- **Found by:** a test of BUG-739 that looked for a line in the log, 2026-12-29. `aurabackend/alembic/env.py`, `aurabackend/alembic.ini`.
+- **Severity:** high
+- **Root cause:** the gateway migrates its database inside its own process at every start. `alembic/env.py` then applied the logging section of `alembic.ini`, which is meant for the command line: it took the log file away from the process and raised its level from INFO to WARNING.
+- **Failure scenario:** something happens on the live site and somebody looks into `/data/logs/gateway.log`, the record that BUG-594 introduced. After each start it holds only the lines from before the migrations: no request, no warning and no error. Docker's own copy has the warnings, until the next deploy deletes it. UASR migrates nothing in its process, so its file is complete.
+- **Measured** in a local copy of the live version: before the migrations the process writes to the console and to the file, from INFO on; after them only to the console, from WARNING on.
+- **Fix:** `alembic.ini` has no logging section any more, and AURA's own settings stay. The migration command prints the same lines, now with their time and on the normal output. Docker's copy of what the two services print is limited to 30 MB each, because the gateway now writes a line for every request.
+- **Tests:** `tests/test_bug594_durable_logs.py`.
+
+## BUG-742: The log is written to hold email addresses, typed requests and values of the data
+- **Status:** fixed
+- **Found by:** fixing BUG-741, which had kept most of these lines out of the gateway's log, 2026-12-29. `aurabackend/shared/logging_config.py`, `aurabackend/api_gateway/routers/auth.py`, `aurabackend/pipeline/`.
+- **Severity:** medium
+- **Root cause:** the lines said so: the email address at every sign-in and registration, the beginning of a request to "AI pipelines", and the SQL of every pipeline with the values from its filters. Others held a whole address: a webhook's, which for a chat service is all one needs to write there, and the database's with its password.
+- **Failure scenario:** somebody gets to read the log, or a copy of it. They learn who signed in and what those people asked. Deleting the account or the file does not remove those lines.
+- **Fix:** the lines name an id or a length instead, and of an address only the server. In every other line, also in the text of an error, `shared/logging_config.py` masks email addresses and the password in an address.
+- **Tests:** `tests/test_bug594_durable_logs.py`, `tests/test_webhook_dispatcher.py`, and a rule in `tests/test_code_rules.py` that refuses a log call with typed text or SQL in it.
+
+## BUG-743: A test of ten simultaneous questions can wait forever
+- **Status:** fixed
+- **Found by:** a run of the backend tests on GitHub, 2026-12-29: the test stood still until its limit of ten minutes. `aurabackend/tests/test_chat_resilience.py`.
+- **Severity:** low
+- **Root cause:** the test sent its ten requests through Starlette's `TestClient`, which gives every request an event loop of its own. The gateway has one loop, and what its requests share belongs to it. When two of the ten opened the gateway's new database engine at the same moment, the second waited for SQLAlchemy's lock. The first gave the lock back, but that does not wake another loop.
+- **Failure scenario:** a check on GitHub fails after ten minutes, and passes when it is run again. Visitors are not affected.
+- **Measured:** with the locks slowed down a little, the old test stood still in both of two runs; the new one passed in all of five.
+- **Fix:** the ten requests run on one event loop, as in the gateway.
+- **Tests:** the test itself.
+
+## BUG-744: After UASR's demo, the process that ran it logs nothing but critical errors
+- **Status:** fixed
+- **Found by:** a test of BUG-739 that found the log empty on GitHub, but never on a developer's computer, 2026-12-29. `uasr_sdk/examples/vendor_feed_demo.py`.
+- **Severity:** low
+- **Root cause:** the demo runs the service inside its own process and silences the log, so that only the demo's story is printed. It never gave the log its level back. Four test files use that service.
+- **Failure scenario:** every test that runs after one of the four in the same process sees an empty log. Whether it does depends on how the tests are spread, so a check fails on GitHub only. One test (`tests/test_tasks.py`) had been written around it.
+- **Fix:** ending the demo's service gives the log back as it was, and the older test looks at the real log again.
+- **Tests:** `tests/test_readme_claims.py`.
