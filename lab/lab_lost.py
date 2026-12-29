@@ -4,7 +4,7 @@ import concurrent.futures as cf, json, os, subprocess, sys, tempfile, time, urll
 if __name__ == "__main__":
     data = tempfile.mkdtemp()
     db = {k: f"sqlite+aiosqlite:///{data}/{n}.db" for k, n in (("GATEWAY_DATABASE_URL", "gateway"), ("METADATA_DATABASE_URL", "metadata"), ("AURA_LEDGER_DATABASE_URL", "ledger"))}
-    env = {**os.environ, **db, "AUDIT_POOL_WORKERS": "1", "AURA_RATE_LIMIT_ENABLED": "false", "AURA_UPLOADS_ROOT": f"{data}/uploads", "AURA_AUDIT_DIR": f"{data}/audit", "AURA_SIGNING_KEY_DIR": f"{data}/keys"}
+    env = {**os.environ, **db, "AURA_AUTH_MODE": "password", "AURA_JWT_ENABLED": "true", "SECRET_KEY": "lab-only-" + "x" * 40, "AUDIT_POOL_WORKERS": "1", "AURA_RATE_LIMIT_ENABLED": "false", "AURA_UPLOADS_ROOT": f"{data}/uploads", "AURA_AUDIT_DIR": f"{data}/audit", "AURA_SIGNING_KEY_DIR": f"{data}/keys"}
     subprocess.Popen([sys.executable, "-m", "uvicorn", "api_gateway.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--ws-max-size", "1048576", "--ws-max-queue", "8"],
                      cwd=sys.argv[1], env=env, stdout=open("gateway.log", "w"), stderr=subprocess.STDOUT)
     open("Caddyfile", "w").write(":8080 {\n\thandle /api/* {\n\t\treverse_proxy 127.0.0.1:8000\n\t}\n\thandle /health {\n\t\treverse_proxy 127.0.0.1:8000\n\t}\n}\n")
@@ -27,7 +27,7 @@ if __name__ == "__main__":
     print(f"up after {time.time() - t0:.0f} s", flush=True)
     who = {"email": "lab@example.com", "password": "lab-password-1", "name": "Lab"}
     ask("POST", "/api/v1/auth/register", who); s, got, _ = ask("POST", "/api/v1/auth/token", who); token = (got or {}).get("access_token")
-    print("signed in" if token else f"no sign-in ({s})", flush=True)
+    assert token, f"no sign-in ({s})"
     with cf.ThreadPoolExecutor(40) as many:
         def at_once(n): return [f.result() for f in [many.submit(ask, "GET", "/health") for _ in range(n)]]
 
@@ -46,7 +46,7 @@ if __name__ == "__main__":
         minute("before the first audit", 20)
         at_once(6)
         s, job, took = ask("POST", "/api/v1/counterfactual/demo/compas_recidivism")
-        print("audit asked:", s, job and job.get("job_id"), flush=True)
+        assert s == 200, f"the audit was refused: {s}"
         t = time.time()
         while job and (state := (ask("GET", f"/api/v1/counterfactual/jobs/{job['job_id']}")[1] or {}).get("state")) in ("queued", "running", None) and time.time() - t < 200: time.sleep(1)
         print(f"audit {state} after {time.time() - t:.0f} s", flush=True)
