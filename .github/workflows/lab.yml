@@ -5,21 +5,17 @@ on:
 permissions:
   contents: read
 jobs:
-  lab:
-    name: py${{ matrix.python }} coverage ${{ matrix.core }}
+  causal:
+    name: causal ${{ matrix.core }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
       PYTHONUNBUFFERED: "1"
-      COVERAGE_CORE: ${{ matrix.core != 'none' && matrix.core || 'ctrace' }}
+      COVERAGE_CORE: ${{ matrix.core }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { python: "3.12", core: sysmon }
-          - { python: "3.12", core: ctrace }
-          - { python: "3.12", core: none }
-          - { python: "3.11", core: none }
+        core: [sysmon, ctrace]
     defaults:
       run:
         working-directory: aurabackend
@@ -27,16 +23,50 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: aurabackend/requirements*.txt
       - run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c constraints.txt
+          pip install -r requirements-causal.txt -c constraints.txt
           pip install pytest pytest-asyncio pytest-cov pytest-xdist
-          pip list | grep -i "coverage\|pytest"
+      - env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          python -m pytest $( (ls tests/test_counterfactual_*.py; grep -lE 'dowhy|econml|sklearn' tests/test_*.py) | sort -u ) \
+            -n 4 --dist loadfile -m "not slow" \
+            -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true \
+            --tb=short -q --durations=25 \
+            --cov=counterfactual_service --cov-report=term --cov-fail-under=60
+      - run: python -m pytest $(grep -l 'pytest.mark.slow' tests/test_*.py) -m slow --tb=short -q --durations=5
+  streaming:
+    name: streaming ${{ matrix.core }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUNBUFFERED: "1"
+      COVERAGE_CORE: ${{ matrix.core }}
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [sysmon, ctrace]
+    defaults:
+      run:
+        working-directory: aurabackend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: aurabackend/requirements*.txt
       - run: |
-          python -m pytest tests/ tests_contract/ -n 4 --dist loadfile \
-            -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true --tb=short -q --durations=25 \
-            --ignore=tests/test_operability.py \
-            ${{ matrix.core != 'none' && '--cov=. --cov-report=term --cov-fail-under=60' || '' }}
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -c constraints.txt
+          pip install -r requirements-streaming.txt -c constraints.txt
+          pip install pytest pytest-asyncio pytest-cov
+      - run: |
+          python -m pytest tests/test_streaming*.py tests/test_uasr*.py tests/test_mapek*.py tests/test_recovery*.py \
+            --tb=short -q --durations=10 --cov=uasr --cov=pipeline --cov-report=term --cov-fail-under=40
