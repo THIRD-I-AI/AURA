@@ -1,0 +1,68 @@
+name: Lab (BUG-733)
+on:
+  push:
+    branches: ['lab/**']
+jobs:
+  lab:
+    name: ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - threads
+          - garbage-threads
+          - garbage-threads-nootel
+          - garbage-threads-gcoff
+          - pool-garbage-threads
+          - pool-garbage-threads-nootel
+          - spawn
+    defaults:
+      run:
+        working-directory: aurabackend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: aurabackend/requirements*.txt
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -c constraints.txt
+          pip install py-spy
+      - run: python -u lab_fork.py ${{ matrix.mode }}
+      - if: always()
+        run: cat /tmp/lab_dumps.txt || echo "no child was late"
+  suite:
+    name: whole suite ${{ matrix.copy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      PYTHONUNBUFFERED: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
+    defaults:
+      run:
+        working-directory: aurabackend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: aurabackend/requirements*.txt
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -c constraints.txt
+          pip install pytest pytest-asyncio pytest-cov pytest-xdist py-spy
+      - run: |
+          python -m pytest tests/ tests_contract/ -n 4 --dist loadfile -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true --tb=short -q -rs -v --ignore=tests/test_operability.py --cov=. --cov-report=term > /tmp/out.txt 2>&1 || true
+          grep -E "^(FAILED|ERROR)|passed|failed" /tmp/out.txt | tail -20
+          grep -E "^\[gw[0-9]\].*test_dpc_string_width" /tmp/out.txt | head -20
+          w=$(grep -m1 -oE "^\[gw[0-9]\].*test_dpc_string_width" /tmp/out.txt | grep -oE "gw[0-9]"); grep -E "^\[$w\]" /tmp/out.txt | grep -oE "tests[a-z_]*/[^:]+" | uniq | awk '{print} /test_dpc_string_width/{exit}'
+      - if: always()
+        run: cat /tmp/lab_dumps.txt || echo "no child was late"
