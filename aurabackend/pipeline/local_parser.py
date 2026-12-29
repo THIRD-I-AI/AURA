@@ -552,7 +552,7 @@ class LocalPipelineParser:
                 logger.warning("[LocalParser] Matcher '%s' failed: %s", name, e)
 
         if not all_steps:
-            logger.info("[LocalParser] No patterns matched for prompt: %s", prompt[:100])
+            logger.info("[LocalParser] No patterns matched")
             return None
 
         # Calculate confidence based on how many words we could map to operations
@@ -568,10 +568,7 @@ class LocalPipelineParser:
             confidence *= 0.7
 
         if confidence < self.MIN_CONFIDENCE:
-            logger.info(
-                "[LocalParser] Confidence too low (%.2f) for: %s",
-                confidence, prompt[:100],
-            )
+            logger.info("[LocalParser] Confidence too low (%.2f)", confidence)
             return None
 
         # Build Pipeline

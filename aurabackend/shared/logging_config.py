@@ -27,9 +27,11 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 _CONFIGURED = False
 
@@ -55,6 +57,26 @@ def current_request_id() -> Optional[str]:
     return _request_id_var.get()
 
 
+# More people read a log than may read the data, and a log outlives it (BUG-742).
+_CREDENTIALS = re.compile(r"(?<=://)[^/\s]*@")
+_MAILBOX = re.compile(r"(?<![\w.+-])[\w.+-]+(?=@[\w-]+\.\w)")
+
+
+def _masked(text: str) -> str:
+    """``text`` without the user and password of an address, and without the name in an email address."""
+    return _MAILBOX.sub("***", _CREDENTIALS.sub("***@", text))
+
+
+def redact_url(url: str) -> str:
+    """Only the server of an address: the rest may be a secret, as in a chat service's webhook (BUG-307, BUG-742)."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or "?"
+        return f"{parts.scheme}://{host}:{parts.port}" if parts.port else f"{parts.scheme}://{host}"
+    except ValueError:
+        return "<unparseable url>"
+
+
 class _RequestIdFilter(logging.Filter):
     """Injects `record.request_id` from the current contextvar."""
 
@@ -62,6 +84,11 @@ class _RequestIdFilter(logging.Filter):
         if not hasattr(record, "request_id") or not record.request_id:
             record.request_id = _request_id_var.get() or "-"
         return True
+
+
+class _TextFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return _masked(super().format(record))
 
 
 class _JsonFormatter(logging.Formatter):
@@ -79,20 +106,20 @@ class _JsonFormatter(logging.Formatter):
             "ts": self.formatTime(record, datefmt="%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
-            "msg": record.getMessage(),
+            "msg": _masked(record.getMessage()),
             "request_id": getattr(record, "request_id", "-"),
         }
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+            payload["exc"] = _masked(self.formatException(record.exc_info))
         # Forward any user-supplied extras.
         for k, v in record.__dict__.items():
             if k in self._RESERVED or k == "request_id":
                 continue
             try:
                 json.dumps(v)
-                payload[k] = v
+                payload[k] = _masked(v) if isinstance(v, str) else v
             except (TypeError, ValueError):
-                payload[k] = repr(v)
+                payload[k] = _masked(repr(v))
         return json.dumps(payload, default=str)
 
 
@@ -131,7 +158,7 @@ def setup_logging(
     if json_output:
         formatter = _JsonFormatter()
     else:
-        formatter = logging.Formatter(fmt, datefmt="%Y-%m-%d %H:%M:%S")
+        formatter = _TextFormatter(fmt, datefmt="%Y-%m-%d %H:%M:%S")
 
     req_filter = _RequestIdFilter()
 
@@ -156,7 +183,7 @@ def setup_logging(
             file_handler.addFilter(req_filter)
             root.addHandler(file_handler)
 
-    for noisy in ("httpcore", "httpx", "urllib3", "asyncio", "uvicorn.access"):
+    for noisy in ("httpcore", "httpx", "urllib3", "asyncio", "uvicorn.access", "dowhy"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 

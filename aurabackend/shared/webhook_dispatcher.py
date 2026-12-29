@@ -45,6 +45,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
 
+from shared.logging_config import redact_url
 from shared.streaming_manager import StreamEvent, streaming_manager
 
 logger = logging.getLogger("aura.webhooks")
@@ -432,7 +433,7 @@ class WebhookDispatcher:
         if not ok:
             logger.warning(
                 "Webhook delivery failed sub=%s event=%s url=%s err=%s",
-                sub.id[:8], event_type, sub.url, last_err,
+                sub.id[:8], event_type, redact_url(sub.url), last_err,
             )
 
         # Publish delivery event so the frontend can live-refresh. Do not

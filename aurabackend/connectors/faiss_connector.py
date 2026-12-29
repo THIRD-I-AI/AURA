@@ -217,9 +217,9 @@ class FAISSConnector(BaseConnector):
         — callers should use ``vector_search()`` for the actual
         similarity operation."""
         logger.info(
-            "FAISSConnector.execute_query called with query=%r — "
+            "FAISSConnector.execute_query called — "
             "FAISS has no SQL; returning metadata sample. "
-            "Use vector_search() for similarity.", query[:80],
+            "Use vector_search() for similarity."
         )
         return await self.sample_rows(self.DEFAULT_TABLE_NAME, limit=limit)
 

@@ -139,6 +139,28 @@ async def _uasr_metrics_poller(stop_event: asyncio.Event) -> None:
                 pass
 
 
+def _start_evolution_engine() -> None:
+    """The engine's hourly loop. A deployment that switches the evolution family off does without it, too (BUG-738)."""
+    if "evolution" in _DISABLED_ROUTERS:
+        return
+    try:
+        from evolution.engine import get_evolution_engine
+        get_evolution_engine().start()
+        logger.info("Evolution engine started")
+    except Exception as exc:
+        logger.warning("Could not start evolution engine: %s", exc)
+
+
+async def _choose_ai_provider() -> None:
+    """The first choice loads the providers' libraries and asks for a local Ollama. BUG-739: it was left to the first
+    question after a start, which stopped every other request for as long as it took."""
+    from shared.llm_provider import get_llm
+    try:
+        await asyncio.to_thread(get_llm)
+    except ValueError as exc:  # AURA_LLM_PROVIDER names one that does not exist; each question will say so, too
+        logger.error("No AI provider: %s", exc)
+
+
 @asynccontextmanager
 async def _lifespan(app) -> AsyncGenerator[None, None]:
     # Run Alembic migrations to head — single source of truth for schema.
@@ -170,14 +192,8 @@ async def _lifespan(app) -> AsyncGenerator[None, None]:
     except Exception as exc:
         logger.warning("Gateway persistence init failed (non-fatal): %s", exc)
 
-    # Start the evolution engine background loop
-    try:
-        from evolution.engine import get_evolution_engine
-        engine = get_evolution_engine()
-        engine.start()
-        logger.info("Evolution engine started")
-    except Exception as exc:
-        logger.warning("Could not start evolution engine: %s", exc)
+    _start_evolution_engine()
+    ai_provider_task = asyncio.create_task(_choose_ai_provider())
 
     # Start UASR metrics poller
     uasr_stop = asyncio.Event()
@@ -239,6 +255,8 @@ async def _lifespan(app) -> AsyncGenerator[None, None]:
         logger.warning("Could not load demo artifacts (non-fatal): %s", exc)
 
     yield  # ── application runs ──
+
+    ai_provider_task.cancel()
 
     # Stop file-metadata refresh
     file_meta_stop.set()

@@ -20,7 +20,6 @@ Alembic migration environment for AURA.
 from __future__ import annotations
 
 import asyncio
-from logging.config import fileConfig
 
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import pool
@@ -52,14 +51,6 @@ config = context.config
 # Inject the runtime DATABASE_URL so migrations target the same store.
 if not config.get_main_option("sqlalchemy.url"):
     config.set_main_option("sqlalchemy.url", DATABASE_URL)
-
-if config.config_file_name is not None:
-    # disable_existing_loggers=False: the stdlib default (True) disables every
-    # already-created logger (e.g. "aura.shared.tasks") when alembic configures
-    # its logging. In a single-process pytest run that silently poisons later
-    # tests asserting on log output, and would drop app logs if migrations ever
-    # ran in the app's process.
-    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # A sequence of MetaData objects (supported by Alembic >=1.10, pinned
 # >=1.13 in requirements.txt) so autogenerate diffs against all three

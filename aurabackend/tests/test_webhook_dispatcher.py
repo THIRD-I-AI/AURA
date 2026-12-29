@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -341,7 +342,7 @@ class TestDelivery:
         assert rec.attempts == 1
 
     @pytest.mark.asyncio
-    async def test_failed_delivery_records_error(self):
+    async def test_failed_delivery_records_error(self, caplog):
         d = _make_dispatcher()
         mock_resp = MagicMock()
         mock_resp.status_code = 500
@@ -354,7 +355,8 @@ class TestDelivery:
 
         payload = {"id": "e1", "event": "test", "topic": "t", "timestamp": "now", "data": {}}
 
-        with patch("shared.webhook_dispatcher.streaming_manager") as mock_sm:
+        with patch("shared.webhook_dispatcher.streaming_manager") as mock_sm, \
+                caplog.at_level(logging.WARNING, logger="aura.webhooks"):
             mock_sm.publish = AsyncMock()
             await d._deliver(sub, "test.ping", payload)
 
@@ -362,6 +364,8 @@ class TestDelivery:
         assert rec.status == "failed"
         assert rec.http_status == 500
         assert rec.error == "HTTP 500"
+        # Whoever knows a chat service's webhook address can write there: the log names only the server.
+        assert "url=http://target err=HTTP 500" in caplog.text
 
     @pytest.mark.asyncio
     async def test_hmac_signature_included(self):

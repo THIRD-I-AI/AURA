@@ -50,7 +50,9 @@ paths:
 - An audit is computed in a process of its own (`counterfactual_service/audit_worker.py`),
   never in the gateway, which does not import dowhy, econml or sklearn (BUG-733).
 - Start a process with "spawn". A fork copies the running service's locks, files and
-  objects without its threads, and what waits for one of those threads waits for ever:
+  objects without its threads, and what waits for one of those threads waits for ever.
+  It also has the service's open connections: one that the service closes stays open,
+  and the proxy sends requests there that nobody answers (BUG-737).
   `tests/test_code_rules.py` checks it.
 - FastAPI matches routes in **declaration order**: literal paths must be declared
   before parameterized ones, or `/recovery/pending` is swallowed by

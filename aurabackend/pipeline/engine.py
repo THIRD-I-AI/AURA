@@ -362,7 +362,7 @@ class PipelineEngine:
                 table, run.sql_generated, run.steps_executed, run.steps_skipped = self._build_processing_sql(
                     conn, source_table, pipeline.steps, join_tables
                 )
-                logger.info(f"[Pipeline:{pipeline.id}] SQL:\n{run.sql_generated}")
+                logger.debug("[Pipeline:%s] SQL:\n%s", pipeline.id, run.sql_generated)  # holds values of the data
                 conn.execute(run.sql_generated)
                 return table
 

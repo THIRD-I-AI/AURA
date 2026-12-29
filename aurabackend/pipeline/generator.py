@@ -183,7 +183,7 @@ class PipelineGenerator:
         # ── Tier 2: LLM-based generation ─────────────────────────────
         context = self._build_context(available_files, schema_context, connections, tenant)
         user_message = f"{context}\n\nUser request: {prompt}"
-        logger.info(f"[Generator] Falling back to LLM for: {prompt[:120]}...")
+        logger.info("[Generator] Falling back to LLM")
 
         try:
             raw = await asyncio.to_thread(self._llm.generate_json, [_SYSTEM_PROMPT, user_message])

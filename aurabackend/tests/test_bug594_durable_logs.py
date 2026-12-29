@@ -47,6 +47,7 @@ def test_each_service_logs_to_its_own_file_on_the_data_volume(service, filename)
     services = _services()[service]
     assert _env(services).get("LOG_FILE") == f"/data/logs/{filename}"
     assert "aura-data:/data" in services["volumes"], "the log would land inside the container"
+    assert services["logging"]["options"]["max-size"] == "10m", "Docker's own copy would grow until the disk is full"
 
 
 def test_no_two_services_share_a_log_file():
@@ -152,3 +153,50 @@ def test_the_caddyfile_is_valid_for_the_real_caddy():
         pytest.skip(f"could not pull the caddy image: {output[-200:]}")
     assert run.returncode == 0, output[-800:]
     assert "Valid configuration" in output
+
+
+_START = """
+import asyncio, logging
+from shared.logging_config import get_logger
+log = get_logger("aura.test")
+root = logging.getLogger()
+before = root.level, list(root.handlers)
+log.info("a line from before the migrations")
+from shared.db_migrations import run_migrations_to_head
+asyncio.run(run_migrations_to_head())
+log.info("a line from after the migrations")
+assert (root.level, list(root.handlers)) == before
+"""
+
+
+def test_the_log_goes_on_after_the_migrations(tmp_path):
+    """BUG-741: the gateway migrates its database inside its own process at every start, and alembic's logging settings
+    replaced the log file there. In a process of its own, because alembic/env.py keeps state in its modules."""
+    log = tmp_path / "gateway.log"
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'aura.db').as_posix()}"
+    env = {**os.environ, "LOG_FILE": str(log), "LOG_LEVEL": "INFO",
+           "METADATA_DATABASE_URL": url, "GATEWAY_DATABASE_URL": url, "AURA_LEDGER_DATABASE_URL": url}
+    start = subprocess.run([sys.executable, "-c", _START], cwd=_BACKEND, env=env, capture_output=True, text=True, timeout=300)
+
+    text = log.read_text(encoding="utf-8")
+    assert "a line from before the migrations" in text
+    assert "a line from after the migrations" in text
+    assert start.returncode == 0, start.stderr
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_the_log_holds_no_password_and_no_email_address(fresh_logging, tmp_path, json_output):
+    target = tmp_path / "gateway.log"
+    fresh_logging.setup_logging(log_file=str(target), json_output=json_output)
+    log = logging.getLogger("aura.test")
+    log.info("ready (url=%s)", "postgresql+asyncpg://aura:S3cret@db:5432/aura")
+    log.warning("User with email '%s' already exists", "ann.lee+x@example.com", extra={"owner": "ann.lee@example.com"})
+    try:
+        raise ValueError("no answer from redis://:S3cret@cache:6379/0")
+    except ValueError:
+        log.exception("no cache")
+
+    text = target.read_text(encoding="utf-8")
+    assert "S3cret" not in text and "ann.lee" not in text
+    assert "postgresql+asyncpg://***@db:5432/aura" in text and "'***@example.com'" in text
+    assert "redis://***@cache:6379/0" in text

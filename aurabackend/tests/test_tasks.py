@@ -99,25 +99,7 @@ class TestFireAndForget:
         await asyncio.sleep(0)
         assert active_count() == baseline
 
-    async def test_exception_is_logged(self, monkeypatch):
-        # _on_task_done reports uncaught exceptions via the module-level
-        # logger. Assert against THAT logger directly (patched to a fake)
-        # instead of through Python's logging delivery path. The full suite
-        # leaves logging globally suppressed (logging.disable() and/or a
-        # disabled logger), which Logger.handle checks BEFORE any handler
-        # runs — so a handler-/caplog-based assertion is green in isolation
-        # but red under the suite (confirmed by reproduction). Patching the
-        # module logger tests the contract immune to that global state.
-        import shared.tasks as tasks_mod
-
-        error_calls: list[tuple] = []
-
-        class _FakeLogger:
-            def error(self, *args, **kwargs):
-                error_calls.append((args, kwargs))
-
-        monkeypatch.setattr(tasks_mod, "logger", _FakeLogger())
-
+    async def test_exception_is_logged(self, caplog):
         async def boom():
             raise RuntimeError("intentional")
 
@@ -134,10 +116,7 @@ class TestFireAndForget:
         with pytest.raises(RuntimeError, match="intentional"):
             await task
 
-        assert any(
-            "background task" in str(args[0]) and "boom-task" in str(args)
-            for args, _ in error_calls
-        ), f"exception not reported to logger; error_calls={error_calls}"
+        assert "background task 'boom-task'" in caplog.text
 
     async def test_cancellation_is_silent(self, caplog):
         import logging

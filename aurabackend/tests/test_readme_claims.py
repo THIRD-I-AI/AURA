@@ -6,6 +6,7 @@ UASR does not make. The numbers are read from the benchmark's floor and the exam
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -118,7 +119,7 @@ def test_the_limits_in_the_review_guide_are_the_defaults(monkeypatch):
     assert f"stopped after {dpc_timeout():.0f} seconds" in guide
 
 
-def test_the_packages_first_example_runs_as_printed(monkeypatch, capsys):
+def test_the_packages_first_example_runs_as_printed(monkeypatch, capsys, caplog):
     example = re.search(r"## Python\s+```python\n(.*?)```", _text("uasr_sdk/README.md"), re.S)
     assert example
     service = demo.InProcessService()
@@ -130,3 +131,5 @@ def test_the_packages_first_example_runs_as_printed(monkeypatch, capsys):
     finally:
         service.shutdown()
     assert capsys.readouterr().out.split("\n")[:3] == ["400 rows to load, 0 held", "rename amount", "retype amount"]
+    logging.getLogger("aura.test").error("the demo gave the log back")
+    assert "the demo gave the log back" in caplog.text

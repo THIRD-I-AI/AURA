@@ -106,7 +106,7 @@ class SemanticModelPayload(BaseModel):
 @router.post("/pipeline/generate")
 async def pipeline_generate(req: PipelineGenerateRequest, request: Request):
     """Convert a natural language prompt into a Pipeline definition."""
-    logger.info("[Pipeline] Generate request: %s", req.prompt[:200])
+    logger.info("[Pipeline] Generate request (%d characters)", len(req.prompt))
     gen = _get_generator()
 
     schema_context = None

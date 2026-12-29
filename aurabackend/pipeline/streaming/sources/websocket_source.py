@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 from pipeline.streaming.models import StreamEvent
 from pipeline.streaming.sources.base import BaseSource
 from shared import ssrf
+from shared.logging_config import redact_url
 
 logger = logging.getLogger("aura.streaming.source.websocket")
 
@@ -95,7 +96,7 @@ class WebSocketSource(BaseSource):
         self._stop.clear()
         self._running = True
         self._reader_task = asyncio.create_task(self._reader_loop())
-        logger.info("WebSocket source started: url=%s", self._url)
+        logger.info("WebSocket source started: url=%s", redact_url(self._url))
 
     async def stop(self) -> None:
         self._running = False
@@ -145,7 +146,7 @@ class WebSocketSource(BaseSource):
                     websockets.connect(self._url, **connect_kwargs),
                     timeout=self._connect_timeout,
                 ) as ws:
-                    logger.info("WebSocket connected: %s", self._url)
+                    logger.info("WebSocket connected: %s", redact_url(self._url))
                     backoff = 1.0
                     async for raw_msg in ws:
                         if self._stop.is_set():
@@ -154,7 +155,7 @@ class WebSocketSource(BaseSource):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("WebSocket error on %s: %s", self._url, exc)
+                logger.warning("WebSocket error on %s: %s", redact_url(self._url), exc)
                 if not self._reconnect or self._stop.is_set():
                     return
                 try:

@@ -26,6 +26,7 @@ import httpx
 from pipeline.streaming.models import StreamEvent, WindowState
 from pipeline.streaming.sinks.base import BaseSink, StreamSinkError
 from shared import ssrf
+from shared.logging_config import redact_url
 
 logger = logging.getLogger("aura.streaming.sink.webhook")
 
@@ -57,7 +58,7 @@ class WebhookSink(BaseSink):
             raise ValueError("webhook sink url must be a public http(s) address")
         self._client = httpx.AsyncClient(timeout=self._timeout)
         self._running = True
-        logger.info("Webhook sink started -> %s", self._url)
+        logger.info("Webhook sink started -> %s", redact_url(self._url))
 
     async def stop(self) -> None:
         self._running = False
@@ -117,13 +118,13 @@ class WebhookSink(BaseSink):
                 last_status, last_exc = resp.status_code, None
                 logger.warning(
                     "Webhook sink non-2xx (%s) attempt=%d url=%s",
-                    resp.status_code, attempts, self._url,
+                    resp.status_code, attempts, redact_url(self._url),
                 )
             except Exception as exc:
                 last_status, last_exc = None, exc
                 logger.warning(
                     "Webhook sink error attempt=%d url=%s err=%s",
-                    attempts, self._url, exc,
+                    attempts, redact_url(self._url), exc,
                 )
             if attempts <= self._retries:
                 await asyncio.sleep(min(10.0, 0.5 * (2 ** (attempts - 1))))
