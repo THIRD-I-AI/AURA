@@ -37,7 +37,9 @@ def jwt_client(monkeypatch):
     monkeypatch.setattr(collab_module, "time", SimpleNamespace(time=clock.time), raising=False)
     app = FastAPI()
     app.include_router(collab_router)
-    yield TestClient(app), clock
+    # BUG-732: outside a ``with`` each socket gets an event loop of its own, and one that sleeps never hears its peer.
+    with TestClient(app) as client:
+        yield client, clock
     collab_module._rooms.clear()
 
 

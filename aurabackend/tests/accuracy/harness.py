@@ -60,13 +60,17 @@ import tempfile
 import time
 import uuid
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
+from functools import partial
+from multiprocessing import get_context
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import pytest
 from starlette.requests import Request
 
 import metadata_store.db as _metadata_db
+from shared import audit_ledger
 from uasr import service
 from uasr.db import get_session_factory, init_uasr_db
 from uasr.models import BatchPayload
@@ -99,6 +103,7 @@ def run_isolated(main: Callable[[], Awaitable[T]]) -> Tuple[T, float]:
             engine = _metadata_db._engine
             if engine is not None:
                 await engine.dispose()  # BUG-008: an undisposed aiosqlite engine hangs pytest at exit
+            await audit_ledger.close_database()
 
     started = time.monotonic()
     try:
@@ -111,6 +116,35 @@ def run_isolated(main: Callable[[], Awaitable[T]]) -> Tuple[T, float]:
         except OSError:
             pass
     return result, time.monotonic() - started
+
+
+def _own_state() -> None:
+    """tests/conftest.py gives each process that loads it a ledger and signing keys of its own."""
+    import conftest  # noqa: F401
+
+
+def _run_part(main: Callable[[Any], Awaitable[T]], part: Any) -> T:
+    return run_isolated(partial(main, part))[0]
+
+
+def run_parts(main: Callable[[Any], Awaitable[T]], parts: Sequence[Any]) -> Tuple[List[T], float]:
+    """``main(part)`` for every part of a lane, spread over ``AURA_HEAL_BENCH_PROCESSES`` processes (default: none, one
+    part after the other in this one). Every trial has a source of its own, so the split changes no result."""
+    started = time.monotonic()
+    processes = int(os.getenv("AURA_HEAL_BENCH_PROCESSES", "0"))
+    if processes:
+        # spawn: a forked child would inherit the locks and database threads of this process.
+        with ProcessPoolExecutor(processes, mp_context=get_context("spawn"), initializer=_own_state) as pool:
+            return list(pool.map(partial(_run_part, main), parts)), time.monotonic() - started
+
+    async def one_by_one() -> List[T]:
+        return [await main(part) for part in parts]
+
+    return run_isolated(one_by_one)
+
+
+def seeds_in_parts(trials: int, size: int = 25) -> List[range]:
+    return [range(first, min(first + size, trials)) for first in range(0, trials, size)]
 
 
 def report_path(lane: str) -> Optional[str]:

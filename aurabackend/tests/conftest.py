@@ -4,7 +4,9 @@ AURA Test Configuration
 Shared fixtures and path setup for all test modules.
 """
 
+import atexit as _atexit
 import os
+import shutil as _shutil
 import sys
 import tempfile as _tempfile
 
@@ -14,26 +16,20 @@ import tempfile as _tempfile
 # this). Must run at conftest import, before test modules are collected.
 os.environ.setdefault("MPLBACKEND", "Agg")
 
-# Point the API gateway at a throwaway SQLite DB for the whole test session
-# so tests never write the committed dev DB (data/gateway.db). Under WSL,
-# writing that tracked file on the /mnt/c drvfs mount also fails with
-# "readonly database"; an ext4 temp dir avoids both the hygiene problem and
-# the WSL limitation. setdefault preserves an explicit override (e.g. CI
-# pointing at Postgres).
-_gateway_test_db = os.path.join(_tempfile.gettempdir(), "aura_gateway_test.db")
-# "Throwaway" has to be true across runs too: create_all never ALTERs an existing
-# table, so a file left by an earlier run keeps its old schema and any newly added
-# column fails with "no such column" (hit when gateway_connections gained one).
-# Only when we own the path -- an explicit GATEWAY_DATABASE_URL is left alone.
-if "GATEWAY_DATABASE_URL" not in os.environ:
-    for _suffix in ("", "-journal", "-wal", "-shm"):
-        try:
-            os.remove(_gateway_test_db + _suffix)
-        except OSError:
-            pass
-os.environ.setdefault(
-    "GATEWAY_DATABASE_URL", f"sqlite+aiosqlite:///{_gateway_test_db}"
-)
+# The databases and signing keys of this test process, in a folder of its own: CI runs several processes at once
+# (BUG-686), and two that create the same file for the first time disturb each other. New for every run, because
+# create_all never alters a table that an earlier run left behind, and outside the repository, so that no test writes
+# to data/. A value that the caller has set stays (CI pointing at Postgres, say).
+_test_state = _tempfile.mkdtemp(prefix="aura_tests_").replace(os.sep, "/")
+_atexit.register(_shutil.rmtree, _test_state, ignore_errors=True)
+for _name, _value in (
+    ("GATEWAY_DATABASE_URL", f"sqlite+aiosqlite:///{_test_state}/gateway.db"),
+    ("AURA_LEDGER_DATABASE_URL", f"sqlite+aiosqlite:///{_test_state}/ledger.db"),
+    ("METADATA_DATABASE_URL", f"sqlite+aiosqlite:///{_test_state}/metadata.db"),
+    ("AURA_SIGNING_KEY_DIR", f"{_test_state}/keys"),
+):
+    if "/aura_tests_" in os.environ.get(_name, "/aura_tests_"):  # unset, or set by the test process that started this one
+        os.environ[_name] = _value
 
 import pytest
 
