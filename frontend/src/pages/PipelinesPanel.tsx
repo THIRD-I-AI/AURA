@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useId, useRef } from 'react';
 import { RefreshCw, Settings } from 'lucide-react';
 import { type PageType } from '../lib/pageTypes';
 import {
@@ -35,14 +35,18 @@ const TRANSFORM_TYPES: { value: TransformType; label: string; icon: string }[] =
   { value: 'filter',       label: 'Filter Rows',     icon: 'FI' },
   { value: 'sort',         label: 'Sort',             icon: 'SO' },
   { value: 'drop_columns', label: 'Drop Columns',     icon: 'DR' },
-  { value: 'rename',       label: 'Rename Columns',   icon: 'RN' },
+  { value: 'rename_columns', label: 'Rename Columns', icon: 'RN' },
   { value: 'add_column',   label: 'Add Column',       icon: '+C' },
   { value: 'aggregate',    label: 'Aggregate',        icon: 'AG' },
   { value: 'deduplicate',  label: 'Deduplicate',      icon: 'DD' },
   { value: 'cast_type',    label: 'Cast Type',        icon: 'CT' },
   { value: 'fill_missing', label: 'Fill Missing',     icon: 'FM' },
+  { value: 'limit',        label: 'Keep First Rows',  icon: 'LI' },
   { value: 'custom_sql',   label: 'Custom SQL',       icon: 'SQL' },
 ];
+
+/** Steps that only the AI writes. The builder runs them and shows what they do, without a form. */
+const AI_ONLY_STEPS: Partial<Record<TransformType, string>> = { join: 'Join', window: 'Window Function', pivot: 'Pivot', unpivot: 'Unpivot' };
 
 const DEST_FORMATS = [
   { value: 'csv',     label: 'CSV',     icon: 'CSV' },
@@ -130,7 +134,6 @@ const INPUT = 'w-full rounded-none border border-border bg-secondary px-3 py-2 t
 const INPUT_SM = 'w-full rounded-none border border-border bg-secondary px-2 py-1.5 text-xs text-card-foreground outline-none placeholder:text-text-tertiary focus:border-primary';
 const SELECT = `${INPUT} cursor-pointer`;
 const TEXTAREA = `${INPUT} resize-y leading-relaxed`;
-const TEXTAREA_SM = `${INPUT_SM} resize-y leading-relaxed`;
 const CONFIG_FIELD = 'flex flex-col gap-1.5';
 const CONFIG_ROW = 'flex flex-wrap gap-3';
 const CHIP = 'inline-flex items-center gap-1 rounded-none border border-border bg-card px-2 py-0.5 font-mono text-2xs text-text-secondary';
@@ -151,7 +154,7 @@ const TAB_INACTIVE = 'border-transparent text-text-tertiary hover:bg-accent hove
 const FORMAT_BASE = 'flex items-center gap-1.5 rounded-none border border-border bg-card px-3 py-1.5 font-mono text-xs font-bold text-text-tertiary transition-colors hover:text-text-secondary';
 const FORMAT_ACTIVE = 'border-primary/40 bg-primary/10 text-primary';
 const ADD_STEP_BTN = 'flex flex-col items-center gap-1 rounded-none border border-border bg-card px-2 py-2.5 font-mono text-2xs text-text-secondary transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary';
-const COL_TOGGLE_BASE = 'rounded-none border border-border bg-card px-2 py-0.5 font-mono text-2xs text-text-tertiary transition-colors hover:border-primary/40 hover:text-text-secondary';
+const COL_TOGGLE_BASE = 'rounded-none border border-border bg-card px-2 py-0.5 font-mono text-2xs text-text-tertiary outline-none transition-colors hover:border-primary/40 hover:text-text-secondary focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50';
 const COL_TOGGLE_ACTIVE = 'border-primary/40 bg-primary/10 text-primary';
 const TEMPLATE_CARD = 'flex flex-col gap-2 rounded-none border border-border bg-secondary p-4 text-left transition-colors hover:border-primary/40 hover:bg-primary/10';
 
@@ -345,6 +348,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
 
   const handleSourceChange = (file: string) => {
     setSelectedSource(file);
+    setSourcePreview(null); // the steps' forms offer its columns
     setResult(null);
     setTransforms([]);
     if (file) loadSourcePreview(file);
@@ -527,6 +531,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
         type: t.type,
         description: t.description || `${t.type} step`,
         config: t.config,
+        join_source: t.join_source,
       })),
       sink: { type: 'file', format: destFormat, file_name: destFilename || undefined },
       tags: ['visual-builder'],
@@ -560,13 +565,13 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
       type: step.type as TransformType,
       description: step.description || '',
       config: step.config || {},
+      join_source: step.join_source,
     }));
-    // Use AI pipeline source file if available. BUG-426: switch the source first --
+    // Use AI pipeline source file if available, also if it is the selected one: the AI tab
+    // selects a file without reading its columns. BUG-426: switch the source first --
     // handleSourceChange clears the transforms, and it used to run after the
     // converted steps were set, discarding them.
-    if (aiPipeline.source.file_name && aiPipeline.source.file_name !== selectedSource) {
-      handleSourceChange(aiPipeline.source.file_name);
-    }
+    if (aiPipeline.source.file_name) handleSourceChange(aiPipeline.source.file_name);
     setTransforms(converted);
     // Set destination format from sink
     if (aiPipeline.sink.format) {
@@ -857,9 +862,11 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                 <Button type="button" variant="ghost" size="sm" onClick={handleAiSave}>
                   Save Pipeline
                 </Button>
-                <Button type="button" variant="ghost" size="sm" onClick={handleEditInVisualBuilder}>
-                  Edit in Visual Builder
-                </Button>
+                {aiPipeline.source.type === 'file' && (
+                  <Button type="button" variant="ghost" size="sm" onClick={handleEditInVisualBuilder}>
+                    Edit in Visual Builder
+                  </Button>
+                )}
               </div>
             </>
           )}
@@ -1009,7 +1016,7 @@ const PipelinesPanel: React.FC<PipelinesPanelProps> = () => {
                 key={step.id}
                 step={step}
                 index={idx}
-                columns={sourcePreview?.columns || []}
+                columns={columnsBefore(sourcePreview?.columns || [], transforms.slice(0, idx))}
                 total={transforms.length}
                 onUpdate={(updates) => updateTransform(step.id, updates)}
                 onRemove={() => removeTransform(step.id)}
@@ -1578,10 +1585,165 @@ const PipelineResultCard: React.FC<PipelineResultCardProps> = ({
    TransformStepCard — config card for one transform step
    ================================================================ */
 
+type Option = readonly [value: string, text: string];
+
+const FILTER_OPERATORS: Option[] = [
+  ['=', 'equals'], ['!=', 'is not'], ['>', 'is more than'], ['>=', 'is at least'], ['<', 'is less than'], ['<=', 'is at most'],
+  ['IN', 'is one of'], ['NOT IN', 'is none of'], ['LIKE', 'is like (% stands for any text)'], ['NOT LIKE', 'is not like'],
+  ['IS NULL', 'is empty'], ['IS NOT NULL', 'is not empty'],
+];
+const CALCULATIONS: Option[] = [['SUM', 'Sum'], ['AVG', 'Average'], ['COUNT', 'Count'], ['MIN', 'Smallest'], ['MAX', 'Largest'], ['MEDIAN', 'Median']];
+const CAST_TYPES: Option[] = ['VARCHAR', 'INTEGER', 'BIGINT', 'DOUBLE', 'FLOAT', 'BOOLEAN', 'DATE', 'TIMESTAMP'].map(t => [t, t]);
+
+interface Calculation {
+  function: string;
+  column?: string;
+  alias?: string;
+}
+
+// A step may come from the AI, whose lists are not always lists.
+const listOf = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : value ? [String(value)] : []);
+const calculationsOf = (value: unknown): Calculation[] =>
+  Array.isArray(value) ? value.map(c => ({ ...c, function: String(c?.function ?? '').toUpperCase() })) : [];
+
+// The engine tells names apart as SQL does: "Price" and "price" are one column.
+const sameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const hasName = (names: string[], name: string) => names.some(n => sameName(n, name));
+
+/** The name the engine gives a calculation that has none. */
+const calculationName = ({ function: fn, column, alias }: Calculation) =>
+  alias || `${fn}_${column || '*'}`.replace(/[^A-Za-z0-9_]/gu, '_');
+
+/** The columns a step finds: the file's, as the steps before it leave them. Null where only a run can tell. */
+function columnsBefore(source: ETLColumnSchema[], steps: ETLTransformStep[]): string[] | null {
+  let columns = source.map(c => c.name);
+  for (const { type, config } of steps) {
+    if (type === 'rename_columns') {
+      const renamed = Object.entries<string>(config.mapping ?? {});
+      columns = columns.map(c => renamed.find(([from]) => sameName(from, c))?.[1] || c);
+    } else if (type === 'drop_columns') columns = columns.filter(c => !hasName(listOf(config.columns), c));
+    else if (type === 'add_column' && config.name && !hasName(columns, config.name)) columns = [...columns, config.name];
+    else if (type === 'aggregate') columns = [...listOf(config.group_by), ...calculationsOf(config.aggregations).map(calculationName)];
+    else if (type === 'window') columns = [...columns, config.alias || 'window_result'];
+    else if (['custom_sql', 'join', 'pivot', 'unpivot'].includes(type)) return null;
+  }
+  return columns.length ? columns : null;
+}
+
+interface FieldProps {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  className?: string;
+}
+
+const TextField: React.FC<FieldProps & { placeholder?: string; type?: string }> = ({ label, value, onChange, className, ...input }) => {
+  const id = useId();
+  return (
+    <div className={cn(CONFIG_FIELD, className)}>
+      <label className={FIELD_LABEL} htmlFor={id}>{label}</label>
+      {/* The type is what gives it the drop-downs' height and ground (components.css). */}
+      <input id={id} type="text" className={INPUT_SM} value={value} onChange={e => onChange(e.target.value)} {...input} />
+    </div>
+  );
+};
+
+/** A value that is no option, as an AI step may bring one, stays visible instead of reading as the first option. */
+const SelectField: React.FC<FieldProps & { options: Option[] }> = ({ label, value, onChange, className, options }) => {
+  const id = useId();
+  return (
+    <div className={cn(CONFIG_FIELD, className)}>
+      <label className={FIELD_LABEL} htmlFor={id}>{label}</label>
+      <select id={id} className={cn(INPUT_SM, 'cursor-pointer')} value={value} onChange={e => onChange(e.target.value)}>
+        {!options.some(([v]) => v === value) && <option value={value}>{value || 'Choose…'}</option>}
+        {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}
+      </select>
+    </div>
+  );
+};
+
+const NOT_HERE = 'not a column here';
+
+/** One column: chosen where the columns are known, typed where only a run can tell them. */
+const ColumnField: React.FC<FieldProps & { columns: string[] | null; all?: Option }> = ({ columns, all, ...field }) => {
+  if (!columns) return <TextField {...field} placeholder={all ? `Name, or ${all[0]} for ${all[1]}` : 'Name'} />;
+  const options: Option[] = [...(all ? [all] : []), ...columns.map((c): Option => [c, c])];
+  const known = !field.value || hasName(options.map(([v]) => v), field.value);
+  return <SelectField {...field} options={known ? options : [...options, [field.value, `${field.value} (${NOT_HERE})`]]} />;
+};
+
+/** Several columns. */
+const ColumnsField: React.FC<{ label: string; value: string[]; columns: string[] | null; onChange: (value: string[]) => void }> = ({
+  label, value, columns, onChange,
+}) => {
+  const id = useId();
+  const [typed, setTyped] = useState('');
+  if (!columns) {
+    const read = (text: string) => text.split(',').map(s => s.trim()).filter(Boolean);
+    // "id," on the way to "id, email" stays as typed for as long as it reads as the setting (BUG-714).
+    const text = read(typed).join('\n') === value.join('\n') ? typed : value.join(', ');
+    return <TextField label={`${label}, separated by commas`} value={text} onChange={t => { setTyped(t); onChange(read(t)); }} />;
+  }
+  return (
+    <div className={CONFIG_FIELD} role="group" aria-labelledby={id}>
+      <span id={id} className={FIELD_LABEL}>{label}</span>
+      <div className="flex flex-wrap gap-1.5">
+        {[...columns, ...value.filter(v => !hasName(columns, v))].map(c => {
+          const chosen = hasName(value, c);
+          return (
+            <button
+              key={c}
+              type="button"
+              aria-pressed={chosen}
+              className={cn(COL_TOGGLE_BASE, chosen && COL_TOGGLE_ACTIVE)}
+              onClick={() => onChange(chosen ? value.filter(v => !sameName(v, c)) : [...value, c])}
+            >
+              {c}{!hasName(columns, c) && ` (${NOT_HERE})`}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+const RemoveRow: React.FC<{ what: string; onClick: () => void }> = ({ what, onClick }) => (
+  <Button type="button" variant="ghost" size="icon-xs" className="mb-1 self-end hover:text-danger" title={`Remove ${what}`} aria-label={`Remove ${what}`} onClick={onClick}>✕</Button>
+);
+
+type Rename = [from: string, to: string];
+
+const RenameFields: React.FC<{ mapping: Record<string, string>; columns: string[] | null; onChange: (mapping: Record<string, string>) => void }> = ({
+  mapping, columns, onChange,
+}) => {
+  const read = (rows: Rename[]): Record<string, string> => Object.fromEntries(rows.filter(([from]) => from));
+  // The mapping cannot hold a row without a column yet, so the rows are kept as they stand on the screen.
+  const [edited, setEdited] = useState<Rename[]>([['', '']]);
+  const rows = JSON.stringify(read(edited)) === JSON.stringify(mapping) ? edited : Object.entries(mapping);
+  const change = (next: Rename[]) => { setEdited(next); onChange(read(next)); };
+  return (
+    <>
+      {rows.map(([from, to], i) => (
+        <div key={i} className={CONFIG_ROW}>
+          <ColumnField
+            label="Column"
+            value={from}
+            columns={columns && columns.filter(c => sameName(c, from) || !hasName(Object.keys(mapping), c))}
+            onChange={v => change(rows.map((r, j) => (j === i ? [v, to] : r)))}
+          />
+          <TextField label="New name" value={to} onChange={v => change(rows.map((r, j) => (j === i ? [from, v] : r)))} />
+          {rows.length > 1 && <RemoveRow what={`the new name ${to}`.trim()} onClick={() => change(rows.filter((_, j) => j !== i))} />}
+        </div>
+      ))}
+      <Button type="button" variant="ghost" size="xs" className="self-start" onClick={() => change([...rows, ['', '']])}>+ Rename another column</Button>
+    </>
+  );
+};
+
 interface TransformStepCardProps {
   step: ETLTransformStep;
   index: number;
-  columns: ETLColumnSchema[];
+  columns: string[] | null;
   total: number;
   onUpdate: (updates: Partial<ETLTransformStep>) => void;
   onRemove: () => void;
@@ -1591,22 +1753,24 @@ interface TransformStepCardProps {
 const TransformStepCard: React.FC<TransformStepCardProps> = ({
   step, index, columns, total, onUpdate, onRemove, onMove,
 }) => {
-  const meta = TRANSFORM_TYPES.find(t => t.value === step.type);
-
-  const updateConfig = (key: string, value: any) => {
-    onUpdate({ config: { ...step.config, [key]: value } });
-  };
+  const { type, config } = step;
+  const meta = TRANSFORM_TYPES.find(t => t.value === type);
+  const title = meta?.label ?? AI_ONLY_STEPS[type] ?? type;
+  const set = (changes: Record<string, unknown>) => onUpdate({ config: { ...config, ...changes } });
+  const calculations = calculationsOf(config.aggregations);
+  const setCalculation = (i: number, changes: Partial<Calculation>) =>
+    set({ aggregations: calculations.map((c, j) => (j === i ? { ...c, ...changes } : c)) });
 
   return (
-    <div className="rounded-none border border-border bg-secondary">
+    <div role="group" aria-label={`Step ${index + 1}: ${title}`} className="rounded-none border border-border bg-secondary">
       <div className="flex items-center gap-2.5 border-b border-border bg-card px-3 py-2">
         <span className="flex size-5 shrink-0 items-center justify-center rounded-none border border-border bg-card font-mono text-2xs font-bold text-text-tertiary">{index + 1}</span>
-        <span className="rounded-none border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-primary">{meta?.icon}</span>
-        <span className="flex-1 text-sm font-medium text-card-foreground">{meta?.label || step.type}</span>
+        {meta && <span className="rounded-none border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-primary">{meta.icon}</span>}
+        <span className="flex-1 text-sm font-medium text-card-foreground">{title}</span>
         <div className="ml-auto flex items-center gap-1">
-          <Button type="button" variant="ghost" size="icon-xs" onClick={() => onMove('up')} disabled={index === 0} title="Move up">↑</Button>
-          <Button type="button" variant="ghost" size="icon-xs" onClick={() => onMove('down')} disabled={index === total - 1} title="Move down">↓</Button>
-          <Button type="button" variant="ghost" size="icon-xs" className="hover:text-danger" onClick={onRemove} title="Remove">✕</Button>
+          <Button type="button" variant="ghost" size="icon-xs" onClick={() => onMove('up')} disabled={index === 0} title="Move up" aria-label="Move up">↑</Button>
+          <Button type="button" variant="ghost" size="icon-xs" onClick={() => onMove('down')} disabled={index === total - 1} title="Move down" aria-label="Move down">↓</Button>
+          <Button type="button" variant="ghost" size="icon-xs" className="hover:text-danger" onClick={onRemove} title="Remove" aria-label="Remove step">✕</Button>
         </div>
       </div>
 
@@ -1614,256 +1778,154 @@ const TransformStepCard: React.FC<TransformStepCardProps> = ({
       <input
         className={cn(INPUT_SM, 'mx-3 my-2.5 w-[calc(100%-1.5rem)]')}
         placeholder="Step description (optional)"
+        aria-label={`Description of step ${index + 1}`}
         value={step.description}
         onChange={e => onUpdate({ description: e.target.value })}
       />
 
-      {/* Type-specific config */}
+      {/* Type-specific config, under the names the engine reads (pipeline/models.py, STEP_SETTINGS) */}
       <div className="flex flex-col gap-2.5 px-3 pb-3">
-        {step.type === 'filter' && (
-          <div className={CONFIG_FIELD}>
-            <label className={FIELD_LABEL}>Condition (SQL WHERE clause)</label>
-            <input
-              className={INPUT_SM}
-              placeholder='e.g., price > 10 AND category IS NOT NULL'
-              value={step.config.condition || ''}
-              onChange={e => updateConfig('condition', e.target.value)}
-            />
-          </div>
-        )}
-
-        {step.type === 'sort' && (
-          <div className={CONFIG_ROW}>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Column</label>
-              <select
-                className={cn(SELECT, 'text-xs')}
-                value={step.config.column || ''}
-                onChange={e => updateConfig('column', e.target.value)}
-              >
-                <option value="">Select…</option>
-                {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
-              </select>
-            </div>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Order</label>
-              <select
-                className={cn(SELECT, 'text-xs')}
-                value={step.config.order || 'ASC'}
-                onChange={e => updateConfig('order', e.target.value)}
-              >
-                <option value="ASC">Ascending</option>
-                <option value="DESC">Descending</option>
-              </select>
-            </div>
-          </div>
-        )}
-
-        {step.type === 'drop_columns' && (
-          <div className={CONFIG_FIELD}>
-            <label className={FIELD_LABEL}>Columns to drop (comma-separated)</label>
-            <input
-              className={INPUT_SM}
-              placeholder="col1, col2"
-              value={(step.config.columns || []).join(', ')}
-              onChange={e => updateConfig('columns', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-            />
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {columns.map(c => (
-                <button
-                  key={c.name}
-                  type="button"
-                  className={cn(COL_TOGGLE_BASE, (step.config.columns || []).includes(c.name) && COL_TOGGLE_ACTIVE)}
-                  onClick={() => {
-                    const current: string[] = step.config.columns || [];
-                    const updated = current.includes(c.name)
-                      ? current.filter(x => x !== c.name)
-                      : [...current, c.name];
-                    updateConfig('columns', updated);
-                  }}
-                >
-                  {c.name}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {step.type === 'rename' && (
-          <div className={CONFIG_FIELD}>
-            <label className={FIELD_LABEL}>Rename mappings (one per line: old_name → new_name)</label>
-            <textarea
-              className={TEXTAREA_SM}
-              placeholder={'old_column → new_column\nprice → unit_price'}
-              value={
-                Object.entries(step.config.mappings || {})
-                  .map(([o, n]) => `${o} → ${n}`)
-                  .join('\n')
-              }
-              onChange={e => {
-                const mappings: Record<string, string> = {};
-                e.target.value.split('\n').forEach(line => {
-                  const parts = line.split(/→|->|=>/).map(s => s.trim());
-                  if (parts.length === 2 && parts[0] && parts[1]) {
-                    mappings[parts[0]] = parts[1];
-                  }
-                });
-                updateConfig('mappings', mappings);
-              }}
-              rows={3}
-            />
-          </div>
-        )}
-
-        {step.type === 'add_column' && (
-          <div className={CONFIG_ROW}>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Column Name</label>
-              <input
-                className={INPUT_SM}
-                placeholder="new_column"
-                value={step.config.name || ''}
-                onChange={e => updateConfig('name', e.target.value)}
-              />
-            </div>
-            <div className={cn(CONFIG_FIELD, 'flex-1')}>
-              <label className={FIELD_LABEL}>Expression (SQL)</label>
-              <input
-                className={INPUT_SM}
-                placeholder="e.g., price * quantity"
-                value={step.config.expression || ''}
-                onChange={e => updateConfig('expression', e.target.value)}
-              />
-            </div>
-          </div>
-        )}
-
-        {step.type === 'aggregate' && (
+        {type === 'filter' && (config.condition || ('condition' in config && !config.column) ? (
           <>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Group By columns (comma-separated)</label>
-              <input
-                className={INPUT_SM}
-                placeholder="category, region"
-                value={(step.config.group_by || []).join(', ')}
-                onChange={e => updateConfig('group_by', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-              />
+            <TextField
+              label="Keep the rows for which this SQL condition is true"
+              placeholder="price > 10 AND category IS NOT NULL"
+              value={config.condition ?? ''}
+              onChange={condition => set({ condition })}
+            />
+            <Button type="button" variant="ghost" size="xs" className="self-start" onClick={() => onUpdate({ config: getDefaultConfig('filter') })}>Choose a column instead</Button>
+          </>
+        ) : (
+          <>
+            <div className={CONFIG_ROW}>
+              <ColumnField label="Keep rows where" value={config.column ?? ''} columns={columns} onChange={column => set({ column })} />
+              <SelectField label="Comparison" value={String(config.operator ?? '=').toUpperCase()} options={FILTER_OPERATORS} onChange={operator => set({ operator })} />
+              {!/NULL$/i.test(config.operator) && (
+                <TextField
+                  label={/IN$/i.test(config.operator) ? 'Values, separated by commas' : 'Value'}
+                  className="flex-1"
+                  value={Array.isArray(config.value) ? config.value.join(', ') : String(config.value ?? '')}
+                  onChange={value => set({ value })}
+                />
+              )}
             </div>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Aggregations (one per line: FUNC(column) AS alias)</label>
-              <textarea
-                className={TEXTAREA_SM}
-                placeholder={'SUM(amount) AS total\nAVG(price) AS avg_price\nCOUNT(*) AS count'}
-                value={
-                  (step.config.aggregations || [])
-                    .map((a: any) => `${a.func}(${a.column}) AS ${a.alias || a.column}`)
-                    .join('\n')
-                }
-                onChange={e => {
-                  const aggs = e.target.value.split('\n')
-                    .map(line => {
-                      const m = line.match(/^(\w+)\(([^)]+)\)\s+AS\s+(\w+)/i);
-                      if (m) return { func: m[1].toUpperCase(), column: m[2].trim(), alias: m[3].trim() };
-                      return null;
-                    })
-                    .filter(Boolean);
-                  updateConfig('aggregations', aggs);
-                }}
-                rows={3}
-              />
-            </div>
+            <Button type="button" variant="ghost" size="xs" className="self-start" onClick={() => onUpdate({ config: { condition: '' } })}>Write it in SQL instead</Button>
+          </>
+        ))}
+
+        {type === 'sort' && (
+          <div className={CONFIG_ROW}>
+            <ColumnField label="Column" value={config.column ?? ''} columns={columns} onChange={column => set({ column })} />
+            <SelectField
+              label="Order"
+              value={String(config.direction ?? 'ASC').toUpperCase()}
+              options={[['ASC', 'Ascending'], ['DESC', 'Descending']]}
+              onChange={direction => set({ direction })}
+            />
+          </div>
+        )}
+
+        {type === 'drop_columns' && (
+          <ColumnsField label="Columns to drop" value={listOf(config.columns)} columns={columns} onChange={v => set({ columns: v })} />
+        )}
+
+        {type === 'rename_columns' && (
+          <RenameFields mapping={config.mapping ?? {}} columns={columns} onChange={mapping => set({ mapping })} />
+        )}
+
+        {type === 'add_column' && (
+          <div className={CONFIG_ROW}>
+            <TextField label="Column name" placeholder="total" value={config.name ?? ''} onChange={name => set({ name })} />
+            <TextField label="Expression (SQL)" className="flex-1" placeholder="price * quantity" value={config.expression ?? ''} onChange={expression => set({ expression })} />
+          </div>
+        )}
+
+        {type === 'aggregate' && (
+          <>
+            <ColumnsField label="One row for each" value={listOf(config.group_by)} columns={columns} onChange={group_by => set({ group_by })} />
+            {calculations.map((c, i) => (
+              <div key={i} className={CONFIG_ROW}>
+                <SelectField
+                  label="Calculate"
+                  value={c.function}
+                  options={CALCULATIONS}
+                  // Only a count can be of rows.
+                  onChange={fn => setCalculation(i, { function: fn, column: fn === 'COUNT' ? c.column || '*' : c.column === '*' ? '' : c.column })}
+                />
+                <ColumnField
+                  label="Of"
+                  value={c.column || (c.function === 'COUNT' ? '*' : '')}
+                  columns={columns}
+                  all={c.function === 'COUNT' ? ['*', 'all rows'] : undefined}
+                  onChange={column => setCalculation(i, { column })}
+                />
+                <TextField label="Name of the result" placeholder={calculationName({ ...c, alias: '' })} value={c.alias ?? ''} onChange={alias => setCalculation(i, { alias })} />
+                {calculations.length > 1 && <RemoveRow what={`calculation ${i + 1}`} onClick={() => set({ aggregations: calculations.filter((_, j) => j !== i) })} />}
+              </div>
+            ))}
+            <Button type="button" variant="ghost" size="xs" className="self-start" onClick={() => set({ aggregations: [...calculations, NEW_CALCULATION] })}>+ Add a calculation</Button>
           </>
         )}
 
-        {step.type === 'deduplicate' && (
-          <div className={CONFIG_FIELD}>
-            <label className={FIELD_LABEL}>Deduplicate by columns (empty = all columns)</label>
-            <input
-              className={INPUT_SM}
-              placeholder="id, email (leave empty for full dedup)"
-              value={(step.config.columns || []).join(', ')}
-              onChange={e => updateConfig('columns', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
+        {type === 'deduplicate' && (
+          <ColumnsField label="Rows are the same if they agree in these columns (none chosen: in all)" value={listOf(config.columns)} columns={columns} onChange={v => set({ columns: v })} />
+        )}
+
+        {type === 'cast_type' && (
+          <div className={CONFIG_ROW}>
+            <ColumnField label="Column" value={config.column ?? ''} columns={columns} onChange={column => set({ column })} />
+            <SelectField label="New type" value={String(config.new_type ?? '').toUpperCase()} options={CAST_TYPES} onChange={new_type => set({ new_type })} />
+          </div>
+        )}
+
+        {type === 'fill_missing' && (
+          <div className={CONFIG_ROW}>
+            <ColumnField label="Column" value={config.column ?? ''} columns={columns} all={['*', 'all columns']} onChange={column => set({ column })} />
+            <SelectField
+              label="Fill with"
+              value={config.strategy || 'value'}
+              options={[['value', 'a value'], ['mean', 'the average (numbers)'], ['median', 'the median (numbers)']]}
+              onChange={strategy => set({ strategy })}
             />
-          </div>
-        )}
-
-        {step.type === 'cast_type' && (
-          <div className={CONFIG_ROW}>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Column</label>
-              <select
-                className={cn(SELECT, 'text-xs')}
-                value={step.config.column || ''}
-                onChange={e => updateConfig('column', e.target.value)}
-              >
-                <option value="">Select…</option>
-                {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
-              </select>
-            </div>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Target Type</label>
-              <select
-                className={cn(SELECT, 'text-xs')}
-                value={step.config.to_type || 'VARCHAR'}
-                onChange={e => updateConfig('to_type', e.target.value)}
-              >
-                {['VARCHAR', 'INTEGER', 'BIGINT', 'DOUBLE', 'FLOAT', 'BOOLEAN', 'DATE', 'TIMESTAMP'].map(t => (
-                  <option key={t} value={t}>{t}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-        )}
-
-        {step.type === 'fill_missing' && (
-          <div className={CONFIG_ROW}>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Column</label>
-              <select
-                className={cn(SELECT, 'text-xs')}
-                value={step.config.column || ''}
-                onChange={e => updateConfig('column', e.target.value)}
-              >
-                <option value="">Select…</option>
-                <option value="*">✦ All Columns</option>
-                {columns.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}
-              </select>
-            </div>
-            <div className={CONFIG_FIELD}>
-              <label className={FIELD_LABEL}>Strategy</label>
-              <select
-                className={cn(SELECT, 'text-xs')}
-                value={step.config.strategy || 'value'}
-                onChange={e => updateConfig('strategy', e.target.value)}
-              >
-                <option value="value">Fixed Value</option>
-                <option value="mean">Mean (numeric cols)</option>
-                <option value="median">Median (numeric cols)</option>
-              </select>
-            </div>
-            <div className={cn(CONFIG_FIELD, 'flex-1')}>
-              <label className={FIELD_LABEL}>{(step.config.strategy === 'mean' || step.config.strategy === 'median') ? 'Fallback for text columns' : 'Fill Value (SQL expression)'}</label>
-              <input
-                className={INPUT_SM}
-                placeholder={step.config.column === '*' ? '0  (numeric default, text → N/A)' : "0 or 'Unknown' or AVG(col)"}
-                value={step.config.value || ''}
-                onChange={e => updateConfig('value', e.target.value)}
+            {(config.column === '*' || (config.strategy || 'value') === 'value') && (
+              <TextField
+                label={(config.strategy || 'value') === 'value' ? 'Value' : 'Value for the other columns'}
+                className="flex-1"
+                placeholder={config.column === '*' ? 'Goes into every column it fits: 0 into numbers, a word into text' : '0'}
+                value={String(config.fill_value ?? '')}
+                onChange={fill_value => set({ fill_value })}
               />
-            </div>
+            )}
           </div>
         )}
 
-        {step.type === 'custom_sql' && (
+        {type === 'limit' && (
+          <TextField label="Number of rows to keep" type="number" className="max-w-40" value={String(config.count ?? '')} onChange={count => set({ count })} />
+        )}
+
+        {type === 'custom_sql' && (
           <div className={CONFIG_FIELD}>
-            <label className={FIELD_LABEL}>Custom SQL (use {'{{input}}'} for previous step)</label>
+            <label className={FIELD_LABEL} htmlFor={`${step.id}-sql`}>Custom SQL ({'{{prev}}'} is the table so far)</label>
             <textarea
+              id={`${step.id}-sql`}
               className={TEXTAREA}
-              placeholder={'SELECT *, price * 0.9 AS discounted_price FROM {{input}}'}
-              value={step.config.sql || ''}
-              onChange={e => updateConfig('sql', e.target.value)}
+              placeholder={'SELECT *, price * 0.9 AS discounted_price FROM {{prev}}'}
+              value={config.expression ?? ''}
+              onChange={e => set({ expression: e.target.value })}
               rows={4}
             />
           </div>
+        )}
+
+        {type in AI_ONLY_STEPS && (
+          <>
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries({ ...config, ...(step.join_source && { with: step.join_source.file_name ?? step.join_source.table }) }).map(([k, v]) => (
+                <span key={k} className={CHIP}>{k}: {typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
+              ))}
+            </div>
+            <p className={STAT_MUTED}>The AI wrote this step. It runs as it stands; to change it, describe what you want in the AI Pipeline tab.</p>
+          </>
         )}
       </div>
     </div>
@@ -1874,18 +1936,21 @@ const TransformStepCard: React.FC<TransformStepCardProps> = ({
    Helpers
    ================================================================ */
 
+const NEW_CALCULATION: Calculation = { function: 'SUM', column: '', alias: '' };
+
 function getDefaultConfig(type: TransformType): Record<string, any> {
   switch (type) {
-    case 'filter': return { condition: '' };
-    case 'sort': return { column: '', order: 'ASC' };
+    case 'filter': return { column: '', operator: '=', value: '' };
+    case 'sort': return { column: '', direction: 'ASC' };
     case 'drop_columns': return { columns: [] };
-    case 'rename': return { mappings: {} };
+    case 'rename_columns': return { mapping: {} };
     case 'add_column': return { name: '', expression: '' };
-    case 'aggregate': return { group_by: [], aggregations: [] };
+    case 'aggregate': return { group_by: [], aggregations: [NEW_CALCULATION] };
     case 'deduplicate': return { columns: [] };
-    case 'cast_type': return { column: '', to_type: 'VARCHAR' };
-    case 'fill_missing': return { column: '', value: '', strategy: 'value' };
-    case 'custom_sql': return { sql: '' };
+    case 'cast_type': return { column: '', new_type: 'VARCHAR' };
+    case 'fill_missing': return { column: '', strategy: 'value', fill_value: '' };
+    case 'limit': return { count: 100 };
+    case 'custom_sql': return { expression: '' };
     default: return {};
   }
 }
