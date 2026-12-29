@@ -6,7 +6,6 @@ worker, and parallelised the BLB inference the docstring promises is
 single-threaded for byte-identical replays."""
 import pytest
 
-from counterfactual_service import engine
 from counterfactual_service.engine import dowhy_available, econml_available, run_estimators
 from counterfactual_service.schemas import InterventionSpec, OutcomeSpec
 from tests._synthetic_data import synthetic_dag_full, synthetic_dataset
@@ -27,14 +26,16 @@ def _args():
 
 @pytest.mark.asyncio
 async def test_forest_dr_learner_is_constructed_with_n_jobs_1(monkeypatch):
-    real = engine.ForestDRLearner
+    import econml.dr
+
+    real = econml.dr.ForestDRLearner
     seen = {}
 
     def spy(*a, **k):
         seen.update(k)
         return real(*a, **k)
 
-    monkeypatch.setattr(engine, "ForestDRLearner", spy)
+    monkeypatch.setattr(econml.dr, "ForestDRLearner", spy)
     [est] = await run_estimators(*_args(), methods=["forest_dr"])
     assert est.error is None, est.error
     assert seen.get("n_jobs") == 1

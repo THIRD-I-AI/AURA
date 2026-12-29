@@ -449,6 +449,7 @@ async def test_replay_endpoint_returns_artifact(monkeypatch, tmp_path):
     monkeypatch.setenv("AURA_CRITIC_CACHE_DIR", str(tmp_path / "cc"))
     seed = bytes(range(32)).hex()
     monkeypatch.setenv("AURA_SIGNING_PRIVATE_KEY_HEX", seed)
+    monkeypatch.setattr("counterfactual_service.main.get_audit_pool", lambda: None)  # no process of its own
     register_dataset("replay_svc", synthetic_dataset(n=300))
 
     payload = {

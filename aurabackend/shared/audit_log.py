@@ -43,9 +43,10 @@ import json
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional
 
 try:
     import fcntl
@@ -86,6 +87,20 @@ def _record(line: bytes) -> Optional[Dict[str, Any]]:
         return None
     fields = {"ts", "service", "kind", "payload", "prev_hash", "record_hash"}
     return rec if isinstance(rec, dict) and fields <= rec.keys() else None
+
+
+@contextmanager
+def _only_writer(fh: BinaryIO) -> Iterator[None]:
+    """Unlocks explicitly. Closing the file isn't enough: a process that was forked meanwhile has it
+    open too, and every request would wait for the log until that process ends (BUG-733)."""
+    if fcntl is None:
+        yield
+        return
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 class _AuditWriter:
@@ -146,9 +161,7 @@ class _AuditWriter:
             try:
                 self._rotate_if_needed(now)
                 assert self._current_path is not None  # rotate sets it
-                with self._current_path.open("a+b") as fh:
-                    if fcntl is not None:
-                        fcntl.flock(fh, fcntl.LOCK_EX)  # until the file is closed
+                with self._current_path.open("a+b") as fh, _only_writer(fh):
                     size = fh.seek(0, os.SEEK_END)
                     if size != self._end:
                         if self._last_hash(fh, self._end) == self._prev_hash:
