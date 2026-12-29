@@ -27,6 +27,7 @@
 | Retype (cast back) | Each value casts losslessly (round-trip equal), **and** the cast-back values pass the same distribution proof against the baseline as a unit repair (range, moments and the aligned-histogram test; the label test for a categorical column). A lossless cast proves the representation, not the values: an int column ×2.5 sent as floats casts its whole values back exactly (BUG-577). An identifier or date has no distribution to compare (BUG-573). A number becomes text again only if the baseline's texts leave one way to write it (`01917`, `48.00`; BUG-722), and a float becomes a whole number only below 2^53, where it still says which one (BUG-723) | Rows that fail the cast are quarantined, never nulled. If 32-bit floats may have rounded the numbers, the change is unproven. If the cast-back values fail the distribution proof, or a value carries a fraction where the column records whole numbers (an int count ×2.5 sends an odd count as 7.5), the change is unproven and every row carrying the column is quarantined |
 | New column | Kept: the schema evolves, nothing is dropped. The destination gains the column, or it is held in an overflow field | — |
 | Unit or scale (×10ⁿ) | One factor brings ≥ 99.9% of values back inside the baseline's range and moments, and no other factor does. The values carry the digits only the multiplication leaves, or a person approved the repair (phase 2c) | Quarantine; if only the digits are missing, the repair is proposed |
+| Lost digits: rounded or cut off at the source, the type unchanged (12.99 as 13, a 19-digit id through a float, `01917` as `1917`; BUG-724, BUG-725) | Never. What is missing is not in the data | Quarantine |
 | Duplicates | The rows are exact duplicates on the declared key, or on the full row when no key is declared. A declared key (the baseline's `metadata.key_columns`) is unique by declaration: a key value repeated in a batch, or already delivered by an earlier page of the same run (`metadata.run_id`), is a duplicate every time | Report and alert only |
 | Null spike, volume drop, missing or late run | Detection only. There is nothing to repair in the data | Alert and mark the run DEGRADED. A late run is re-run once |
 
@@ -344,6 +345,21 @@ detect() firing in 5/5 trials. The analytic past-range bound is in brackets.
 
 At 266aefd one row fired in every cell: the >2σ mean rule fired by itself. That same rule
 quarantined ~40% of clean 5-row batches.
+
+**Lost digits (BUG-724, BUG-725).** Rounding moves neither the range nor the mean, so the baseline also counts which digits
+a column uses: values that are not whole, that have more than k decimal places (up to six), that are no multiple of 10^k,
+whole numbers that no float holds. Digits are missing when
+
+- at least half of the baseline's rows had them, and the batch's share is below a tenth of that. In a column that is
+  mostly whole, the share of whole values moves with what a batch is about;
+- so few would come by chance less than once in 17 million batches (exact hypergeometric tail; 1e-6 a column, over 17
+  counts), in the rows **and** in the different values. Ten rows with one price are one observation, and in a large
+  baseline the few whole amounts repeat while the others don't;
+- the loss matters. What a measurement (full-digit floats) is rounded to, and any cut to five decimal places or more, must
+  be at least a tenth of the column's spread.
+
+A column that the shift tests flag as well is left to them: dollars that arrive as whole cents are a change of unit. For
+text codes that all have leading zeros up to one width, the same tail judges the codes that are shorter now.
 
 **What small batches cannot prove**
 

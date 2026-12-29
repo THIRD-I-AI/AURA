@@ -6494,13 +6494,26 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Root cause:** every float with a whole value was cast to an integer. A double has a value of its own for every whole number up to 2^53, a 32-bit float up to 2^24; above that several numbers share one.
 - **Failure scenario:** a column of 64-bit ids arrives as DOUBLE, which is what pandas makes of it as soon as one id is missing. 297 of 300 ids reach the target as another id. Nine-digit order numbers that arrive as REAL: 263 of 300.
 - **Fix:** a float of 2^53 or more is not cast, and its row is held with that reason; the same in the conversion that a person can approve. If every number of the column fits a 32-bit float and they are too large for one, the column is held, unless their digits show that nothing was rounded (round amounts such as 25,000,000).
-- **Limit:** a number that was rounded before it arrived with its old type (a 64-bit id that went through JavaScript) is not seen here.
+- **Limit:** a number that was rounded before it arrived with its old type (a 64-bit id that went through JavaScript) is not seen here: BUG-725.
 - **Tests:** as for BUG-722.
 
 ## BUG-724: Amounts that lose their decimal places pass as clean
-- **Status:** open
+- **Status:** fixed
 - **Found by:** a check beside BUG-722, 2026-12-24, on real loads through the pipeline's heal step. `aurabackend/uasr/drift_detector.py`.
 - **Severity:** high (wrong values in the target table without a message)
-- **Root cause:** the detector compares range, mean, spread, order and histogram. Rounding 12.99 to 13 moves none of them by more than chance does, and nothing compares how many decimal places the values have.
-- **Failure scenario:** a source changes `price` from NUMERIC(10,2) to INTEGER. A load of 300 rows after a baseline of 300 is "clean". The same for prices cut off to 12, rounded to one decimal place, rounded in a text column, and for coordinates cut from six places to two: 7 of 7 cases.
-- **Plan:** the baseline counts how many of its values use all the decimal places of the column; a load in which too few do for chance (exact test at 1e-6) is held. Needs a measurement of false alarms on columns that are mostly whole.
+- **Root cause:** the detector compares range, mean, spread, order and histogram. Rounding 12.99 to 13 moves none of them by more than chance does, and nothing compared how many decimal places the values have.
+- **Failure scenario:** a source changes `price` from NUMERIC(10,2) to NUMERIC(10,0) or INTEGER. A load of 300 rows after a baseline of 300 is "clean". The same for prices cut off to 12, rounded to one decimal place, to whole hundreds or in a text column, and for coordinates cut from six places to two.
+- **Fix:** the baseline counts how many values of a column are not whole, have more than one decimal place, are no multiple of 100, and so on (`aurabackend/uasr/lost_digits.py`). If most of its rows have such digits and nearly none of a load's do, the load is held and the reason says so: "Digits are missing that no repair can bring back: price: 300 of 300 values are whole numbers, in the baseline 4 of 300". The proof is an exact test at 1e-6, once over the rows and once over the different values. No repair is proposed. Dollars that arrive as whole cents have no decimal places either; they stay a change of unit, with its proposal.
+- **Measured:** 33,720 clean loads of 158 made-up kinds of columns: held only where the currency changes from load to load (EUR, then JPY). 7,750 loads cut from 326 columns of 32 public datasets: 10 held, in two columns that are published with fewer digits in some years.
+- **Limits:** not compared are a column in which more than half of the baseline's values are whole, a load in which only a part of the rows lost digits, and a baseline from before this change, until it is recorded again. A load needs at least seven different values, more after a small baseline.
+- **Tests:** `aurabackend/tests/test_lost_digits_bug724_725.py`, and `test_prices_without_their_cents_never_reach_the_sink` in `test_heal_phase2b_batch.py`, through a real pipeline.
+
+## BUG-725: Ids and codes that lose digits pass as clean while their type stays
+- **Status:** fixed
+- **Found by:** the check for BUG-724, 2026-12-24. `aurabackend/uasr/drift_detector.py`.
+- **Severity:** high (ids that belong to other records, or to none, reach the target table without a message)
+- **Root cause:** the values of an id column are compared only by their format and size. An id that a float has rounded, or that a spreadsheet has cut to fifteen digits, has both. Of '1917' among ZIP codes nothing said that these have five digits.
+- **Failure scenario:** 64-bit ids go through JavaScript or a spreadsheet and arrive as integers again: 2004886124585450602 is ...496 or ...000 now. Text codes go through a table that takes them for numbers and arrive as text again: '01917' is '1917'. Both loads are "clean".
+- **Fix:** as for BUG-724, with two more counts: whole numbers that no float can hold, and codes shorter than every code of the baseline. The reason reads "300 of 300 values are whole numbers that a float holds exactly, in the baseline 1 of 300: their last digits may be rounded" or "28 of 300 different codes have fewer than 5 digits (e.g. '1604'), in the baseline 0 of 300".
+- **Limits:** as for BUG-724. Text codes prove it only with many different values in the baseline and enough short ones in the load: 300 ZIP codes do, 40 don't.
+- **Tests:** as for BUG-724.

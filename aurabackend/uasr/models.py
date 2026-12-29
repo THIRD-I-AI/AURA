@@ -286,6 +286,9 @@ class ColumnDistribution(BaseModel):
     # Without it a number that arrives in the column is not turned back into text: the zeros it lost would be missing.
     # None for a column that is not text, and on a baseline recorded before it existed.
     written_as: Optional[List[str]] = None
+    # BUG-724: which digits a numeric column uses (``lost_digits.digits_used``): a load whose numbers no longer use them
+    # was rounded on the way. None on a baseline recorded before it existed: not compared.
+    digits: Optional[Dict[str, List[int]]] = None
 
     def identity(self) -> str:
         """The name of exactly these statistics: what an approval is given for (``repair_proposals``). The same
