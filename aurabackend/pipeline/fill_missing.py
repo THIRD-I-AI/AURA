@@ -5,10 +5,10 @@ import math
 import re
 from typing import Any, Optional
 
-from shared.sql_identifiers import quote_identifier, quote_literal
+from pipeline.step_values import NUMBER_TYPE, Values
+from shared.sql_identifiers import quote_literal
 
 STRATEGIES = ("value", "mean", "median")
-_NUMBER_TYPE = re.compile(r"U?(TINY|SMALL|BIG|HUGE)INT|U?INTEGER|FLOAT|DOUBLE|DECIMAL\(\d+,\d+\)|BIGNUM")
 
 
 def _number(text: str) -> Optional[str]:
@@ -27,17 +27,18 @@ def _number(text: str) -> Optional[str]:
     return str(int(number)) if number.is_integer() and abs(number) < 2**53 else repr(number)
 
 
-def fill_value(conn: Any, column: str, kind: str, strategy: str, value: str, *, named: bool) -> Optional[str]:
-    """SQL for the gaps of ``column``, whose DuckDB type is ``kind``.
+def fill_value(conn: Any, column: str, values: Values, strategy: str, value: str, *, named: bool) -> Optional[str]:
+    """SQL for the gaps of ``column``, which holds ``values``.
 
     ``named``: the step names this column, so a value that does not fit it is an error. Otherwise the step
     fills all columns, each with what fits it: None for a column that ``value`` is not meant for.
     """
-    numeric = _NUMBER_TYPE.fullmatch(kind) is not None
+    kind = values.kind
+    numeric = NUMBER_TYPE.fullmatch(kind) is not None
     number = _number(value)
     if strategy != "value":
         if numeric:
-            return f"{'AVG' if strategy == 'mean' else 'MEDIAN'}({quote_identifier(column)}) OVER ()"
+            return f"{'AVG' if strategy == 'mean' else 'MEDIAN'}({values.sql}) OVER ()"
         if named:
             raise ValueError(f"the {strategy} needs a number column, and {column!r} is {kind}")
     elif numeric:

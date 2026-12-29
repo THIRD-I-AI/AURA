@@ -6724,3 +6724,33 @@ Every registry entry marked fixed (186) was re-checked by read-only reviewers ag
 - **Fix:** the table is gone, with its five functions. After an upload the gateway only prepares the new file's description beside the file, where a deletion finds it (BUG-450). A migration drops the table, also on a server like the live one, where the gateway has a database of its own: there a revision is skipped unless it names a table of that database, so `alembic/env.py` still names this one.
 - **Not undone:** backups made before keep the rows until they expire (30 days on the live server).
 - **Tests:** `tests/test_deleted_upload_bug745.py` uploads and deletes a file through the real routes and looks for its values in every table and folder; `tests/test_alembic_split_db_backfill.py` (its tests had been skipped on GitHub and run there now).
+
+## BUG-746: A total over the whole table is refused
+- **Status:** fixed
+- **Found by:** reading what "AI pipelines" makes of "count rows", 2026-12-29. `aurabackend/pipeline/engine.py`.
+- **Severity:** low
+- **Root cause:** the aggregate step required at least one column to group by.
+- **Failure scenario:** somebody asks for the number of rows or the sum of all orders, or leaves "One row for each" empty in the Visual Builder. The run fails with "group_by and aggregations are both required".
+- **Fix:** without a group the step gives one row for the whole table, and the form says so.
+- **Tests:** `tests/test_step_values_bug747.py`.
+
+## BUG-747: A pipeline compares and sorts numbers wrongly and reports success
+- **Status:** fixed
+- **Found by:** trying the filter step on whole numbers for BUG-720, 2026-12-29. `aurabackend/pipeline/engine.py`.
+- **Severity:** high
+- **Root cause:** there are two. The filter wrote its number in quotes, and DuckDB gives a value in quotes the type of the column: beside whole numbers, 4.5 becomes 5. And one cell like "N/A" makes DuckDB read a column of numbers as text, which is ordered letter by letter: 9 is more than 10, and "N/A" is more than both.
+- **Failure scenario:** "rating above 4.5" on a column of whole stars leaves out every 5 and gives an empty table. Or a price list has one "N/A": the dearest ten begin with "N/A", 9, 80 and 750, "more than 50" keeps the 9 and drops the 250, and the largest price is "N/A".
+- **Fix:** a filter's number stays as it was typed. In a column of numbers or dates, a cell without a value ("N/A", "-", "null", "NaN" and the like) counts as an empty cell for filters, sorts, calculations, windows, pivots and "fill missing". The text of the file stays as it is unless the step replaces it. Amounts and dates in another form, like "$9", "1,200", "12%" or "31/12/2026", stop the run with a message that names such a cell. So does a filter that asks whether text is more than a number, except for codes with as many digits as that number.
+- **Not changed:** conditions and SQL that somebody writes see the text as it stands. So do groups, joins and the removal of duplicates.
+- **Measured:** the check reads the first 1,000 rows of a text column, and the others only if those hold nothing but numbers or dates: 8 ms for names, 70 ms for numbers with an "N/A" (100,000 rows, two threads).
+- **Tests:** `tests/test_step_values_bug747.py`; 159 of its 185 cases fail on the old code.
+
+## BUG-748: "Convert type" cannot make numbers of amounts like $1,200.50
+- **Status:** fixed
+- **Found by:** following the advice that the message of BUG-747 gives, 2026-12-29. `aurabackend/pipeline/engine.py`.
+- **Severity:** medium
+- **Root cause:** the step gave the text to DuckDB's `CAST`, which knows neither currency signs nor thousands separators. A single "N/A" also makes it fail.
+- **Failure scenario:** somebody uploads a price list from a spreadsheet and wants the sum. "Convert type" fails with "Could not convert string '$1,200.50' to DOUBLE", and only SQL helps.
+- **Fix:** if all cells are amounts of the same form, the step takes away currency signs, spaces and thousands separators, reads a decimal comma as one and parentheses as a minus. A cell without a value becomes empty. "1,200" is read as 1200.
+- **Limits:** "1.200 €" is refused when no other cell shows whether it means 1200 or 1.2. Percentages are refused too, and dates are read only as year-month-day.
+- **Tests:** `tests/test_step_values_bug747.py`.
