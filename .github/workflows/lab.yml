@@ -17,11 +17,14 @@ jobs:
         include:
           - { code: live version, ref: 177e3516374ecf0ceed78e10f100acc20af649fc }
           - { code: pull request 877, ref: 89755d0ca83c27ac6eeaa1c465dc5906a6f31821 }
+          - { code: new branch, ref: fix/bug-737-requests-that-get-no-answer }
     steps:
       - uses: actions/checkout@v7
         with: { path: lab }
       - uses: actions/checkout@v7
         with: { path: code, ref: "${{ matrix.ref }}" }
+      - uses: actions/checkout@v7
+        with: { path: tests, ref: fix/bug-737-requests-that-get-no-answer }
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -30,7 +33,14 @@ jobs:
       - working-directory: code/aurabackend
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-causal.txt -c constraints.txt
-      - run: python lab/lab/lab_lost.py code/aurabackend
+          pip install -r requirements.txt -r requirements-causal.txt -c constraints.txt pytest pytest-asyncio
+      - if: always()
+        working-directory: code/aurabackend
+        run: cp ../../tests/aurabackend/tests/test_processes_bug733.py tests/ && python -m pytest tests/test_processes_bug733.py -k closed_connection -q --tb=line -p no:randomly
+      - if: always()
+        env: { AURA_DISABLED_ROUTERS: "agent,approvals,evolution,synthetic" }
+        run: python lab/lab/lab_lost.py code/aurabackend
+      - if: always()
+        run: grep -nE "volution|AURA LLM|provider" gateway.log | cut -c1-200
       - if: always()
         run: tail -40 gateway.log
